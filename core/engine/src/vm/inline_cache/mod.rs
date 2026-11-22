@@ -30,6 +30,11 @@ pub(crate) const PIC_CAPACITY: usize = 4;
 pub(crate) struct CacheEntry {
     /// A weak reference is kept to the shape to avoid the shape preventing deallocation.
     pub(crate) shape: WeakShape,
+    /// The address of [`Self::shape`] when the entry was recorded. A hit compares
+    /// addresses, and only then checks the weak shape is still alive, so a lookup
+    /// never takes (and releases) a reference to the shape.
+    #[unsafe_ignore_trace]
+    pub(crate) shape_addr: usize,
     #[unsafe_ignore_trace]
     pub(crate) slot: Slot,
     /// For a slot found on the prototype ([`SlotAttributes::PROTOTYPE`]), the shape the
@@ -40,20 +45,33 @@ pub(crate) struct CacheEntry {
     /// unique shape (and may shift its storage), so a hit is only valid while the prototype
     /// still has this shape.
     pub(crate) prototype_shape: Option<WeakShape>,
+    /// The address of [`Self::prototype_shape`] when the entry was recorded (0 for none).
+    #[unsafe_ignore_trace]
+    pub(crate) prototype_shape_addr: usize,
 }
 
 impl CacheEntry {
+    /// Whether this entry was recorded for `shape`, the live shape at `shape_addr`.
+    ///
+    /// A live allocation has a unique address, so an entry whose shape is still alive
+    /// and was recorded at the same address is the same shape.
+    #[inline]
+    fn is_for(&self, shape_addr: usize) -> bool {
+        self.shape_addr == shape_addr && self.shape.is_alive()
+    }
+
     /// Whether this is a prototype entry whose prototype no longer has the shape it had when
     /// the entry was recorded.
     fn is_prototype_stale(&self, shape: &Shape) -> bool {
         let Some(cached) = &self.prototype_shape else {
             return false;
         };
-        let Some(cached) = cached.upgrade() else {
+        if !cached.is_alive() {
             return true;
-        };
-        prototype_shape_of(shape)
-            .is_none_or(|current| current.to_addr_usize() != cached.to_addr_usize())
+        }
+        shape.prototype().is_none_or(|prototype| {
+            prototype.borrow().shape().to_addr_usize() != self.prototype_shape_addr
+        })
     }
 }
 
@@ -100,15 +118,19 @@ impl InlineCache {
             return;
         }
 
-        let prototype_shape = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-            let Some(prototype_shape) = prototype_shape_of(shape) else {
-                // A prototype slot without a prototype cannot be served from the cache.
-                return;
+        let (prototype_shape, prototype_shape_addr) =
+            if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                let Some(prototype_shape) = prototype_shape_of(shape) else {
+                    // A prototype slot without a prototype cannot be served from the cache.
+                    return;
+                };
+                (
+                    Some(WeakShape::from(&prototype_shape)),
+                    prototype_shape.to_addr_usize(),
+                )
+            } else {
+                (None, 0)
             };
-            Some(WeakShape::from(&prototype_shape))
-        } else {
-            None
-        };
 
         let mut entries = self.entries.borrow_mut();
 
@@ -116,8 +138,10 @@ impl InlineCache {
         if entries
             .try_push(CacheEntry {
                 shape: shape.into(),
+                shape_addr: shape.to_addr_usize(),
                 slot,
                 prototype_shape,
+                prototype_shape_addr,
             })
             .is_err()
         {
@@ -127,38 +151,37 @@ impl InlineCache {
         }
     }
 
-    /// Returns the cached `(Shape, Slot)` if a matching shape exists in the inline cache.
+    /// Returns the cached [`Slot`] if an entry for `shape` exists in the inline cache.
     ///
-    /// Opportunistically cleans up stale weak shape references during lookup.
-    pub(crate) fn get(&self, shape: &Shape) -> Option<(Shape, Slot)> {
+    /// A hit is an address compare plus a liveness check: no shape reference is taken.
+    /// A prototype entry is also checked against the prototype's current shape. Stale
+    /// entries are dropped on the way.
+    pub(crate) fn get(&self, shape: &Shape) -> Option<Slot> {
         if self.megamorphic.get() {
             return None;
         }
 
+        let shape_addr = shape.to_addr_usize();
         let mut entries = self.entries.borrow_mut();
         let mut i = 0;
-        let mut result = None;
-        let shape_addr = shape.to_addr_usize();
-
         while i < entries.len() {
-            if let Some(upgraded) = entries[i].shape.upgrade() {
-                if upgraded.to_addr_usize() == shape_addr {
-                    if entries[i].is_prototype_stale(&upgraded) {
-                        // The prototype was reshaped since this entry was recorded: its
-                        // cached slot may now be out of bounds or point at another property.
-                        entries.swap_remove(i);
-                        break;
-                    }
-                    result = Some((upgraded, entries[i].slot));
-                    break;
+            let entry = &entries[i];
+            if entry.is_for(shape_addr) {
+                if entry.is_prototype_stale(shape) {
+                    // The prototype was reshaped since this entry was recorded: its
+                    // cached slot may now be out of bounds or point at another property.
+                    entries.swap_remove(i);
+                    return None;
                 }
+                return Some(entry.slot);
+            }
+            if entry.shape.is_alive() {
                 i += 1;
             } else {
                 // Opportunistically clean up stale weak shapes.
                 entries.swap_remove(i);
             }
         }
-
-        result
+        None
     }
 }
