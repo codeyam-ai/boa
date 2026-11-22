@@ -16,6 +16,7 @@ mod operators;
 mod promise;
 mod spread;
 mod to_string;
+mod vm_fast_paths;
 
 use crate::{JsNativeErrorKind, JsValue, TestAction, run_test_actions};
 

@@ -524,3 +524,100 @@ fn prototype_setter_slot_is_revalidated_after_prototype_delete() -> JsResult<()>
     );
     Ok(())
 }
+
+/// A cached slot for an own property, recorded through [`InlineCache::set`].
+fn own_slot(index: u32) -> crate::object::shape::slot::Slot {
+    crate::object::shape::slot::Slot {
+        index,
+        attributes: SlotAttributes::WRITABLE,
+    }
+}
+
+/// An entry remembers its shape's address (and 0 for "no prototype shape"),
+/// which is what a hit compares instead of upgrading the weak shape.
+#[test]
+fn cache_entry_records_shape_address() {
+    let context = &mut Context::default();
+    let o = ObjectInitializer::new(context)
+        .property(js_string!("x"), 1, Attribute::all())
+        .build();
+    let shape = o.borrow().shape().clone();
+    let ic = super::InlineCache::new(js_string!("x"));
+    ic.set(&shape, own_slot(0));
+
+    let entries = ic.entries.borrow();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].shape_addr, shape.to_addr_usize());
+    assert_eq!(entries[0].prototype_shape_addr, 0);
+}
+
+/// A lookup with the recorded shape hits and returns its slot; a lookup
+/// with any other live shape misses without disturbing the entry.
+#[test]
+fn get_hits_recorded_shape_and_misses_others() {
+    let context = &mut Context::default();
+    let a = ObjectInitializer::new(context)
+        .property(js_string!("x"), 1, Attribute::all())
+        .build();
+    let b = ObjectInitializer::new(context)
+        .property(js_string!("y"), 1, Attribute::all())
+        .property(js_string!("x"), 2, Attribute::all())
+        .build();
+    let (a_shape, b_shape) = (a.borrow().shape().clone(), b.borrow().shape().clone());
+    let ic = super::InlineCache::new(js_string!("x"));
+    ic.set(&a_shape, own_slot(0));
+
+    assert_eq!(ic.get(&a_shape), Some(own_slot(0)));
+    assert_eq!(ic.get(&b_shape), None);
+    assert_eq!(ic.entries.borrow().len(), 1);
+}
+
+/// Two shapes cached at one site each get their own slot back.
+#[test]
+fn get_serves_each_polymorphic_entry() {
+    let context = &mut Context::default();
+    let a = ObjectInitializer::new(context)
+        .property(js_string!("x"), 1, Attribute::all())
+        .build();
+    let b = ObjectInitializer::new(context)
+        .property(js_string!("y"), 1, Attribute::all())
+        .property(js_string!("x"), 2, Attribute::all())
+        .build();
+    let (a_shape, b_shape) = (a.borrow().shape().clone(), b.borrow().shape().clone());
+    let ic = super::InlineCache::new(js_string!("x"));
+    ic.set(&a_shape, own_slot(0));
+    ic.set(&b_shape, own_slot(1));
+
+    assert_eq!(ic.get(&b_shape), Some(own_slot(1)));
+    assert_eq!(ic.get(&a_shape), Some(own_slot(0)));
+}
+
+/// An entry whose shape has died never hits, even when a live shape now
+/// sits at the recorded address: the address compare alone is not enough,
+/// so `is_for` also requires the weak shape to be alive.
+#[test]
+fn entry_for_dead_shape_never_hits_reused_address() {
+    let context = &mut Context::default();
+    let live = ObjectInitializer::new(context)
+        .property(js_string!("x"), 1, Attribute::all())
+        .build();
+    let live_shape = live.borrow().shape().clone();
+    let ic = super::InlineCache::new(js_string!("x"));
+    {
+        let dying = ObjectInitializer::new(context)
+            .property(js_string!("dead"), 1, Attribute::all())
+            .build();
+        let dying_shape = dying.borrow().shape().clone();
+        ic.set(&dying_shape, own_slot(0));
+    }
+    boa_gc::force_collect();
+    // Simulate the dead shape's allocation being reused by `live_shape`.
+    ic.entries.borrow_mut()[0].shape_addr = live_shape.to_addr_usize();
+    assert!(!ic.entries.borrow()[0].shape.is_alive());
+
+    assert_eq!(ic.get(&live_shape), None);
+    assert!(
+        ic.entries.borrow().is_empty(),
+        "the dead entry is cleaned up"
+    );
+}

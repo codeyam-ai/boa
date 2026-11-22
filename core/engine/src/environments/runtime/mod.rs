@@ -449,6 +449,28 @@ impl<'a> Iterator for EnvironmentChainIter<'a> {
     }
 }
 
+/// Whether an object with these internal methods assigns a property the ordinary way: every
+/// method `[[Set]]` on an existing own property goes through (`[[Set]]`, `[[HasProperty]]`,
+/// `[[GetOwnProperty]]`, `[[DefineOwnProperty]]`) is the ordinary one, so writing an own
+/// writable data property's storage directly is exactly what `[[Set]]` would do.
+fn has_ordinary_set_path(vtable: &crate::object::internal_methods::InternalObjectMethods) -> bool {
+    use crate::object::internal_methods::ORDINARY_INTERNAL_METHODS as ORDINARY;
+    use std::ptr::fn_addr_eq;
+    fn_addr_eq(vtable.__set__, ORDINARY.__set__)
+        && fn_addr_eq(vtable.__has_property__, ORDINARY.__has_property__)
+        && fn_addr_eq(vtable.__get_own_property__, ORDINARY.__get_own_property__)
+        && fn_addr_eq(
+            vtable.__define_own_property__,
+            ORDINARY.__define_own_property__,
+        )
+}
+
+/// Whether `slot` holds a data property (not an accessor) that may be overwritten.
+fn is_writable_data_slot(slot: &crate::object::shape::slot::Slot) -> bool {
+    use crate::object::shape::slot::SlotAttributes;
+    !slot.attributes.is_accessor_descriptor() && slot.attributes.contains(SlotAttributes::WRITABLE)
+}
+
 impl Context {
     /// Whether `locator` already names its runtime binding: the current environment is
     /// declarative, no `with` or sloppy direct `eval` could have shadowed it, and the binding
@@ -519,39 +541,20 @@ impl Context {
         locator: &BindingLocator,
         value: JsValue,
     ) -> Result<(), JsValue> {
-        use crate::object::{
-            internal_methods::ORDINARY_INTERNAL_METHODS, shape::slot::SlotAttributes,
-        };
-        use std::ptr::fn_addr_eq;
-
         if !matches!(locator.scope(), BindingLocatorScope::GlobalObject) {
             return Err(value);
         }
         let global = self.vm.frame().realm.global_object();
-        let vtable = global.vtable();
-        let ordinary = &ORDINARY_INTERNAL_METHODS;
-        if !(fn_addr_eq(vtable.__set__, ordinary.__set__)
-            && fn_addr_eq(vtable.__has_property__, ordinary.__has_property__)
-            && fn_addr_eq(vtable.__get_own_property__, ordinary.__get_own_property__)
-            && fn_addr_eq(
-                vtable.__define_own_property__,
-                ordinary.__define_own_property__,
-            ))
-        {
+        if !has_ordinary_set_path(global.vtable()) {
             return Err(value);
         }
         let Ok(mut object) = global.try_borrow_mut() else {
             return Err(value);
         };
         let key = crate::property::PropertyKey::from(locator.name().clone());
-        let Some(slot) = object.shape().lookup(&key) else {
+        let Some(slot) = object.shape().lookup(&key).filter(is_writable_data_slot) else {
             return Err(value);
         };
-        if slot.attributes.is_accessor_descriptor()
-            || !slot.attributes.contains(SlotAttributes::WRITABLE)
-        {
-            return Err(value);
-        }
         object.properties_mut().storage[slot.index as usize] = value;
         Ok(())
     }
