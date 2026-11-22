@@ -40,6 +40,17 @@ unsafe impl Trace for EnumBasedValue {
 }
 
 impl EnumBasedValue {
+    /// The strict-equality (`===`) answer when it follows from the two
+    /// values' int32 payloads alone, or `None` to compare them by kind.
+    #[must_use]
+    #[inline]
+    pub(crate) fn strict_equals_by_bits(&self, other: &Self) -> Option<bool> {
+        match (self, other) {
+            (Self::Integer32(x), Self::Integer32(y)) => Some(x == y),
+            _ => None,
+        }
+    }
+
     /// Returns a `InnerValue` from a Null.
     #[must_use]
     #[inline]

@@ -565,6 +565,26 @@ impl NanBoxedValue {
         bits::is_object(self.value())
     }
 
+    /// The strict-equality (`===`) answer when it follows from the bits
+    /// alone, or `None` when the values must be compared by kind.
+    ///
+    /// Identical bits are the same number, boolean, `undefined`, `null`,
+    /// object, symbol or string allocation, so they are strictly equal,
+    /// except the canonical `NaN`, which is never equal to itself. Two
+    /// int32s with different bits are different numbers.
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn strict_equals_by_bits(&self, other: &Self) -> Option<bool> {
+        let (x, y) = (self.value(), other.value());
+        if x == y {
+            return Some(!(bits::is_float(x) && f64::from_bits(x).is_nan()));
+        }
+        if bits::is_integer32(x) && bits::is_integer32(y) {
+            return Some(false);
+        }
+        None
+    }
+
     /// Returns true if a value is a boxed Symbol.
     #[must_use]
     #[inline(always)]
