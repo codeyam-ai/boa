@@ -3,7 +3,7 @@ use crate::BOA_GC;
 mod allocation;
 mod cell;
 mod erased;
-mod pacing;
+mod finalizer_safe;
 mod std_types;
 mod weak;
 mod weak_map;

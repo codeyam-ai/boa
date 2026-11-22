@@ -69,6 +69,8 @@ static SWEEPING_THREADS: AtomicUsize = AtomicUsize::new(0);
 struct GcConfig {
     /// The threshold at which the garbage collector will trigger a collection.
     threshold: usize,
+    /// The percentage of used space at which the garbage collector will trigger a collection.
+    used_space_percentage: usize,
 }
 
 // Setting the defaults to an arbitrary value currently.
@@ -78,6 +80,7 @@ impl GcConfig {
     const DEFAULT: Self = Self {
         // Start at 1MB, the nursary size for V8 is ~1-8MB and SM can be up to 16MB
         threshold: 1_048_576,
+        used_space_percentage: 70,
     };
 }
 
@@ -218,28 +221,16 @@ impl Allocator {
     fn manage_state(gc: &mut BoaGc) {
         if gc.runtime.bytes_allocated > gc.config.threshold {
             Collector::collect(gc);
-            gc.config.threshold = next_threshold(gc.runtime.bytes_allocated);
+
+            // Post collection check
+            // If the allocated bytes are still above the threshold, increase the threshold.
+            if gc.runtime.bytes_allocated
+                > gc.config.threshold / 100 * gc.config.used_space_percentage
+            {
+                gc.config.threshold =
+                    gc.runtime.bytes_allocated / gc.config.used_space_percentage * 100;
+            }
         }
-    }
-}
-
-/// The smallest collection threshold: the heap a fresh context starts with.
-const MIN_THRESHOLD: usize = GcConfig::DEFAULT.threshold;
-
-/// The heap size that triggers the next collection, given the bytes still
-/// live after one: twice the live heap, and never below [`MIN_THRESHOLD`].
-///
-/// A full collection marks the whole live heap, so its cost is proportional
-/// to the live size. Pacing the next one at a multiple of the live heap keeps
-/// the mark work per allocated byte constant as a page's heap grows, instead
-/// of collecting at a fixed interval that makes a large, steadily allocating
-/// heap spend most of its time marking.
-const fn next_threshold(live_bytes: usize) -> usize {
-    let paced = live_bytes.saturating_mul(2);
-    if paced > MIN_THRESHOLD {
-        paced
-    } else {
-        MIN_THRESHOLD
     }
 }
 

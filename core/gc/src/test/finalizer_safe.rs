@@ -1,32 +1,9 @@
-//! Collection pacing and the thread-local-free `finalizer_safe` check.
+//! The thread-local-free `finalizer_safe` check.
 
 use std::sync::atomic::Ordering;
 
 use super::run_test;
-use crate::{DropGuard, MIN_THRESHOLD, SWEEPING_THREADS, finalizer_safe, next_threshold};
-
-/// A small live heap never pulls the threshold below the starting 1MB, so
-/// a tiny page is not collected over and over.
-#[test]
-fn next_threshold_never_drops_below_minimum() {
-    assert_eq!(next_threshold(0), MIN_THRESHOLD);
-    assert_eq!(next_threshold(1024), MIN_THRESHOLD);
-    assert_eq!(next_threshold(MIN_THRESHOLD / 2), MIN_THRESHOLD);
-}
-
-/// Past the minimum, the next collection waits for the live heap to double,
-/// keeping mark work per allocated byte constant as the heap grows.
-#[test]
-fn next_threshold_is_twice_the_live_heap() {
-    assert_eq!(next_threshold(MIN_THRESHOLD), 2 * MIN_THRESHOLD);
-    assert_eq!(next_threshold(10 * MIN_THRESHOLD), 20 * MIN_THRESHOLD);
-}
-
-/// A live heap near `usize::MAX` saturates instead of overflowing.
-#[test]
-fn next_threshold_saturates() {
-    assert_eq!(next_threshold(usize::MAX), usize::MAX);
-}
+use crate::{DropGuard, SWEEPING_THREADS, finalizer_safe};
 
 /// Outside any sweep, finalizing is safe (the atomic fast answer).
 #[test]
