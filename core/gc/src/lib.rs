@@ -29,6 +29,7 @@ use std::{
     cell::{Cell, RefCell},
     mem,
     ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 pub use crate::trace::{Finalize, Trace, Tracer};
@@ -42,32 +43,47 @@ type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
 type ErasedWeakMapBoxPointer = NonNull<dyn ErasedWeakMapBox>;
 
 thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
-thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
-    config: GcConfig::default(),
-    runtime: GcRuntimeData::default(),
-    strongs: Vec::default(),
-    weaks: Vec::default(),
-    weak_maps: Vec::default(),
-}));
+thread_local!(static BOA_GC: RefCell<BoaGc> = const { RefCell::new( BoaGc {
+    config: GcConfig::DEFAULT,
+    runtime: GcRuntimeData {
+        collections: 0,
+        bytes_allocated: 0,
+    },
+    strongs: Vec::new(),
+    weaks: Vec::new(),
+    weak_maps: Vec::new(),
+}) });
+
+/// How many threads are inside a sweep or dump right now, process-wide.
+///
+/// Every `Gc` and `Ephemeron` drop has to know whether its own thread is
+/// sweeping ([`GC_DROPPING`]). Reading a thread-local on every drop is a
+/// function call on some platforms (`_tlv_get_addr` on macOS), and drops are
+/// the hottest path in the VM. While no thread is sweeping, this plain
+/// atomic load answers the question without touching thread-local storage;
+/// only while some thread is sweeping does [`finalizer_safe`] fall back to
+/// the thread-local flag.
+static SWEEPING_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy)]
 struct GcConfig {
     /// The threshold at which the garbage collector will trigger a collection.
     threshold: usize,
-    /// The percentage of used space at which the garbage collector will trigger a collection.
-    used_space_percentage: usize,
 }
 
 // Setting the defaults to an arbitrary value currently.
 //
 // TODO: Add a configure later
+impl GcConfig {
+    const DEFAULT: Self = Self {
+        // Start at 1MB, the nursary size for V8 is ~1-8MB and SM can be up to 16MB
+        threshold: 1_048_576,
+    };
+}
+
 impl Default for GcConfig {
     fn default() -> Self {
-        Self {
-            // Start at 1MB, the nursary size for V8 is ~1-8MB and SM can be up to 16MB
-            threshold: 1_048_576,
-            used_space_percentage: 70,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -102,21 +118,35 @@ struct DropGuard;
 
 impl DropGuard {
     fn new() -> Self {
+        // Set the thread's flag before announcing the sweep, so a drop on
+        // this thread that sees the count also sees the flag.
         GC_DROPPING.with(|dropping| dropping.set(true));
+        SWEEPING_THREADS.fetch_add(1, Ordering::SeqCst);
         Self
     }
 }
 
 impl Drop for DropGuard {
     fn drop(&mut self) {
+        SWEEPING_THREADS.fetch_sub(1, Ordering::SeqCst);
         GC_DROPPING.with(|dropping| dropping.set(false));
     }
 }
 
 /// Returns `true` if it is safe for a type to run [`Finalize::finalize`].
+///
+/// Only the current thread's own sweep makes finalizing unsafe, and that
+/// thread raised [`SWEEPING_THREADS`] before sweeping, so a zero count
+/// proves this thread is not sweeping without reading thread-local storage.
 #[must_use]
 #[inline]
 pub fn finalizer_safe() -> bool {
+    SWEEPING_THREADS.load(Ordering::Relaxed) == 0 || finalizer_safe_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn finalizer_safe_slow() -> bool {
     GC_DROPPING.with(|dropping| !dropping.get())
 }
 
@@ -188,16 +218,28 @@ impl Allocator {
     fn manage_state(gc: &mut BoaGc) {
         if gc.runtime.bytes_allocated > gc.config.threshold {
             Collector::collect(gc);
-
-            // Post collection check
-            // If the allocated bytes are still above the threshold, increase the threshold.
-            if gc.runtime.bytes_allocated
-                > gc.config.threshold / 100 * gc.config.used_space_percentage
-            {
-                gc.config.threshold =
-                    gc.runtime.bytes_allocated / gc.config.used_space_percentage * 100;
-            }
+            gc.config.threshold = next_threshold(gc.runtime.bytes_allocated);
         }
+    }
+}
+
+/// The smallest collection threshold: the heap a fresh context starts with.
+const MIN_THRESHOLD: usize = GcConfig::DEFAULT.threshold;
+
+/// The heap size that triggers the next collection, given the bytes still
+/// live after one: twice the live heap, and never below [`MIN_THRESHOLD`].
+///
+/// A full collection marks the whole live heap, so its cost is proportional
+/// to the live size. Pacing the next one at a multiple of the live heap keeps
+/// the mark work per allocated byte constant as a page's heap grows, instead
+/// of collecting at a fixed interval that makes a large, steadily allocating
+/// heap spend most of its time marking.
+const fn next_threshold(live_bytes: usize) -> usize {
+    let paced = live_bytes.saturating_mul(2);
+    if paced > MIN_THRESHOLD {
+        paced
+    } else {
+        MIN_THRESHOLD
     }
 }
 
