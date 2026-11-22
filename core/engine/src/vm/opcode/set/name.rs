@@ -52,14 +52,28 @@ impl SetName {
     ) -> JsResult<()> {
         let value = context.vm.get_register(value.into()).clone();
         let code_block = context.vm.frame().code_block();
+
+        // Fast path: an initialized declarative binding needs no locator clone or lookup.
+        let Err(value) =
+            context.set_static_binding(&code_block.bindings[usize::from(index)], value)
+        else {
+            return Ok(());
+        };
+
+        let code_block = context.vm.frame().code_block();
         let mut binding_locator = code_block.bindings[usize::from(index)].clone();
         let strict = code_block.strict();
 
         context.find_runtime_binding(&mut binding_locator)?;
 
+        // Fast path: a writable own data property of an ordinary global object.
+        let Err(value) = context.set_global_object_binding_fast(&binding_locator, value) else {
+            return Ok(());
+        };
+
         verify_initialized(&binding_locator, context)?;
 
-        context.set_binding(&binding_locator, value.clone(), strict)?;
+        context.set_binding(&binding_locator, value, strict)?;
 
         Ok(())
     }
@@ -93,9 +107,14 @@ impl SetNameByLocator {
             context.find_runtime_binding(&mut binding_locator)?;
         }
 
+        // Fast path: a writable own data property of an ordinary global object.
+        let Err(value) = context.set_global_object_binding_fast(&binding_locator, value) else {
+            return Ok(());
+        };
+
         verify_initialized(&binding_locator, context)?;
 
-        context.set_binding(&binding_locator, value.clone(), strict)?;
+        context.set_binding(&binding_locator, value, strict)?;
 
         Ok(())
     }

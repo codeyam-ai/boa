@@ -450,6 +450,112 @@ impl<'a> Iterator for EnvironmentChainIter<'a> {
 }
 
 impl Context {
+    /// Whether `locator` already names its runtime binding: the current environment is
+    /// declarative, no `with` or sloppy direct `eval` could have shadowed it, and the binding
+    /// was not deleted. This is the early return of [`Self::find_runtime_binding`].
+    #[inline]
+    fn is_static_binding(&self, locator: &BindingLocator) -> bool {
+        let global = self.vm.frame().realm.environment();
+        matches!(
+            self.vm.frame().environments.current_declarative_ref(global),
+            Some(env) if !env.with() && !env.poisoned()
+        ) && !self.is_deleted_binding(locator)
+    }
+
+    /// The declarative environment holding `locator`'s binding, when the locator needs no
+    /// runtime resolution and names a declarative (not object) binding.
+    #[inline]
+    fn static_declarative_env(&self, locator: &BindingLocator) -> Option<&DeclarativeEnvironment> {
+        if !self.is_static_binding(locator) {
+            return None;
+        }
+        match locator.scope() {
+            BindingLocatorScope::GlobalDeclarative => Some(self.vm.frame().realm.environment()),
+            BindingLocatorScope::Stack(index) => match self.environment_expect(index) {
+                Environment::Declarative(env) => Some(env),
+                Environment::Object(_) => None,
+            },
+            BindingLocatorScope::GlobalObject => None,
+        }
+    }
+
+    /// Reads a binding without cloning its locator or walking the environment chain.
+    ///
+    /// Returns the value when the locator names an initialized declarative binding directly,
+    /// or `None` when it needs the full lookup ([`Self::find_runtime_binding`] then
+    /// [`Self::get_binding`]), which also raises the error for an uninitialized binding.
+    #[inline]
+    pub(crate) fn get_static_binding(&self, locator: &BindingLocator) -> Option<JsValue> {
+        self.static_declarative_env(locator)?
+            .get(locator.binding_index())
+    }
+
+    /// Writes an initialized declarative binding without cloning its locator or walking the
+    /// environment chain. Returns the value back when the write needs the full path.
+    #[inline]
+    pub(crate) fn set_static_binding(
+        &self,
+        locator: &BindingLocator,
+        value: JsValue,
+    ) -> Result<(), JsValue> {
+        match self.static_declarative_env(locator) {
+            Some(env) if env.get(locator.binding_index()).is_some() => {
+                env.set(locator.binding_index(), value);
+                Ok(())
+            }
+            _ => Err(value),
+        }
+    }
+
+    /// Assigns a global-object binding (a top-level `var` or an implicit global) by writing
+    /// straight into the global object's storage, when that is all `[[Set]]` would do: the
+    /// global object has ordinary internal methods and an own, writable data property `name`.
+    ///
+    /// This is the result of the spec's `HasProperty` check (the property exists) followed by
+    /// `OrdinarySet` on an own writable data property (replace its value), without the
+    /// descriptor round trips. Returns the value back when the full path is needed.
+    pub(crate) fn set_global_object_binding_fast(
+        &self,
+        locator: &BindingLocator,
+        value: JsValue,
+    ) -> Result<(), JsValue> {
+        use crate::object::{
+            internal_methods::ORDINARY_INTERNAL_METHODS, shape::slot::SlotAttributes,
+        };
+        use std::ptr::fn_addr_eq;
+
+        if !matches!(locator.scope(), BindingLocatorScope::GlobalObject) {
+            return Err(value);
+        }
+        let global = self.vm.frame().realm.global_object();
+        let vtable = global.vtable();
+        let ordinary = &ORDINARY_INTERNAL_METHODS;
+        if !(fn_addr_eq(vtable.__set__, ordinary.__set__)
+            && fn_addr_eq(vtable.__has_property__, ordinary.__has_property__)
+            && fn_addr_eq(vtable.__get_own_property__, ordinary.__get_own_property__)
+            && fn_addr_eq(
+                vtable.__define_own_property__,
+                ordinary.__define_own_property__,
+            ))
+        {
+            return Err(value);
+        }
+        let Ok(mut object) = global.try_borrow_mut() else {
+            return Err(value);
+        };
+        let key = crate::property::PropertyKey::from(locator.name().clone());
+        let Some(slot) = object.shape().lookup(&key) else {
+            return Err(value);
+        };
+        if slot.attributes.is_accessor_descriptor()
+            || !slot.attributes.contains(SlotAttributes::WRITABLE)
+        {
+            return Err(value);
+        }
+        object.properties_mut().storage[slot.index as usize] = value;
+        Ok(())
+    }
+
     /// Gets the corresponding runtime binding of the provided `BindingLocator`, modifying
     /// its indexes in place.
     ///
