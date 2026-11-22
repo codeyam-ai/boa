@@ -283,6 +283,21 @@ impl Scope {
         }
     }
 
+    /// Returns each lexical binding of this scope as `(name, index, mutable)`.
+    ///
+    /// For the global scope these are the realm's top-level `let`, `const`
+    /// and `class` declarations, which every later script shares.
+    #[must_use]
+    pub fn lexical_bindings(&self) -> Vec<(JsString, u32, bool)> {
+        self.inner
+            .bindings
+            .borrow()
+            .iter()
+            .filter(|b| b.is_lex())
+            .map(|b| (b.name.clone(), b.index, b.is_mutable()))
+            .collect()
+    }
+
     /// Get the locator for a binding name.
     #[must_use]
     pub fn get_binding(&self, name: &JsString) -> Option<BindingLocator> {

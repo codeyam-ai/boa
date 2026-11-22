@@ -577,6 +577,7 @@ impl Context {
             && !env.poisoned()
             && !deleted_binding
         {
+            self.resolve_global_lexical(locator);
             return Ok(());
         }
 
@@ -649,7 +650,32 @@ impl Context {
             locator.set_binding_index(b.binding_index());
         }
 
+        self.resolve_global_lexical(locator);
         Ok(())
+    }
+
+    /// Points a global object `locator` at the global lexical binding of the
+    /// same name, when a script declared one after this code was compiled.
+    #[inline]
+    fn resolve_global_lexical(&self, locator: &mut BindingLocator) {
+        if matches!(locator.scope(), BindingLocatorScope::GlobalObject)
+            && let Some((slot, _)) = self.vm.frame().realm.global_lexical(locator.name())
+        {
+            locator.set_scope(BindingLocatorScope::GlobalDeclarative);
+            locator.set_binding_index(slot);
+        }
+    }
+
+    /// Whether `locator` names a global `const` (or `class`) binding, which
+    /// an assignment must not change.
+    pub(crate) fn is_immutable_global_lexical(&self, locator: &BindingLocator) -> bool {
+        matches!(locator.scope(), BindingLocatorScope::GlobalDeclarative)
+            && self
+                .vm
+                .frame()
+                .realm
+                .global_lexical(locator.name())
+                .is_some_and(|(slot, mutable)| slot == locator.binding_index() && !mutable)
     }
 
     /// Finds the object environment that contains the binding and returns the `this` value of the object environment.

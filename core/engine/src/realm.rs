@@ -72,6 +72,21 @@ struct Inner {
     host_classes: GcRefCell<FxHashMap<TypeId, StandardConstructor>>,
 
     host_defined: GcRefCell<HostDefined>,
+
+    /// Name index of the global lexical bindings, see [`Realm::global_lexical`].
+    // Safety: holds only strings and integers, nothing to trace.
+    #[unsafe_ignore_trace]
+    lexical_index: std::cell::RefCell<GlobalLexicalIndex>,
+}
+
+/// The realm's global `let`/`const`/`class` bindings by name, rebuilt when
+/// the global declarative environment grows.
+#[derive(Default)]
+struct GlobalLexicalIndex {
+    /// Global environment slots the index was built for.
+    slots: usize,
+    /// Binding name to `(slot index, mutable)`.
+    names: FxHashMap<JsString, (u32, bool)>,
 }
 
 impl Realm {
@@ -99,6 +114,7 @@ impl Realm {
                 template_map: GcRefCell::default(),
                 loaded_modules: GcRefCell::default(),
                 host_classes: GcRefCell::default(),
+                lexical_index: std::cell::RefCell::default(),
                 host_defined: GcRefCell::default(),
             }),
         };
@@ -197,6 +213,40 @@ impl Realm {
         if bindings.len() < binding_number as usize {
             bindings.resize(binding_number as usize, None);
         }
+    }
+
+    /// The global environment slot and mutability of the top-level
+    /// `let`/`const`/`class` binding `name`, if a script in this realm has
+    /// declared one.
+    ///
+    /// Code compiled before a later script declared `name` refers to it as a
+    /// global object property; this is how the runtime lookup finds the
+    /// lexical binding instead (the global declarative record comes before
+    /// the global object one).
+    pub(crate) fn global_lexical(&self, name: &JsString) -> Option<(u32, bool)> {
+        let slots = self
+            .environment()
+            .kind()
+            .as_global()
+            .expect("Realm should only store global environments")
+            .bindings()
+            .borrow()
+            .len();
+        if slots == 0 {
+            return None;
+        }
+        let mut index = self.inner.lexical_index.borrow_mut();
+        if index.slots != slots {
+            index.names = self
+                .scope()
+                .lexical_bindings()
+                .into_iter()
+                .filter(|&(_, slot, _)| (slot as usize) < slots)
+                .map(|(name, slot, mutable)| (name, (slot, mutable)))
+                .collect();
+            index.slots = slots;
+        }
+        index.names.get(name).copied()
     }
 
     pub(crate) fn push_template(&self, site: u64, template: JsObject) {

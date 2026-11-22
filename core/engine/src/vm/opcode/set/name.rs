@@ -160,5 +160,14 @@ fn verify_initialized(locator: &BindingLocator, context: &mut Context) -> JsResu
         }
     }
 
+    if context.is_immutable_global_lexical(locator) {
+        return Err(JsNativeError::typ()
+            .with_message(format!(
+                "cannot assign to constant binding `{}`",
+                locator.name().to_std_string_escaped()
+            ))
+            .into());
+    }
+
     Ok(())
 }
