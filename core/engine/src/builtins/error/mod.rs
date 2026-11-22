@@ -34,6 +34,7 @@ pub(crate) mod aggregate;
 pub(crate) mod eval;
 pub(crate) mod range;
 pub(crate) mod reference;
+pub(crate) mod suppressed;
 pub(crate) mod syntax;
 pub(crate) mod r#type;
 pub(crate) mod uri;
@@ -42,6 +43,7 @@ pub(crate) mod uri;
 mod tests;
 
 pub(crate) use self::aggregate::AggregateError;
+pub(crate) use self::suppressed::SuppressedError;
 pub(crate) use self::eval::EvalError;
 pub(crate) use self::range::RangeError;
 pub(crate) use self::reference::ReferenceError;
@@ -203,7 +205,7 @@ impl IntrinsicObject for Error {
                 accessor_attribute,
             );
 
-        #[cfg(feature = "experimental")]
+        #[cfg(any(feature = "experimental", feature = "shipped-es2026"))]
         let builder = builder.static_method(Error::is_error, js_string!("isError"), 1);
 
         builder.build();
@@ -424,7 +426,7 @@ impl Error {
     /// Returns a boolean indicating whether the argument is a built-in Error instance or not.
     ///
     /// [spec]: https://tc39.es/proposal-is-error/#sec-error.iserror
-    #[cfg(feature = "experimental")]
+    #[cfg(any(feature = "experimental", feature = "shipped-es2026"))]
     #[allow(clippy::unnecessary_wraps)]
     fn is_error(_: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Return IsError(arg).

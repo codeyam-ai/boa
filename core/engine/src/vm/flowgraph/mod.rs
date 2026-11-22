@@ -340,6 +340,11 @@ impl CodeBlock {
                 | Instruction::ValueNotNullOrUndefined { .. }
                 | Instruction::RestParameterInit { .. }
                 | Instruction::PushValueToArray { .. }
+                | Instruction::CreateDisposeScope { .. }
+                | Instruction::CreateAsyncDisposeScope { .. }
+                | Instruction::AddDisposableResource { .. }
+                | Instruction::DisposeResources { .. }
+                | Instruction::AsyncDisposeResources { .. }
                 | Instruction::PushElisionToArray { .. }
                 | Instruction::PushIteratorToArray { .. }
                 | Instruction::StoreNewArray { .. }
@@ -428,12 +433,7 @@ impl CodeBlock {
                 | Instruction::Reserved51
                 | Instruction::Reserved52
                 | Instruction::Reserved53
-                | Instruction::Reserved54
-                | Instruction::Reserved55
-                | Instruction::Reserved56
-                | Instruction::Reserved57
-                | Instruction::Reserved58
-                | Instruction::Reserved59 => unreachable!("Reserved opcodes are unreachable"),
+                | Instruction::Reserved54 => unreachable!("Reserved opcodes are unreachable"),
             }
         }
 

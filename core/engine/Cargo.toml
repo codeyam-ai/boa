@@ -78,7 +78,12 @@ temporal = ["dep:icu_calendar", "dep:temporal_rs", "dep:timezone_provider", "tim
 system-time-zone = ["dep:iana-time-zone"]
 
 # Enable experimental features, like Stage 3 proposals.
-experimental = []
+experimental = ["shipped-es2026"]
+
+# Enable the Stage 3/4 features that already ship in Chrome (Error.isError,
+# Atomics.pause, ArrayBuffer transfer/detached, Array.fromAsync) without the
+# unshipped proposals that stay behind `experimental`.
+shipped-es2026 = []
 
 # Enable binding to JS APIs for system related utilities.
 js = ["dep:web-time", "dep:getrandom", "getrandom/wasm_js", "time/wasm-bindgen"]

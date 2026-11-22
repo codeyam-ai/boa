@@ -11,6 +11,7 @@ mod tests;
 mod utils;
 pub(crate) use utils::*;
 
+mod info;
 mod options;
 
 use crate::{
@@ -83,6 +84,17 @@ impl IntrinsicObject for Locale {
             .method(Self::maximize, js_string!("maximize"), 0)
             .method(Self::minimize, js_string!("minimize"), 0)
             .method(Self::to_string, js_string!("toString"), 0)
+            .method(info::get_calendars, js_string!("getCalendars"), 0)
+            .method(info::get_collations, js_string!("getCollations"), 0)
+            .method(info::get_hour_cycles, js_string!("getHourCycles"), 0)
+            .method(
+                info::get_numbering_systems,
+                js_string!("getNumberingSystems"),
+                0,
+            )
+            .method(info::get_time_zones, js_string!("getTimeZones"), 0)
+            .method(info::get_text_info, js_string!("getTextInfo"), 0)
+            .method(info::get_week_info, js_string!("getWeekInfo"), 0)
             .accessor(
                 js_string!("baseName"),
                 Some(base_name),
@@ -163,7 +175,7 @@ impl BuiltInObject for Locale {
 
 impl BuiltInConstructor for Locale {
     const CONSTRUCTOR_ARGUMENTS: usize = 1;
-    const PROTOTYPE_STORAGE_SLOTS: usize = 26;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 33;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 0;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =

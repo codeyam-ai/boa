@@ -750,6 +750,22 @@ impl CodeBlock {
             Instruction::PushValueToArray { value, array } => {
                 format!("value:{value}, array:{array}")
             }
+            Instruction::CreateDisposeScope { dst }
+            | Instruction::CreateAsyncDisposeScope { dst } => format!("dst:{dst}"),
+            Instruction::AddDisposableResource { scope, value } => {
+                format!("scope:{scope}, value:{value}")
+            }
+            Instruction::DisposeResources {
+                scope,
+                has_error,
+                error,
+            } => format!("scope:{scope}, has_error:{has_error}, error:{error}"),
+            Instruction::AsyncDisposeResources {
+                scope,
+                has_error,
+                error,
+                dst,
+            } => format!("scope:{scope}, has_error:{has_error}, error:{error}, dst:{dst}"),
             Instruction::PushElisionToArray { array }
             | Instruction::PushIteratorToArray { array } => {
                 format!("array:{array}")
@@ -928,12 +944,7 @@ impl CodeBlock {
             | Instruction::Reserved51
             | Instruction::Reserved52
             | Instruction::Reserved53
-            | Instruction::Reserved54
-            | Instruction::Reserved55
-            | Instruction::Reserved56
-            | Instruction::Reserved57
-            | Instruction::Reserved58
-            | Instruction::Reserved59 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved54 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

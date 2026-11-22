@@ -88,7 +88,27 @@ pub(crate) use declarations::{
 };
 pub(crate) use function::FunctionCompiler;
 pub(crate) use jump_control::JumpControlInfo;
+use jump_control::JumpControlInfoFlags;
 pub(crate) use register::*;
+
+/// Whether a statement list declares `using` bindings directly: `Some(true)` if any is an
+/// `await using` (the list then disposes asynchronously), `Some(false)` for only sync
+/// `using`, `None` for neither.
+fn statement_list_using_kind(list: &StatementList) -> Option<bool> {
+    let mut kind = None;
+    for item in list.statements() {
+        if let StatementListItem::Declaration(decl) = item
+            && let Declaration::Lexical(lexical) = decl.as_ref()
+        {
+            match lexical {
+                LexicalDeclaration::AwaitUsing(_) => return Some(true),
+                LexicalDeclaration::Using(_) => kind = Some(false),
+                _ => {}
+            }
+        }
+    }
+    kind
+}
 
 pub(crate) trait ToJsString {
     fn to_js_string(&self, interner: &Interner) -> JsString;
@@ -541,6 +561,10 @@ pub struct ByteCompiler<'ctx> {
     /// Avoids repeated `GetName` environment lookups for immutable bindings.
     const_binding_cache: FxHashMap<BindingLocator, u32>,
 
+    /// Registers holding the dispose scopes of the enclosing statement lists with
+    /// `using` declarations, innermost last.
+    dispose_scopes: Vec<u32>,
+
     jump_info: Vec<JumpControlInfo>,
 
     /// Used to handle exception throws that escape the async function types.
@@ -668,6 +692,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             names_map: FxHashMap::default(),
             bindings_map: FxHashMap::default(),
             const_binding_cache: FxHashMap::default(),
+            dispose_scopes: Vec::new(),
             jump_info: Vec::new(),
             async_handler: None,
             json_parse,
@@ -1707,7 +1732,143 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     /// Compile a [`StatementList`].
+    ///
+    /// A list that declares `using` / `await using` bindings directly runs inside a
+    /// dispose scope (see [`Self::compile_statement_list_disposing`]).
     pub fn compile_statement_list(&mut self, list: &StatementList, use_expr: bool, block: bool) {
+        if let Some(is_async) = statement_list_using_kind(list) {
+            self.compile_statement_list_disposing(list, use_expr, block, is_async);
+            return;
+        }
+        self.compile_statement_list_items(list, use_expr, block);
+    }
+
+    /// Compile a statement list whose `using` declarations dispose on every exit.
+    ///
+    /// Equivalent to `try { list } finally { DisposeResources(scope, completion) }`:
+    /// normal completion, `break` / `continue` / `return` (through the finally jump table),
+    /// a `throw` (the pending error, wrapped in `SuppressedError` if a disposer throws too)
+    /// and a generator `return()` all dispose the resources in reverse order.
+    fn compile_statement_list_disposing(
+        &mut self,
+        list: &StatementList,
+        use_expr: bool,
+        block: bool,
+        is_async: bool,
+    ) {
+        let scope = self.push_dispose_scope(is_async);
+
+        let has_error = self.register_allocator.alloc();
+        let error = self.register_allocator.alloc();
+        let generator_return = self.register_allocator.alloc();
+        let finally_re_throw = self.register_allocator.alloc();
+        let finally_jump_index = self.register_allocator.alloc();
+        self.bytecode.emit_store_false(has_error.variable());
+        self.bytecode.emit_store_false(generator_return.variable());
+        self.bytecode.emit_store_true(finally_re_throw.variable());
+        self.bytecode.emit_store_zero(finally_jump_index.variable());
+        self.push_try_with_finally_control_info(&finally_re_throw, &finally_jump_index, use_expr);
+
+        let try_handler = self.push_handler();
+        self.compile_statement_list_items(list, use_expr, block);
+        self.bytecode.emit_store_false(finally_re_throw.variable());
+        let finally = self.jump();
+        self.patch_handler(try_handler);
+
+        // Exceptional exit: capture the pending error. `Exception` re-throws the empty
+        // exception of a generator `return()`, which lands on `catch_handler` instead.
+        let catch_handler = self.push_handler();
+        self.bytecode.emit_exception(error.variable());
+        self.bytecode.emit_store_true(has_error.variable());
+        let no_throw = self.jump();
+        self.patch_handler(catch_handler);
+        self.bytecode.emit_store_true(generator_return.variable());
+
+        self.patch_jump(no_throw);
+        self.patch_jump(finally);
+
+        let finally_start = self.next_opcode_location();
+        self.jump_info
+            .last_mut()
+            .expect("there should be a try block")
+            .flags |= JumpControlInfoFlags::IN_FINALLY;
+
+        // DisposeResources keeps the statement list's completion value.
+        let accumulator = self.register_allocator.alloc();
+        self.bytecode
+            .emit_set_register_from_accumulator(accumulator.variable());
+        self.emit_dispose_resources_of(&scope, &has_error, &error, is_async);
+        self.bytecode.emit_set_accumulator(accumulator.variable());
+        self.register_allocator.dealloc(accumulator);
+
+        // A pending error was re-thrown by DisposeResources; only a generator `return()`
+        // still needs to continue unwinding here.
+        let do_not_throw_exit = self.jump_if_false(&finally_re_throw);
+        let not_generator_return = self.jump_if_false(&generator_return);
+        self.bytecode.emit_re_throw();
+        self.patch_jump(not_generator_return);
+        self.bytecode.emit_throw(error.variable());
+        self.patch_jump(do_not_throw_exit);
+        self.pop_try_with_finally_control_info(finally_start);
+
+        self.register_allocator.dealloc(finally_re_throw);
+        self.register_allocator.dealloc(finally_jump_index);
+        self.register_allocator.dealloc(generator_return);
+        self.register_allocator.dealloc(error);
+        self.register_allocator.dealloc(has_error);
+        self.dispose_scopes.pop();
+        self.register_allocator.dealloc(scope);
+    }
+
+    /// Allocate a register holding a fresh (async) dispose scope and make it the
+    /// innermost entry of `dispose_scopes`.
+    fn push_dispose_scope(&mut self, is_async: bool) -> Register {
+        let scope = self.register_allocator.alloc();
+        if is_async {
+            self.bytecode
+                .emit_create_async_dispose_scope(scope.variable());
+        } else {
+            self.bytecode.emit_create_dispose_scope(scope.variable());
+        }
+        self.dispose_scopes.push(scope.index());
+        scope
+    }
+
+    /// Emit `DisposeResources(scope, completion)`: the async form awaits the promise
+    /// `AsyncDisposeResources` returns and resumes the generator with its result.
+    fn emit_dispose_resources_of(
+        &mut self,
+        scope: &Register,
+        has_error: &Register,
+        error: &Register,
+        is_async: bool,
+    ) {
+        if !is_async {
+            self.bytecode.emit_dispose_resources(
+                scope.variable(),
+                has_error.variable(),
+                error.variable(),
+            );
+            return;
+        }
+        let promise = self.register_allocator.alloc();
+        self.bytecode.emit_async_dispose_resources(
+            scope.variable(),
+            has_error.variable(),
+            error.variable(),
+            promise.variable(),
+        );
+        self.bytecode.emit_await(promise.variable());
+        let resume_kind = self.register_allocator.alloc();
+        self.pop_into_register(&resume_kind);
+        self.pop_into_register(&promise);
+        self.generator_next(&promise, &resume_kind);
+        self.register_allocator.dealloc(resume_kind);
+        self.register_allocator.dealloc(promise);
+    }
+
+    /// Compile the items of a [`StatementList`].
+    fn compile_statement_list_items(&mut self, list: &StatementList, use_expr: bool, block: bool) {
         if use_expr || self.jump_control_info_has_use_expr() {
             let mut use_expr_index = 0;
             for (i, statement) in list.statements().iter().enumerate() {
@@ -2295,89 +2456,58 @@ impl<'ctx> ByteCompiler<'ctx> {
                     }
                 }
             }
-            LexicalDeclaration::Using(decls) => {
-                // For each using declaration, we need to:
-                // 1. Evaluate the initializer
-                // 2. Add the resource to the disposal stack
-                // 3. Bind the variable
+            LexicalDeclaration::Using(decls) | LexicalDeclaration::AwaitUsing(decls) => {
+                // `using x = init` / `await using x = init`: evaluate the initializer,
+                // AddDisposableResource(scope, value, hint) — which throws a TypeError
+                // for a value without a dispose method — then bind the variable. The
+                // enclosing statement list's dispose scope (see
+                // `compile_statement_list_disposing`) disposes it on exit.
                 for variable in decls.as_ref() {
+                    // A binding no closure captures lives in a persistent register (as
+                    // `let` / `const` do), registered only after the initializer so TDZ
+                    // checks still fire inside it.
+                    if let Binding::Identifier(ident) = variable.binding() {
+                        let ident = ident.to_js_string(self.interner());
+                        let binding = self.lexical_scope.get_identifier_reference(ident.clone());
+                        if binding.local() {
+                            let reg = self.register_allocator.alloc_persistent();
+                            if let Some(init) = variable.init() {
+                                self.compile_expr(init, &reg);
+                            } else {
+                                self.bytecode.emit_store_undefined(reg.variable());
+                            }
+                            if let Some(&scope) = self.dispose_scopes.last() {
+                                self.bytecode
+                                    .emit_add_disposable_resource(scope.into(), reg.variable());
+                            }
+                            self.local_binding_registers.insert(binding, reg.index());
+                            continue;
+                        }
+                    }
+                    let value = self.register_allocator.alloc();
+                    if let Some(init) = variable.init() {
+                        self.compile_expr(init, &value);
+                    } else {
+                        self.bytecode.emit_store_undefined(value.variable());
+                    }
+                    if let Some(&scope) = self.dispose_scopes.last() {
+                        self.bytecode
+                            .emit_add_disposable_resource(scope.into(), value.variable());
+                    }
                     match variable.binding() {
                         Binding::Identifier(ident) => {
                             let ident = ident.to_js_string(self.interner());
-                            let value = self.register_allocator.alloc();
-
-                            if let Some(init) = variable.init() {
-                                self.compile_expr(init, &value);
-                            } else {
-                                self.bytecode.emit_store_undefined(value.variable());
-                            }
-
-                            // TODO(@abhinavs1920): Add resource to disposal stack
-                            // For now, we just bind the variable like a let declaration
-                            // Full implementation will add: AddDisposableResource opcode
-
                             self.emit_binding(BindingOpcode::InitLexical, ident, &value);
-                            self.register_allocator.dealloc(value);
                         }
                         Binding::Pattern(pattern) => {
-                            let value = self.register_allocator.alloc();
-
-                            if let Some(init) = variable.init() {
-                                self.compile_expr(init, &value);
-                            } else {
-                                self.bytecode.emit_store_undefined(value.variable());
-                            }
-
-                            // TODO: Same as above
-
                             self.compile_declaration_pattern(
                                 pattern,
                                 BindingOpcode::InitLexical,
                                 &value,
                             );
-                            self.register_allocator.dealloc(value);
                         }
                     }
-                }
-            }
-            LexicalDeclaration::AwaitUsing(decls) => {
-                for variable in decls.as_ref() {
-                    match variable.binding() {
-                        Binding::Identifier(ident) => {
-                            let ident = ident.to_js_string(self.interner());
-                            let value = self.register_allocator.alloc();
-
-                            if let Some(init) = variable.init() {
-                                self.compile_expr(init, &value);
-                            } else {
-                                self.bytecode.emit_store_undefined(value.variable());
-                            }
-
-                            // TODO: Add resource to async disposal stack
-                            // For now, we just bind the variable like a let declaration
-                            // Full implementation will add: AddAsyncDisposableResource opcode
-
-                            self.emit_binding(BindingOpcode::InitLexical, ident, &value);
-                            self.register_allocator.dealloc(value);
-                        }
-                        Binding::Pattern(pattern) => {
-                            let value = self.register_allocator.alloc();
-
-                            if let Some(init) = variable.init() {
-                                self.compile_expr(init, &value);
-                            } else {
-                                self.bytecode.emit_store_undefined(value.variable());
-                            }
-
-                            // TODO: SAME
-                            self.compile_declaration_pattern(
-                                pattern,
-                                BindingOpcode::InitLexical,
-                                &value,
-                            );
-                            self.register_allocator.dealloc(value);
-                        }
-                    }
+                    self.register_allocator.dealloc(value);
                 }
             }
         }

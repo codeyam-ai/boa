@@ -1216,7 +1216,7 @@ impl JsPromise {
         }
     }
 
-    #[cfg(feature = "experimental")]
+    #[cfg(any(feature = "experimental", feature = "shipped-es2026"))]
     pub(crate) fn await_native(
         &self,
         continuation: crate::native_function::NativeCoroutine,

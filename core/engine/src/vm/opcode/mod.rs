@@ -33,6 +33,7 @@ mod control_flow;
 mod copy;
 mod define;
 mod delete;
+mod dispose;
 mod environment;
 mod function;
 mod generator;
@@ -61,6 +62,8 @@ pub(crate) use r#await::*;
 pub(crate) use binary_ops::*;
 #[doc(inline)]
 pub(crate) use call::*;
+#[doc(inline)]
+pub(crate) use dispose::*;
 #[doc(inline)]
 pub(crate) use concat::*;
 #[doc(inline)]
@@ -2260,16 +2263,44 @@ generate_opcodes! {
     Reserved53 => Reserved,
     /// Reserved [`Opcode`].
     Reserved54 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved55 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved56 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved57 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved58 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved59 => Reserved,
+    /// Create the sync dispose scope of a block, function body or module with `using`
+    /// declarations.
+    ///
+    /// - Registers:
+    ///   - Output: dst
+    CreateDisposeScope { dst: RegisterOperand },
+
+    /// Create the async dispose scope of a block, function body or module with
+    /// `await using` declarations.
+    ///
+    /// - Registers:
+    ///   - Output: dst
+    CreateAsyncDisposeScope { dst: RegisterOperand },
+
+    /// `AddDisposableResource(scope, value, hint)` for a `using` / `await using` binding.
+    ///
+    /// - Registers:
+    ///   - Input: scope, value
+    AddDisposableResource { scope: RegisterOperand, value: RegisterOperand },
+
+    /// `DisposeResources(scope, completion)` for a sync scope; throws the final error.
+    ///
+    /// - Registers:
+    ///   - Input: scope, has_error, error
+    DisposeResources { scope: RegisterOperand, has_error: RegisterOperand, error: RegisterOperand },
+
+    /// `DisposeResources(scope, completion)` for an async scope; stores the promise of
+    /// the final completion in dst, for the compiler to await.
+    ///
+    /// - Registers:
+    ///   - Input: scope, has_error, error
+    ///   - Output: dst
+    AsyncDisposeResources {
+        scope: RegisterOperand,
+        has_error: RegisterOperand,
+        error: RegisterOperand,
+        dst: RegisterOperand
+    },
     /// Declare `var` type variable during eval declaration instantiation.
     ///
     /// - Operands:

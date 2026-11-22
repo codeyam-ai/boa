@@ -11,10 +11,11 @@ use icu_provider_source::{CoverageLevel, SourceDataProvider};
 const EXPORT_PATH: &str = "core/icu_provider/data";
 
 /// The `icu_experimental` markers behind `Intl.NumberFormat`'s currency,
-/// percent and unit styles and `Intl.DisplayNames`.
+/// percent and unit styles, `Intl.DisplayNames` and `Intl.DurationFormat`.
 const EXPERIMENTAL_MARKERS: &[DataMarkerInfo] = {
     use icu_experimental::dimension::provider::{currency, percent, units};
     use icu_experimental::displaynames::provider as dn;
+    use icu_experimental::duration::provider::DigitalDurationDataV1;
     use icu_provider::DataMarker;
     use units::categorized_display_names as cdn;
     &[
@@ -31,6 +32,8 @@ const EXPERIMENTAL_MARKERS: &[DataMarkerInfo] = {
         cdn::UnitsNamesAreaExtendedV1::INFO,
         cdn::UnitsNamesDurationCoreV1::INFO,
         cdn::UnitsNamesDurationExtendedV1::INFO,
+        cdn::UnitsNamesDurationOutlierV1::INFO,
+        DigitalDurationDataV1::INFO,
         cdn::UnitsNamesLengthCoreV1::INFO,
         cdn::UnitsNamesLengthExtendedV1::INFO,
         cdn::UnitsNamesMassCoreV1::INFO,
