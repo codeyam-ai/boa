@@ -14,7 +14,7 @@
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl
 
 use crate::{
-    Context, JsArgs, JsData, JsResult, JsString, JsValue,
+    Context, JsArgs, JsData, JsNativeError, JsResult, JsString, JsValue,
     builtins::{Array, BuiltInBuilder, BuiltInObject, IntrinsicObject},
     context::{icu::IntlProvider, intrinsics::Intrinsics},
     js_string,
@@ -32,8 +32,8 @@ use static_assertions::const_assert;
 
 pub(crate) use self::{
     collator::Collator, date_time_format::DateTimeFormat, display_names::DisplayNames,
-    duration_format::DurationFormat, list_format::ListFormat, locale::Locale, number_format::NumberFormat,
-    plural_rules::PluralRules, segmenter::Segmenter,
+    duration_format::DurationFormat, list_format::ListFormat, locale::Locale,
+    number_format::NumberFormat, plural_rules::PluralRules, segmenter::Segmenter,
 };
 
 /// Macro to easily implement `ServicePreferences`.
@@ -203,6 +203,11 @@ impl IntrinsicObject for Intl {
                 js_string!("getCanonicalLocales"),
                 1,
             )
+            .static_method(
+                Self::supported_values_of,
+                js_string!("supportedValuesOf"),
+                1,
+            )
             .build();
     }
 
@@ -239,6 +244,144 @@ impl Intl {
         // 2. Return CreateArrayFromList(ll).
         Ok(JsValue::new(Array::create_array_from_list(
             ll.into_iter().map(|loc| js_string!(loc.to_string()).into()),
+            context,
+        )))
+    }
+
+    /// `Intl.supportedValuesOf ( key )`
+    ///
+    /// [spec]: https://tc39.es/ecma402/#sec-intl.supportedvaluesof
+    pub(crate) fn supported_values_of(
+        _: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let key = args
+            .get_or_undefined(0)
+            .to_string(context)?
+            .to_std_string_escaped();
+        let values: Vec<String> = match key.as_str() {
+            "calendar" => vec![
+                "buddhist",
+                "chinese",
+                "coptic",
+                "dangi",
+                "ethioaa",
+                "ethiopic",
+                "gregory",
+                "hebrew",
+                "indian",
+                "islamic-civil",
+                "islamic-tbla",
+                "islamic-umalqura",
+                "iso8601",
+                "japanese",
+                "persian",
+                "roc",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            "collation" => vec![
+                "emoji", "eor", "phonebk", "pinyin", "searchjl", "stroke", "trad", "unihan",
+                "zhuyin",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            "currency" => vec![
+                "AUD", "CAD", "CHF", "CNY", "EUR", "GBP", "HKD", "INR", "JPY", "KRW", "MXN", "NOK",
+                "NZD", "SEK", "SGD", "USD",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            "numberingSystem" => {
+                const CANDIDATES: &[&str] = &[
+                    "adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah", "cakm",
+                    "cham", "deva", "diak", "fullwide", "gara", "gong", "gonm", "gujr", "gukh",
+                    "guru", "hanidec", "hmng", "hmnp", "java", "kali", "kawi", "khmr", "knda",
+                    "krai", "lana", "lanatham", "laoo", "latn", "lepc", "limb", "mathbold",
+                    "mathdbl", "mathmono", "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo",
+                    "mtei", "mymr", "mymrepka", "mymrpao", "mymrshan", "mymrtlng", "nagm", "newa",
+                    "nkoo", "olck", "onao", "orya", "osma", "outlined", "rohg", "saur", "segment",
+                    "shrd", "sind", "sinh", "sora", "sund", "sunu", "takr", "talu", "tamldec",
+                    "telu", "thai", "tibt", "tirh", "tnsa", "tols", "vaii", "wara", "wcho",
+                ];
+                let provider = context.intl_provider();
+                CANDIDATES
+                    .iter()
+                    .copied()
+                    .filter(|nu| {
+                        let attr = DataMarkerAttributes::from_str_or_panic(nu);
+                        locale::validate_extension::<icu_decimal::provider::DecimalDigitsV1>(
+                            &LanguageIdentifier::UNKNOWN,
+                            attr,
+                            provider,
+                        )
+                    })
+                    .map(String::from)
+                    .collect()
+            }
+            "timeZone" => vec!["UTC".to_owned()],
+            "unit" => vec![
+                "acre",
+                "bit",
+                "byte",
+                "celsius",
+                "centimeter",
+                "day",
+                "degree",
+                "fahrenheit",
+                "fluid-ounce",
+                "foot",
+                "gallon",
+                "gigabit",
+                "gigabyte",
+                "gram",
+                "hectare",
+                "hour",
+                "inch",
+                "kilobit",
+                "kilobyte",
+                "kilogram",
+                "kilometer",
+                "liter",
+                "megabit",
+                "megabyte",
+                "meter",
+                "microsecond",
+                "mile",
+                "mile-scandinavian",
+                "milliliter",
+                "millimeter",
+                "millisecond",
+                "minute",
+                "month",
+                "nanosecond",
+                "ounce",
+                "percent",
+                "petabyte",
+                "pound",
+                "second",
+                "stone",
+                "terabit",
+                "terabyte",
+                "week",
+                "yard",
+                "year",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            _ => {
+                return Err(JsNativeError::range()
+                    .with_message(format!("invalid key `{key}` for `Intl.supportedValuesOf`"))
+                    .into());
+            }
+        };
+        Ok(JsValue::new(Array::create_array_from_list(
+            values.into_iter().map(|v| js_string!(v).into()),
             context,
         )))
     }

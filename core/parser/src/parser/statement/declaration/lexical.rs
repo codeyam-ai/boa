@@ -100,17 +100,27 @@ where
                 self.loop_init,
             )
             .parse(cursor, interner)?,
-            TokenKind::Keyword((Keyword::Using, false)) => BindingList::new(
-                self.allow_in,
-                self.allow_yield,
-                self.allow_await,
-                DeclarationType::Using,
-                self.loop_init,
-            )
-            .parse(cursor, interner)?,
+            TokenKind::Keyword((Keyword::Using, false)) => {
+                if cursor
+                    .peek_no_skip_line_term(0, interner)?
+                    .is_some_and(|t| t.kind() == &TokenKind::LineTerminator)
+                {
+                    return Err(Error::general(
+                        "Unexpected line terminator after 'using'",
+                        tok.span().start(),
+                    ));
+                }
+                BindingList::new(
+                    self.allow_in,
+                    self.allow_yield,
+                    self.allow_await,
+                    DeclarationType::Using,
+                    self.loop_init,
+                )
+                .parse(cursor, interner)?
+            }
             TokenKind::Keyword((Keyword::Await, false)) => {
-                // Per spec: <https://arai-a.github.io/ecma262-compare/snapshot.html?pr=3000#prod-LexicalDeclaration>
-                // `await using` is only valid when [+Await] is true
+                // Per spec: `await using` is only valid when [+Await] is true
                 if !self.allow_await.0 {
                     return Err(Error::general(
                         "Unexpected token 'await'",
@@ -118,11 +128,9 @@ where
                     ));
                 }
 
-                // Per spec: <https://arai-a.github.io/ecma262-compare/snapshot.html?pr=3000#prod-AwaitUsingDeclarationHead>
-                // There must be [no LineTerminator here] between `await` and `using`
+                // [no LineTerminator here] between `await` and `using`
                 let next_tok = cursor.peek_no_skip_line_term(0, interner).or_abrupt()?;
 
-                // Check if next token is a line terminator
                 if next_tok.kind() == &TokenKind::LineTerminator {
                     return Err(Error::general(
                         "Unexpected token 'await'",
@@ -130,9 +138,18 @@ where
                     ));
                 }
 
-                // Check if this is `await using`
                 if matches!(next_tok.kind(), TokenKind::Keyword((Keyword::Using, false))) {
                     cursor.advance(interner); // consume 'using'
+                    // [no LineTerminator here] between `using` and BindingIdentifier
+                    if cursor
+                        .peek_no_skip_line_term(0, interner)?
+                        .is_some_and(|t| t.kind() == &TokenKind::LineTerminator)
+                    {
+                        return Err(Error::general(
+                            "Unexpected line terminator after 'await using'",
+                            tok.span().start(),
+                        ));
+                    }
                     BindingList::new(
                         self.allow_in,
                         self.allow_yield,
@@ -185,12 +202,97 @@ pub(crate) fn allowed_token_after_let(token: Option<&Token>) -> bool {
         Some(
             TokenKind::IdentifierName(_)
                 | TokenKind::Keyword((
-                    Keyword::Await | Keyword::Yield | Keyword::Let | Keyword::Async | Keyword::Of,
+                    Keyword::Await
+                        | Keyword::Yield
+                        | Keyword::Let
+                        | Keyword::Async
+                        | Keyword::Of
+                        | Keyword::Using,
                     _
                 ))
                 | TokenKind::Punctuator(Punctuator::OpenBlock | Punctuator::OpenBracket),
         )
     )
+}
+
+/// Check if the given token can start a `BindingIdentifier` after `using` / `await using`.
+pub(crate) fn allowed_token_after_using(token: Option<&Token>) -> bool {
+    matches!(
+        token.map(Token::kind),
+        Some(
+            TokenKind::IdentifierName(_)
+                | TokenKind::Keyword((
+                    Keyword::Await
+                        | Keyword::Yield
+                        | Keyword::Let
+                        | Keyword::Async
+                        | Keyword::Of
+                        | Keyword::Using,
+                    _
+                ))
+        )
+    )
+}
+
+/// Skip any buffered leading `LineTerminator` tokens and return the index of the first
+/// non-line-terminator token for `peek_no_skip_line_term`.
+fn first_non_line_term_index<R: ReadChar>(
+    cursor: &mut Cursor<R>,
+    interner: &mut Interner,
+) -> ParseResult<usize> {
+    let mut idx = 0;
+    while cursor
+        .peek_no_skip_line_term(idx, interner)?
+        .is_some_and(|t| t.kind() == &TokenKind::LineTerminator)
+    {
+        idx += 1;
+    }
+    Ok(idx)
+}
+
+/// Returns `true` if the cursor is positioned at `using [no LineTerminator here] BindingIdentifier`.
+pub(crate) fn is_using_declaration<R: ReadChar>(
+    cursor: &mut Cursor<R>,
+    interner: &mut Interner,
+) -> ParseResult<bool> {
+    let idx = first_non_line_term_index(cursor, interner)?;
+    if !matches!(
+        cursor
+            .peek_no_skip_line_term(idx, interner)?
+            .map(Token::kind),
+        Some(TokenKind::Keyword((Keyword::Using, false)))
+    ) {
+        return Ok(false);
+    }
+    let next = cursor.peek_no_skip_line_term(idx + 1, interner)?;
+    Ok(allowed_token_after_using(next))
+}
+
+/// Returns `true` if the cursor is positioned at
+/// `await [no LineTerminator here] using [no LineTerminator here] BindingIdentifier`.
+pub(crate) fn is_await_using_declaration<R: ReadChar>(
+    cursor: &mut Cursor<R>,
+    interner: &mut Interner,
+) -> ParseResult<bool> {
+    let idx = first_non_line_term_index(cursor, interner)?;
+    if !matches!(
+        cursor
+            .peek_no_skip_line_term(idx, interner)?
+            .map(Token::kind),
+        Some(TokenKind::Keyword((Keyword::Await, false)))
+    ) {
+        return Ok(false);
+    }
+    if !matches!(
+        cursor
+            .peek_no_skip_line_term(idx + 1, interner)?
+            .map(Token::kind),
+        Some(TokenKind::Keyword((Keyword::Using, false)))
+    ) {
+        return Ok(false);
+    }
+    let next = cursor.peek_no_skip_line_term(idx + 2, interner)?;
+    Ok(allowed_token_after_using(next))
 }
 
 /// Parses a binding list.

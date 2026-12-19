@@ -400,4 +400,222 @@ impl StyleFormatter {
             }
         }
     }
+
+    /// Place the formatted number's parts into the style's pattern, returning
+    /// `(type, value)` pairs for `Intl.NumberFormat.prototype.formatToParts`.
+    pub(crate) fn apply_parts(
+        &self,
+        signed_parts: Vec<(&'static str, String)>,
+        unsigned_parts: Vec<(&'static str, String)>,
+        value: &Decimal,
+    ) -> Vec<(&'static str, String)> {
+        const SENTINEL: &str = "\u{0000}";
+        const LABEL_SENTINEL: &str = "\u{0001}";
+
+        let sign_part = signed_parts
+            .iter()
+            .find(|(k, _)| *k == "minusSign" || *k == "plusSign")
+            .cloned();
+        let negative = value.sign() == Sign::Negative && sign_part.is_some();
+
+        let push_text_with_kind =
+            |text: &str, kind: &'static str, out: &mut Vec<(&'static str, String)>| {
+                if text.is_empty() {
+                    return;
+                }
+                let trimmed_start = text.trim_start();
+                let leading_ws_len = text.len() - trimmed_start.len();
+                if leading_ws_len > 0 {
+                    out.push(("literal", text[..leading_ws_len].to_owned()));
+                }
+                let core = trimmed_start.trim_end();
+                if !core.is_empty() {
+                    out.push((kind, core.to_owned()));
+                }
+                let trailing_ws_len = trimmed_start.len() - core.len();
+                if trailing_ws_len > 0 {
+                    out.push((
+                        "literal",
+                        trimmed_start[core.len()..core.len() + trailing_ws_len].to_owned(),
+                    ));
+                }
+            };
+
+        match self {
+            Self::Decimal => signed_parts,
+            Self::Percent(essentials) => {
+                let essentials = essentials.get();
+                let rendered = if sign_part.is_none() {
+                    essentials
+                        .unsigned_pattern
+                        .interpolate([SENTINEL])
+                        .write_to_string()
+                        .into_owned()
+                } else {
+                    essentials
+                        .signed_pattern
+                        .interpolate((SENTINEL, LABEL_SENTINEL))
+                        .write_to_string()
+                        .into_owned()
+                };
+                let mut out = Vec::new();
+                let mut buf = String::new();
+                for ch in rendered.chars() {
+                    if ch == '\u{0000}' {
+                        if !buf.is_empty() {
+                            out.push(("literal", std::mem::take(&mut buf)));
+                        }
+                        out.extend(unsigned_parts.iter().cloned());
+                    } else if ch == '\u{0001}' {
+                        if !buf.is_empty() {
+                            out.push(("literal", std::mem::take(&mut buf)));
+                        }
+                        if let Some(sp) = &sign_part {
+                            out.push(sp.clone());
+                        }
+                    } else if ch == '%' {
+                        if !buf.is_empty() {
+                            out.push(("literal", std::mem::take(&mut buf)));
+                        }
+                        out.push(("percentSign", "%".to_owned()));
+                    } else {
+                        buf.push(ch);
+                    }
+                }
+                if !buf.is_empty() {
+                    out.push(("literal", buf));
+                }
+                out
+            }
+            Self::Currency {
+                essentials,
+                label,
+                accounting,
+            } => {
+                let essentials = essentials.get();
+                let (starts, ends) = label.letters();
+                let explicit_negative = if negative {
+                    if *accounting {
+                        essentials.get_negative_accounting(starts, ends)
+                    } else {
+                        essentials.get_negative(starts, ends)
+                    }
+                } else {
+                    None
+                };
+                let (rendered, prepend_sign) = if let Some(pattern) = explicit_negative {
+                    (
+                        pattern
+                            .interpolate((SENTINEL, LABEL_SENTINEL))
+                            .write_to_string()
+                            .into_owned(),
+                        false,
+                    )
+                } else {
+                    let pattern = if *accounting {
+                        essentials.get_positive_accounting(starts, ends)
+                    } else {
+                        essentials.get_positive(starts, ends)
+                    };
+                    (
+                        pattern
+                            .interpolate((SENTINEL, LABEL_SENTINEL))
+                            .write_to_string()
+                            .into_owned(),
+                        true,
+                    )
+                };
+                let mut out = Vec::new();
+                if prepend_sign && let Some(sp) = &sign_part {
+                    out.push(sp.clone());
+                }
+                let mut buf = String::new();
+                for ch in rendered.chars() {
+                    if ch == '\u{0000}' {
+                        if !buf.is_empty() {
+                            out.push(("literal", std::mem::take(&mut buf)));
+                        }
+                        out.extend(unsigned_parts.iter().cloned());
+                    } else if ch == '\u{0001}' {
+                        if !buf.is_empty() {
+                            out.push(("literal", std::mem::take(&mut buf)));
+                        }
+                        out.push(("currency", label.text().to_owned()));
+                    } else {
+                        buf.push(ch);
+                    }
+                }
+                if !buf.is_empty() {
+                    out.push(("literal", buf));
+                }
+                out
+            }
+            Self::CurrencyName {
+                names,
+                code,
+                patterns,
+                plural_rules,
+            } => {
+                let operands = PluralOperands::from(value);
+                let name = names.as_ref().map_or(code.as_str(), |names| {
+                    names.get().get(operands, plural_rules)
+                });
+                let rendered = patterns
+                    .get()
+                    .get(operands, plural_rules)
+                    .interpolate((SENTINEL, LABEL_SENTINEL))
+                    .write_to_string()
+                    .into_owned();
+                let mut out = Vec::new();
+                let mut buf = String::new();
+                for ch in rendered.chars() {
+                    if ch == '\u{0000}' {
+                        if !buf.is_empty() {
+                            out.push(("literal", std::mem::take(&mut buf)));
+                        }
+                        out.extend(signed_parts.iter().cloned());
+                    } else if ch == '\u{0001}' {
+                        if !buf.is_empty() {
+                            out.push(("literal", std::mem::take(&mut buf)));
+                        }
+                        out.push(("currency", name.to_owned()));
+                    } else {
+                        buf.push(ch);
+                    }
+                }
+                if !buf.is_empty() {
+                    out.push(("literal", buf));
+                }
+                out
+            }
+            Self::Unit {
+                names,
+                plural_rules,
+            } => {
+                let rendered = names
+                    .get()
+                    .get(PluralOperands::from(value), plural_rules)
+                    .interpolate([SENTINEL])
+                    .write_to_string()
+                    .into_owned();
+                let mut out = Vec::new();
+                if let Some((prefix, suffix)) = rendered.split_once(SENTINEL) {
+                    push_text_with_kind(prefix, "unit", &mut out);
+                    out.extend(signed_parts);
+                    push_text_with_kind(suffix, "unit", &mut out);
+                } else {
+                    out.extend(signed_parts);
+                }
+                out
+            }
+            Self::UnitLabel { label, spaced } => {
+                let mut out = signed_parts;
+                if *spaced {
+                    out.push(("literal", " ".to_owned()));
+                }
+                out.push(("unit", label.clone()));
+                out
+            }
+        }
+    }
 }

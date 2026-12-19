@@ -7,18 +7,24 @@
 //! [spec]: https://tc39.es/ecma402/#durationformat-objects
 //! [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/DurationFormat
 
+use std::cell::Cell;
+
 use boa_gc::{Finalize, Trace};
 // Formatting follows the spec literally (on `%Intl.NumberFormat%` and `%Intl.ListFormat%`)
 // rather than ICU4X's `DurationFormatter`, whose buffer-provider constructor panics on
 // unit ids and whose option validation mis-defaults the digital style's hours.
+use icu_decimal::{
+    DecimalFormatter, DecimalFormatterPreferences, options::DecimalFormatterOptions,
+    preferences::NumberingSystem, provider::DecimalDigitsV1,
+};
 use icu_experimental::duration::provider::DigitalDurationDataV1;
-use icu_locale::Locale;
+use icu_locale::{Locale, extensions::unicode::Value};
+use icu_provider::{DataMarker, DataMarkerAttributes, DynamicDataProvider, buf::BufferMarker};
 
 use crate::{
     Context, JsArgs, JsData, JsExpect, JsNativeError, JsResult, JsString, JsValue,
     builtins::{
         Array, BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject, OrdinaryObject,
-        intl::options::EmptyPreferences,
         options::{get_option, get_options_object},
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
@@ -52,6 +58,7 @@ use record::to_duration_record;
 #[boa_gc(unsafe_empty_trace)]
 pub(crate) struct DurationFormat {
     locale: Locale,
+    numbering_system: NumberingSystem,
     style: BaseStyleOption,
     /// `[[<Unit>Style]]` / `[[<Unit>Display]]` (true = "always"), in `UNITS` order.
     units: UnitOptions,
@@ -61,7 +68,7 @@ pub(crate) struct DurationFormat {
 impl Service for DurationFormat {
     type LangMarker = DigitalDurationDataV1;
 
-    type Preferences = EmptyPreferences;
+    type Preferences = DecimalFormatterPreferences;
 }
 
 impl IntrinsicObject for DurationFormat {
@@ -126,21 +133,41 @@ impl BuiltInConstructor for DurationFormat {
 
         // 6. Let numberingSystem be ? GetOption(options, "numberingSystem", string, empty, undefined).
         // 7. If numberingSystem is not undefined and does not match the type sequence, throw a RangeError.
-        if let Some(nu) = get_option::<JsString>(&options, js_string!("numberingSystem"), context)?
-            && !is_unicode_type_sequence(&nu.to_std_string_escaped())
+        let requested_nu = if let Some(nu) =
+            get_option::<JsString>(&options, js_string!("numberingSystem"), context)?
         {
-            return Err(range_error("invalid numberingSystem"));
-        }
+            let s = nu.to_std_string_escaped();
+            if !is_unicode_type_sequence(&s) {
+                return Err(range_error("invalid numberingSystem"));
+            }
+            Value::try_from_str(&s)
+                .ok()
+                .and_then(|v| NumberingSystem::try_from(v).ok())
+        } else {
+            None
+        };
+
+        let mut intl_options = IntlOptions {
+            matcher,
+            preferences: {
+                let mut prefs = DecimalFormatterPreferences::default();
+                prefs.numbering_system = requested_nu;
+                prefs
+            },
+        };
 
         // 10. Let r be ResolveLocale(...).
         let locale = resolve_locale::<Self>(
             requested_locales,
-            &mut IntlOptions {
-                matcher,
-                ..Default::default()
-            },
+            &mut intl_options,
             context.intl_provider(),
         )?;
+
+        let numbering_system = if let Some(nu) = intl_options.preferences.numbering_system {
+            nu
+        } else {
+            resolve_default_numbering_system(&locale, context)
+        };
 
         // 14. Let style be ? GetOption(options, "style", string, « "long", "short", "narrow", "digital" », "short").
         let style = get_base_style(&options, context)?;
@@ -163,6 +190,7 @@ impl BuiltInConstructor for DurationFormat {
             prototype,
             Self {
                 locale,
+                numbering_system,
                 style,
                 units,
                 fractional_digits,
@@ -213,6 +241,7 @@ impl DurationFormat {
         let df = this_duration_format(object.as_ref(), method)?;
         let snapshot = Self {
             locale: df.locale.clone(),
+            numbering_system: df.numbering_system,
             style: df.style,
             units: df.units,
             fractional_digits: df.fractional_digits,
@@ -268,6 +297,7 @@ impl DurationFormat {
         let object = this.as_object();
         let df = this_duration_format(object.as_ref(), "resolvedOptions")?;
         let locale = df.locale.to_string();
+        let numbering_system = df.numbering_system.as_str().to_owned();
         let style = df.style;
         let units = df.units;
         let fractional_digits = df.fractional_digits;
@@ -285,7 +315,11 @@ impl DurationFormat {
                 .map(|_| ())
         };
         set("locale", js_string!(locale).into(), context)?;
-        set("numberingSystem", js_string!("latn").into(), context)?;
+        set(
+            "numberingSystem",
+            js_string!(numbering_system).into(),
+            context,
+        )?;
         set("style", js_string!(style.as_str()).into(), context)?;
         for (index, (unit, _, _)) in UNITS.iter().enumerate() {
             let (unit_style, always) = units[index];
@@ -307,4 +341,42 @@ impl DurationFormat {
         }
         Ok(options.into())
     }
+}
+
+fn resolve_default_numbering_system(locale: &Locale, context: &Context) -> NumberingSystem {
+    struct RequestInspector<'a> {
+        inner: &'a dyn DynamicDataProvider<BufferMarker>,
+        nu: Cell<Option<Box<DataMarkerAttributes>>>,
+    }
+    impl DynamicDataProvider<BufferMarker> for RequestInspector<'_> {
+        fn load_data(
+            &self,
+            marker: icu_provider::DataMarkerInfo,
+            req: icu_provider::DataRequest<'_>,
+        ) -> Result<icu_provider::DataResponse<BufferMarker>, icu_provider::DataError> {
+            if marker.id == DecimalDigitsV1::INFO.id {
+                self.nu.set(Some(req.id.marker_attributes.to_owned()));
+            }
+            self.inner.load_data(marker, req)
+        }
+    }
+
+    let inspector = RequestInspector {
+        inner: context.intl_provider().erased_provider(),
+        nu: Cell::new(None),
+    };
+    drop(DecimalFormatter::try_new_with_buffer_provider(
+        &inspector,
+        locale.into(),
+        DecimalFormatterOptions::default(),
+    ));
+    inspector
+        .nu
+        .into_inner()
+        .and_then(|nu| Value::try_from_str(&nu).ok())
+        .and_then(|v| NumberingSystem::try_from(v).ok())
+        .unwrap_or_else(|| {
+            NumberingSystem::try_from(icu_locale::extensions_unicode_value!("latn"))
+                .expect("latn is a valid numbering system")
+        })
 }

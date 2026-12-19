@@ -752,7 +752,8 @@ impl CodeBlock {
             }
             Instruction::CreateDisposeScope { dst }
             | Instruction::CreateAsyncDisposeScope { dst } => format!("dst:{dst}"),
-            Instruction::AddDisposableResource { scope, value } => {
+            Instruction::AddDisposableResource { scope, value }
+            | Instruction::AddAsyncDisposableResource { scope, value } => {
                 format!("scope:{scope}, value:{value}")
             }
             Instruction::DisposeResources {
@@ -943,8 +944,7 @@ impl CodeBlock {
             | Instruction::Reserved50
             | Instruction::Reserved51
             | Instruction::Reserved52
-            | Instruction::Reserved53
-            | Instruction::Reserved54 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

@@ -18,11 +18,13 @@ use crate::{
     object::JsObject,
 };
 
-/// Reads `this` as an `Intl.Locale`, returning a clone of its locale.
-fn this_locale(this: &JsValue, method: &str) -> JsResult<icu_locale::Locale> {
+use super::LocaleData;
+
+/// Reads `this` as an `Intl.Locale`, returning a clone of its `LocaleData`.
+fn this_locale_data(this: &JsValue, method: &str) -> JsResult<LocaleData> {
     this.as_object()
         .as_ref()
-        .and_then(|o| o.downcast_ref::<icu_locale::Locale>().map(|l| l.clone()))
+        .and_then(|o| o.downcast_ref::<LocaleData>().map(|l| l.clone()))
         .ok_or_else(|| {
             JsNativeError::typ()
                 .with_message(format!(
@@ -30,6 +32,11 @@ fn this_locale(this: &JsValue, method: &str) -> JsResult<icu_locale::Locale> {
                 ))
                 .into()
         })
+}
+
+/// Reads `this` as an `Intl.Locale`, returning a clone of its locale.
+fn this_locale(this: &JsValue, method: &str) -> JsResult<icu_locale::Locale> {
+    Ok(this_locale_data(this, method)?.inner)
 }
 
 /// The locale with likely subtags added (`en` → `en-Latn-US`).
@@ -273,6 +280,38 @@ fn new_object(context: &Context) -> JsObject {
         .create(OrdinaryObject, vec![])
 }
 
+/// Default text direction of an ISO 15924 script from CLDR `scriptMetadata.txt`.
+/// Returns `None` for scripts with `RTL=UNKNOWN` (`Zyyy`, `Zinh`, `Zzzz`, `Brai`),
+/// non-written (`Zxxx`), private-use (`Qaaa..Qabx`), or unregistered scripts.
+fn script_direction(script: &str) -> Option<&'static str> {
+    match script {
+        // CLDR scriptMetadata.txt RTL=YES scripts
+        "Adlm" | "Arab" | "Aran" | "Armi" | "Avst" | "Chrs" | "Cprt" | "Elym" | "Gara" | "Hatr"
+        | "Hebr" | "Hung" | "Khar" | "Lydi" | "Mand" | "Mani" | "Mend" | "Merc" | "Mero"
+        | "Narb" | "Nbat" | "Nkoo" | "Orkh" | "Palm" | "Phli" | "Phlp" | "Phlv" | "Phnx"
+        | "Prti" | "Rohg" | "Samr" | "Sarb" | "Sidt" | "Sogd" | "Sogo" | "Syrc" | "Syre"
+        | "Syrj" | "Syrn" | "Thaa" | "Yezi" => Some("rtl"),
+        // CLDR scriptMetadata.txt RTL=NO scripts
+        "Aghb" | "Ahom" | "Armn" | "Bali" | "Bamu" | "Bass" | "Batk" | "Beng" | "Bera" | "Bhks"
+        | "Bopo" | "Brah" | "Bugi" | "Buhd" | "Cakm" | "Cans" | "Cari" | "Cham" | "Cher"
+        | "Copt" | "Cpmn" | "Cyrl" | "Deva" | "Diak" | "Dogr" | "Dsrt" | "Dupl" | "Egyp"
+        | "Elba" | "Ethi" | "Geor" | "Glag" | "Gong" | "Gonm" | "Goth" | "Gran" | "Grek"
+        | "Gujr" | "Gukh" | "Guru" | "Hang" | "Hani" | "Hano" | "Hans" | "Hant" | "Hira"
+        | "Hluw" | "Hmng" | "Hmnp" | "Hrkt" | "Ital" | "Java" | "Jpan" | "Kali" | "Kana"
+        | "Kawi" | "Khmr" | "Khoj" | "Kits" | "Knda" | "Kore" | "Krai" | "Kthi" | "Lana"
+        | "Laoo" | "Latn" | "Lepc" | "Limb" | "Lina" | "Linb" | "Lisu" | "Lyci" | "Mahj"
+        | "Maka" | "Marc" | "Medf" | "Mlym" | "Modi" | "Mong" | "Mroo" | "Mtei" | "Mult"
+        | "Mymr" | "Nagm" | "Nand" | "Newa" | "Nshu" | "Ogam" | "Olck" | "Onao" | "Orya"
+        | "Osge" | "Osma" | "Ougr" | "Pauc" | "Perm" | "Phag" | "Piqd" | "Plrd" | "Rjng"
+        | "Runr" | "Saur" | "Sgnw" | "Shaw" | "Shrd" | "Sidd" | "Sind" | "Sinh" | "Sora"
+        | "Soyo" | "Sund" | "Sunu" | "Sylo" | "Tagb" | "Takr" | "Tale" | "Talu" | "Taml"
+        | "Tang" | "Tavt" | "Telu" | "Tfng" | "Tglg" | "Thai" | "Tibt" | "Tirh" | "Tnsa"
+        | "Todr" | "Toto" | "Tutg" | "Ugar" | "Vaii" | "Vith" | "Wara" | "Wcho" | "Xpeo"
+        | "Xsux" | "Yiii" | "Zanb" => Some("ltr"),
+        _ => None,
+    }
+}
+
 /// [`Intl.Locale.prototype.getTextInfo ( )`][spec]: `{ direction }` from the locale's
 /// (likely) script.
 ///
@@ -282,35 +321,58 @@ pub(super) fn get_text_info(
     _: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let locale = this_locale(this, "getTextInfo")?;
-    let script = locale
-        .id
-        .script
-        .or_else(|| maximized(&locale, context).script);
-    let rtl = script.is_some_and(|s| {
-        matches!(
-            s.as_str(),
-            "Adlm"
-                | "Arab"
-                | "Hebr"
-                | "Mand"
-                | "Mend"
-                | "Nkoo"
-                | "Rohg"
-                | "Samr"
-                | "Syrc"
-                | "Thaa"
-                | "Yezi"
-        )
+    let data = this_locale_data(this, "getTextInfo")?;
+    let script = data.inner.id.script.or_else(|| {
+        if data.long_language.is_some() {
+            None
+        } else {
+            maximized(&data.inner, context).script
+        }
     });
+    let direction: JsValue = script
+        .and_then(|s| script_direction(s.as_str()))
+        .map_or(JsValue::undefined(), |d| js_string!(d).into());
     let info = new_object(context);
-    info.create_data_property_or_throw(
-        js_string!("direction"),
-        js_string!(if rtl { "rtl" } else { "ltr" }),
-        context,
-    )
-    .js_expect("operation must not fail per the spec")?;
+    info.create_data_property_or_throw(js_string!("direction"), direction, context)
+        .js_expect("operation must not fail per the spec")?;
     Ok(info.into())
+}
+
+/// `RegionPreference ( locale )`: `rg` override > region subtag > `sd` subdivision region
+/// > Add Likely Subtags region > `"001"`.
+fn preferred_region(locale: &icu_locale::Locale, context: &Context) -> icu_locale::subtags::Region {
+    // 1. `-u-rg-<region>zzzz`
+    if let Some(rg) = keyword(locale, key!("rg"))
+        && let Some(prefix) = rg.strip_suffix("zzzz").or_else(|| rg.strip_suffix("ZZZZ"))
+        && let Ok(region) = icu_locale::subtags::Region::try_from_str(prefix)
+    {
+        return region;
+    }
+    // 2. Explicit region subtag
+    if let Some(region) = locale.id.region {
+        return region;
+    }
+    // 3. `-u-sd-<subdivision>` (region prefix: 2 ASCII letters or 3 ASCII digits)
+    if let Some(sd) = keyword(locale, key!("sd")) {
+        let prefix_len = if sd.len() >= 3 && sd.as_bytes()[..3].iter().all(u8::is_ascii_digit) {
+            3
+        } else if sd.len() >= 2 && sd.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic) {
+            2
+        } else {
+            0
+        };
+        if prefix_len > 0
+            && let Ok(region) = icu_locale::subtags::Region::try_from_str(&sd[..prefix_len])
+        {
+            return region;
+        }
+    }
+    // 4. Add Likely Subtags region
+    if let Some(region) = maximized(locale, context).region {
+        return region;
+    }
+    // 5. Fallback "001"
+    icu_locale::subtags::region!("001")
 }
 
 const fn weekday_number(day: Weekday) -> u8 {
@@ -335,8 +397,8 @@ pub(super) fn get_week_info(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let locale = this_locale(this, "getWeekInfo")?;
-    let mut prefs_locale = locale.clone();
-    prefs_locale.id = maximized(&locale, context);
+    let mut prefs_locale = icu_locale::Locale::UNKNOWN;
+    prefs_locale.id.region = Some(preferred_region(&locale, context));
     let week = WeekInformation::try_new_with_buffer_provider(
         context.intl_provider().erased_provider(),
         (&prefs_locale).into(),

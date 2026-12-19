@@ -41,49 +41,63 @@ pub(crate) fn default_locale(canonicalizer: &LocaleCanonicalizer) -> Locale {
         .unwrap_or(Locale::UNKNOWN)
 }
 
-/// Gets the `Locale` struct from a `JsValue`.
-pub(crate) fn locale_from_value(tag: &JsValue, context: &mut Context) -> JsResult<Locale> {
-    // ii. If Type(kValue) is not String or Object, throw a TypeError exception.
+use super::LocaleData;
+
+/// Gets the `LocaleData` struct from a `JsValue`, supporting 5–8 letter language subtags.
+pub(crate) fn locale_data_from_value(tag: &JsValue, context: &mut Context) -> JsResult<LocaleData> {
     if !(tag.is_object() || tag.is_string()) {
         return Err(JsNativeError::typ()
             .with_message("locale should be a String or Object")
             .into());
     }
-    // iii. If Type(kValue) is Object and kValue has an [[InitializedLocale]] internal slot, then
     let object = tag.as_object();
-    if let Some(tag) = object.as_ref().and_then(|obj| obj.downcast_ref::<Locale>()) {
-        // 1. Let tag be kValue.[[Locale]].
-        // No need to canonicalize since all `Locale` objects should already be canonicalized.
-        return Ok(tag.clone());
+    if let Some(data) = object
+        .as_ref()
+        .and_then(|obj| obj.downcast_ref::<LocaleData>())
+    {
+        return Ok(data.clone());
     }
 
-    // iv. Else,
-    // 1. Let tag be ? ToString(kValue).
-    let tag = tag.to_string(context)?.to_std_string_escaped();
-    if tag.contains('_') {
+    let raw = tag.to_string(context)?.to_std_string_escaped();
+    if raw.contains('_') {
         return Err(JsNativeError::range()
             .with_message("locale is not a structurally valid language tag")
             .into());
     }
 
-    let mut tag = tag
-        .parse()
-        // v. If IsStructurallyValidLanguageTag(tag) is false, throw a RangeError exception.
-        .map_err(|_| {
-            JsNativeError::range().with_message("locale is not a structurally valid language tag")
-        })?;
+    let (mut parsed, long_language) = match raw.parse::<Locale>() {
+        Ok(loc) => (loc, None),
+        Err(_) => {
+            // UTS 35 unicode_language_subtag allows 5..=8 ASCII alpha characters,
+            // which ICU4X's 3-byte `Language` does not accept directly.
+            let (first, rest) = match raw.split_once('-') {
+                Some((f, r)) => (f, Some(r)),
+                None => (raw.as_str(), None),
+            };
+            if (5..=8).contains(&first.len()) && first.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let substituted = match rest {
+                    Some(r) => format!("und-{r}"),
+                    None => "und".to_owned(),
+                };
+                let loc = substituted.parse::<Locale>().map_err(|_| {
+                    JsNativeError::range()
+                        .with_message("locale is not a structurally valid language tag")
+                })?;
+                (loc, Some(first.to_ascii_lowercase()))
+            } else {
+                return Err(JsNativeError::range()
+                    .with_message("locale is not a structurally valid language tag")
+                    .into());
+            }
+        }
+    };
 
-    // All callers of `locale_from_value` canonicalize the result immediately after, so
-    // we canonicalize here instead.
     context
         .intl_provider()
         .locale_canonicalizer()?
-        .canonicalize(&mut tag);
+        .canonicalize(&mut parsed);
 
-    // TODO: Remove this workaround once ICU4X supports canonicalization of
-    // Unicode extension value aliases (unicode-org/icu4x#3483).
-    // Currently ICU4X does not canonicalize "yes" → "true" for certain keys.
-    let keys: Vec<_> = tag
+    let keys: Vec<_> = parsed
         .extensions
         .unicode
         .keywords
@@ -94,7 +108,7 @@ pub(crate) fn locale_from_value(tag: &JsValue, context: &mut Context) -> JsResul
     for k in keys {
         match k.as_str() {
             "kb" | "kc" | "kh" | "kk" | "kn" => {
-                if let Some(v) = tag.extensions.unicode.keywords.get_mut(&k)
+                if let Some(v) = parsed.extensions.unicode.keywords.get_mut(&k)
                     && *v == value!("yes")
                 {
                     *v = value!("true");
@@ -103,7 +117,15 @@ pub(crate) fn locale_from_value(tag: &JsValue, context: &mut Context) -> JsResul
             _ => {}
         }
     }
-    Ok(tag)
+    Ok(LocaleData {
+        inner: parsed,
+        long_language,
+    })
+}
+
+/// Gets the `Locale` struct from a `JsValue`.
+pub(crate) fn locale_from_value(tag: &JsValue, context: &mut Context) -> JsResult<Locale> {
+    Ok(locale_data_from_value(tag, context)?.inner)
 }
 
 /// Abstract operation `CanonicalizeLocaleList ( locales )`
@@ -135,7 +157,7 @@ pub(crate) fn canonicalize_locale_list(
     let mut seen = IndexSet::new();
 
     // 3. If Type(locales) is String or Type(locales) is Object and locales has an [[InitializedLocale]] internal slot, then
-    let o = if locales.is_string() || locales.as_object().is_some_and(|o| o.is::<Locale>()) {
+    let o = if locales.is_string() || locales.as_object().is_some_and(|o| o.is::<LocaleData>()) {
         // a. Let O be CreateArrayFromList(« locales »).
         Array::create_array_from_list([locales.clone()], context)
     } else {

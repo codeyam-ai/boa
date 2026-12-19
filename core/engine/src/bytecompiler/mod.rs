@@ -1734,27 +1734,28 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// Compile a [`StatementList`].
     ///
     /// A list that declares `using` / `await using` bindings directly runs inside a
-    /// dispose scope (see [`Self::compile_statement_list_disposing`]).
+    /// dispose scope (see [`Self::compile_with_dispose_scope`]).
     pub fn compile_statement_list(&mut self, list: &StatementList, use_expr: bool, block: bool) {
         if let Some(is_async) = statement_list_using_kind(list) {
-            self.compile_statement_list_disposing(list, use_expr, block, is_async);
+            self.compile_with_dispose_scope(use_expr, is_async, |compiler| {
+                compiler.compile_statement_list_items(list, use_expr, block);
+            });
             return;
         }
         self.compile_statement_list_items(list, use_expr, block);
     }
 
-    /// Compile a statement list whose `using` declarations dispose on every exit.
+    /// Compile `body` inside a dispose scope that disposes on every exit.
     ///
-    /// Equivalent to `try { list } finally { DisposeResources(scope, completion) }`:
+    /// Equivalent to `try { body } finally { DisposeResources(scope, completion) }`:
     /// normal completion, `break` / `continue` / `return` (through the finally jump table),
     /// a `throw` (the pending error, wrapped in `SuppressedError` if a disposer throws too)
     /// and a generator `return()` all dispose the resources in reverse order.
-    fn compile_statement_list_disposing(
+    pub(crate) fn compile_with_dispose_scope(
         &mut self,
-        list: &StatementList,
         use_expr: bool,
-        block: bool,
         is_async: bool,
+        body: impl FnOnce(&mut Self),
     ) {
         let scope = self.push_dispose_scope(is_async);
 
@@ -1770,7 +1771,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         self.push_try_with_finally_control_info(&finally_re_throw, &finally_jump_index, use_expr);
 
         let try_handler = self.push_handler();
-        self.compile_statement_list_items(list, use_expr, block);
+        body(self);
         self.bytecode.emit_store_false(finally_re_throw.variable());
         let finally = self.jump();
         self.patch_handler(try_handler);
@@ -1835,7 +1836,7 @@ impl<'ctx> ByteCompiler<'ctx> {
     }
 
     /// Emit `DisposeResources(scope, completion)`: the async form awaits the promise
-    /// `AsyncDisposeResources` returns and resumes the generator with its result.
+    /// `AsyncDisposeResources` returns (if non-undefined) and resumes the generator with its result.
     fn emit_dispose_resources_of(
         &mut self,
         scope: &Register,
@@ -1858,12 +1859,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             error.variable(),
             promise.variable(),
         );
+        let skip_await = self.jump_if_null_or_undefined(&promise);
         self.bytecode.emit_await(promise.variable());
         let resume_kind = self.register_allocator.alloc();
         self.pop_into_register(&resume_kind);
         self.pop_into_register(&promise);
         self.generator_next(&promise, &resume_kind);
         self.register_allocator.dealloc(resume_kind);
+        self.patch_jump(skip_await);
         self.register_allocator.dealloc(promise);
     }
 
@@ -2457,11 +2460,12 @@ impl<'ctx> ByteCompiler<'ctx> {
                 }
             }
             LexicalDeclaration::Using(decls) | LexicalDeclaration::AwaitUsing(decls) => {
+                let is_async = matches!(decl, LexicalDeclaration::AwaitUsing(_));
                 // `using x = init` / `await using x = init`: evaluate the initializer,
                 // AddDisposableResource(scope, value, hint) — which throws a TypeError
                 // for a value without a dispose method — then bind the variable. The
                 // enclosing statement list's dispose scope (see
-                // `compile_statement_list_disposing`) disposes it on exit.
+                // `compile_with_dispose_scope`) disposes it on exit.
                 for variable in decls.as_ref() {
                     // A binding no closure captures lives in a persistent register (as
                     // `let` / `const` do), registered only after the initializer so TDZ
@@ -2477,8 +2481,15 @@ impl<'ctx> ByteCompiler<'ctx> {
                                 self.bytecode.emit_store_undefined(reg.variable());
                             }
                             if let Some(&scope) = self.dispose_scopes.last() {
-                                self.bytecode
-                                    .emit_add_disposable_resource(scope.into(), reg.variable());
+                                if is_async {
+                                    self.bytecode.emit_add_async_disposable_resource(
+                                        scope.into(),
+                                        reg.variable(),
+                                    );
+                                } else {
+                                    self.bytecode
+                                        .emit_add_disposable_resource(scope.into(), reg.variable());
+                                }
                             }
                             self.local_binding_registers.insert(binding, reg.index());
                             continue;
@@ -2491,8 +2502,13 @@ impl<'ctx> ByteCompiler<'ctx> {
                         self.bytecode.emit_store_undefined(value.variable());
                     }
                     if let Some(&scope) = self.dispose_scopes.last() {
-                        self.bytecode
-                            .emit_add_disposable_resource(scope.into(), value.variable());
+                        if is_async {
+                            self.bytecode
+                                .emit_add_async_disposable_resource(scope.into(), value.variable());
+                        } else {
+                            self.bytecode
+                                .emit_add_disposable_resource(scope.into(), value.variable());
+                        }
                     }
                     match variable.binding() {
                         Binding::Identifier(ident) => {

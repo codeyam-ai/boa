@@ -15,7 +15,7 @@ mod info;
 mod options;
 
 use crate::{
-    Context, JsArgs, JsNativeError, JsResult, JsString, JsValue,
+    Context, JsArgs, JsData, JsNativeError, JsResult, JsString, JsValue,
     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     js_string,
@@ -23,8 +23,47 @@ use crate::{
     property::Attribute,
     symbol::JsSymbol,
 };
+use boa_gc::{Finalize, Trace};
 
 use super::options::coerce_options_to_object;
+
+/// Internal representation of an `Intl.Locale`, wrapping `icu_locale::Locale` and
+/// optionally preserving a 5–8 letter BCP-47 language subtag that ICU4X's 3-byte
+/// `Language` type cannot store directly.
+#[derive(Debug, Clone, Trace, Finalize, JsData)]
+#[boa_gc(unsafe_empty_trace)]
+pub(crate) struct LocaleData {
+    pub(crate) inner: icu_locale::Locale,
+    pub(crate) long_language: Option<String>,
+}
+
+impl LocaleData {
+    pub(crate) fn language_str(&self) -> String {
+        self.long_language
+            .clone()
+            .unwrap_or_else(|| self.inner.id.language.to_string())
+    }
+
+    pub(crate) fn base_name_string(&self) -> String {
+        let base = self.inner.id.to_string();
+        if let Some(lang) = &self.long_language
+            && let Some(rest) = base.strip_prefix("und")
+        {
+            return format!("{lang}{rest}");
+        }
+        base
+    }
+
+    pub(crate) fn full_string(&self) -> String {
+        let s = self.inner.to_string();
+        if let Some(lang) = &self.long_language
+            && let Some(rest) = s.strip_prefix("und")
+        {
+            return format!("{lang}{rest}");
+        }
+        s
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Locale;
@@ -73,6 +112,10 @@ impl IntrinsicObject for Locale {
 
         let variants = BuiltInBuilder::callable(realm, Self::variants)
             .name(js_string!("get variants"))
+            .build();
+
+        let first_day_of_week = BuiltInBuilder::callable(realm, Self::first_day_of_week)
+            .name(js_string!("get firstDayOfWeek"))
             .build();
 
         BuiltInBuilder::from_standard_constructor::<Self>(realm)
@@ -161,6 +204,12 @@ impl IntrinsicObject for Locale {
                 None,
                 Attribute::CONFIGURABLE,
             )
+            .accessor(
+                js_string!("firstDayOfWeek"),
+                Some(first_day_of_week),
+                None,
+                Attribute::CONFIGURABLE,
+            )
             .build();
     }
 
@@ -175,7 +224,7 @@ impl BuiltInObject for Locale {
 
 impl BuiltInConstructor for Locale {
     const CONSTRUCTOR_ARGUMENTS: usize = 1;
-    const PROTOTYPE_STORAGE_SLOTS: usize = 33;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 35;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 0;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
@@ -216,7 +265,7 @@ impl BuiltInConstructor for Locale {
             get_prototype_from_constructor(new_target, StandardConstructors::locale, context)?;
 
         // 7. If Type(tag) is not String or Object, throw a TypeError exception.
-        let mut tag = locale_from_value(tag, context)?;
+        let mut tag = locale_data_from_value(tag, context)?;
 
         // 10. Set options to ? CoerceOptionsToObject(options).
         let options = &coerce_options_to_object(options, context)?;
@@ -247,19 +296,17 @@ impl BuiltInConstructor for Locale {
             // 10. Let allExtensions be the suffix of tag following baseName.
             // 11. Let newTag be language.
             if let Some(language) = language {
-                tag.id.language = language;
+                tag.inner.id.language = language;
+                tag.long_language = None;
             }
-            // 12. If script is not undefined, set newTag to the string-concatenation of newTag, "-", and script.
             if let Some(script) = script {
-                tag.id.script = Some(script);
+                tag.inner.id.script = Some(script);
             }
-            // 13. If region is not undefined, set newTag to the string-concatenation of newTag, "-", and region.
             if let Some(region) = region {
-                tag.id.region = Some(region);
+                tag.inner.id.region = Some(region);
             }
-            // 14. If variants is not undefined, set newTag to the string-concatenation of newTag, "-", and variants.
             if let Some(variants) = variants {
-                tag.id.variants = variants;
+                tag.inner.id.variants = variants;
             }
             // 15. Set newTag to the string-concatenation of newTag and allExtensions.
             // 16. Return newTag.
@@ -277,6 +324,28 @@ impl BuiltInConstructor for Locale {
         //     a. If collation does not match the Unicode Locale Identifier type nonterminal, throw a RangeError exception.
         // 20. Set opt.[[co]] to collation.
         let co = get_option(options, js_string!("collation"), context)?;
+
+        let fw = if let Some(fw_raw) =
+            get_option::<JsString>(options, js_string!("firstDayOfWeek"), context)?
+        {
+            let fw_val = match fw_raw.to_std_string_escaped().as_str() {
+                "mon" | "1" => value!("mon"),
+                "tue" | "2" => value!("tue"),
+                "wed" | "3" => value!("wed"),
+                "thu" | "4" => value!("thu"),
+                "fri" | "5" => value!("fri"),
+                "sat" | "6" => value!("sat"),
+                "sun" | "7" | "0" => value!("sun"),
+                _ => {
+                    return Err(JsNativeError::range()
+                        .with_message("invalid value for option `firstDayOfWeek`")
+                        .into());
+                }
+            };
+            Some(fw_val)
+        } else {
+            None
+        };
 
         // 21. Let hc be ? GetOption(options, "hourCycle", string, « "h11", "h12", "h23", "h24" », undefined).
         // 22. Set opt.[[hc]] to hc.
@@ -300,42 +369,42 @@ impl BuiltInConstructor for Locale {
         // 31. Let r be MakeLocaleRecord(tag, opt, localeExtensionKeys).
         // 32. Set locale.[[Locale]] to r.[[locale]].
         if let Some(ca) = ca {
-            // 33. Set locale.[[Calendar]] to r.[[ca]].
-            tag.extensions.unicode.keywords.set(key!("ca"), ca);
+            tag.inner.extensions.unicode.keywords.set(key!("ca"), ca);
         }
         if let Some(co) = co {
-            // 34. Set locale.[[Collation]] to r.[[co]].
-            tag.extensions.unicode.keywords.set(key!("co"), co);
+            tag.inner.extensions.unicode.keywords.set(key!("co"), co);
+        }
+        if let Some(fw) = fw {
+            tag.inner.extensions.unicode.keywords.set(key!("fw"), fw);
         }
         if let Some(hc) = hc {
-            // 35. Set locale.[[HourCycle]] to r.[[hc]].
-            tag.extensions.unicode.keywords.set(key!("hc"), hc.into());
+            tag.inner
+                .extensions
+                .unicode
+                .keywords
+                .set(key!("hc"), hc.into());
         }
         if let Some(kf) = kf {
-            // 36. If localeExtensionKeys contains "kf", then
-            //     a. Set locale.[[CaseFirst]] to r.[[kf]].
-            tag.extensions.unicode.keywords.set(key!("kf"), kf.into());
+            tag.inner
+                .extensions
+                .unicode
+                .keywords
+                .set(key!("kf"), kf.into());
         }
         if let Some(kn) = kn {
-            // 37. If localeExtensionKeys contains "kn", then
-            //     a. If SameValue(r.[[kn]], "true") is true or r.[[kn]] is the empty String, then
-            //         i. Set locale.[[Numeric]] to true.
-            //     b. Else,
-            //         i. Set locale.[[Numeric]] to false.
-            tag.extensions.unicode.keywords.set(
+            tag.inner.extensions.unicode.keywords.set(
                 key!("kn"),
                 if kn { value!("true") } else { value!("false") },
             );
         }
         if let Some(nu) = nu {
-            // 38. Set locale.[[NumberingSystem]] to r.[[nu]].
-            tag.extensions.unicode.keywords.set(key!("nu"), nu);
+            tag.inner.extensions.unicode.keywords.set(key!("nu"), nu);
         }
 
         context
             .intl_provider()
             .locale_canonicalizer()?
-            .canonicalize(&mut tag);
+            .canonicalize(&mut tag.inner);
 
         let locale =
             JsObject::from_proto_and_data_with_shared_shape(context.root_shape(), prototype, tag);
@@ -363,18 +432,19 @@ impl Locale {
         let object = this.as_object();
         let mut loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ()
                     .with_message("`Locale.maximize` can only be called on a `Locale` object")
             })?
             .clone();
 
-        // 3. Let maximal be the result of the Add Likely Subtags algorithm applied to loc.[[Locale]]. If an error is signaled, set maximal to loc.[[Locale]].
-        context
-            .intl_provider()
-            .locale_expander()?
-            .maximize(&mut loc.id);
+        if loc.long_language.is_none() {
+            context
+                .intl_provider()
+                .locale_expander()?
+                .maximize(&mut loc.inner.id);
+        }
 
         // 4. Return ! Construct(%Locale%, maximal).
         let prototype = context.intrinsics().constructors().locale().prototype();
@@ -401,7 +471,7 @@ impl Locale {
         let object = this.as_object();
         let mut loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`Locale.prototype.minimize` can only be called on a `Locale` object",
@@ -409,11 +479,12 @@ impl Locale {
             })?
             .clone();
 
-        // 3. Let minimal be the result of the Remove Likely Subtags algorithm applied to loc.[[Locale]]. If an error is signaled, set minimal to loc.[[Locale]].
-        context
-            .intl_provider()
-            .locale_expander()?
-            .minimize(&mut loc.id);
+        if loc.long_language.is_none() {
+            context
+                .intl_provider()
+                .locale_expander()?
+                .minimize(&mut loc.inner.id);
+        }
 
         // 4. Return ! Construct(%Locale%, minimal).
         let prototype = context.intrinsics().constructors().locale().prototype();
@@ -436,7 +507,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`Locale.prototype.toString` can only be called on a `Locale` object",
@@ -444,7 +515,7 @@ impl Locale {
             })?;
 
         // 3. Return loc.[[Locale]].
-        Ok(js_string!(loc.to_string()).into())
+        Ok(js_string!(loc.full_string()).into())
     }
 
     /// [`get Intl.Locale.prototype.baseName`][spec].
@@ -460,7 +531,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.baseName` can only be called on a `Locale` object",
@@ -469,7 +540,7 @@ impl Locale {
 
         // 3. Let locale be loc.[[Locale]].
         // 4. Return the substring of locale corresponding to the unicode_language_id production.
-        Ok(js_string!(loc.id.to_string()).into())
+        Ok(js_string!(loc.base_name_string()).into())
     }
 
     /// [`get Intl.Locale.prototype.calendar`][spec].
@@ -485,7 +556,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.calendar` can only be called on a `Locale` object",
@@ -494,6 +565,7 @@ impl Locale {
 
         // 3. Return loc.[[Calendar]].
         Ok(loc
+            .inner
             .extensions
             .unicode
             .keywords
@@ -515,7 +587,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.caseFirst` can only be called on a `Locale` object",
@@ -524,6 +596,7 @@ impl Locale {
 
         // 3. Return loc.[[CaseFirst]].
         Ok(loc
+            .inner
             .extensions
             .unicode
             .keywords
@@ -545,7 +618,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.collation` can only be called on a `Locale` object",
@@ -554,10 +627,36 @@ impl Locale {
 
         // 3. Return loc.[[Collation]].
         Ok(loc
+            .inner
             .extensions
             .unicode
             .keywords
             .get(&key!("co"))
+            .map(|v| js_string!(v.to_string()).into())
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn first_day_of_week(
+        this: &JsValue,
+        _: &[JsValue],
+        _: &mut Context,
+    ) -> JsResult<JsValue> {
+        let object = this.as_object();
+        let loc = object
+            .as_ref()
+            .and_then(|o| o.downcast_ref::<LocaleData>())
+            .ok_or_else(|| {
+                JsNativeError::typ().with_message(
+                    "`get Locale.prototype.firstDayOfWeek` can only be called on a `Locale` object",
+                )
+            })?;
+
+        Ok(loc
+            .inner
+            .extensions
+            .unicode
+            .keywords
+            .get(&key!("fw"))
             .map(|v| js_string!(v.to_string()).into())
             .unwrap_or_default())
     }
@@ -575,7 +674,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.hourCycle` can only be called on a `Locale` object",
@@ -584,6 +683,7 @@ impl Locale {
 
         // 3. Return loc.[[HourCycle]].
         Ok(loc
+            .inner
             .extensions
             .unicode
             .keywords
@@ -605,7 +705,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.numeric` can only be called on a `Locale` object",
@@ -614,6 +714,7 @@ impl Locale {
 
         // 3. Return loc.[[Numeric]].
         let kn = loc
+            .inner
             .extensions
             .unicode
             .keywords
@@ -640,7 +741,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.numberingSystem` can only be called on a `Locale` object",
@@ -649,6 +750,7 @@ impl Locale {
 
         // 3. Return loc.[[NumberingSystem]].
         Ok(loc
+            .inner
             .extensions
             .unicode
             .keywords
@@ -670,7 +772,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.language` can only be called on a `Locale` object",
@@ -680,7 +782,7 @@ impl Locale {
         // 3. Let locale be loc.[[Locale]].
         // 4. Assert: locale matches the unicode_locale_id production.
         // 5. Return the substring of locale corresponding to the unicode_language_subtag production of the unicode_language_id.
-        Ok(js_string!(loc.id.language.to_string()).into())
+        Ok(js_string!(loc.language_str()).into())
     }
 
     /// [`get Intl.Locale.prototype.script`][spec].
@@ -696,7 +798,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.script` can only be called on a `Locale` object",
@@ -708,6 +810,7 @@ impl Locale {
         // 5. If the unicode_language_id production of locale does not contain the ["-" unicode_script_subtag] sequence, return undefined.
         // 6. Return the substring of locale corresponding to the unicode_script_subtag production of the unicode_language_id.
         Ok(loc
+            .inner
             .id
             .script
             .map(|sc| js_string!(sc.to_string()).into())
@@ -727,7 +830,7 @@ impl Locale {
         let object = this.as_object();
         let loc = object
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.region` can only be called on a `Locale` object",
@@ -739,6 +842,7 @@ impl Locale {
         // 5. If the unicode_language_id production of locale does not contain the ["-" unicode_region_subtag] sequence, return undefined.
         // 6. Return the substring of locale corresponding to the unicode_region_subtag production of the unicode_language_id.
         Ok(loc
+            .inner
             .id
             .region
             .map(|sc| js_string!(sc.to_string()).into())
@@ -758,30 +862,17 @@ impl Locale {
         let loc = this.as_object();
         let loc = loc
             .as_ref()
-            .and_then(|o| o.downcast_ref::<icu_locale::Locale>())
+            .and_then(|o| o.downcast_ref::<LocaleData>())
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "`get Locale.prototype.variants` can only be called on a `Locale` object",
                 )
             })?;
 
-        // 3. Return GetLocaleVariants(loc.[[Locale]]).
-
-        // Abstract operation `GetLocaleVariants ( locale )`
-        // <https://tc39.es/ecma402/#sec-getlocalevariants>
-
-        // 1. Let baseName be GetLocaleBaseName(locale).
-        // 2. NOTE: Each subtag in baseName that is preceded by "-" is either a unicode_script_subtag,
-        //    unicode_region_subtag, or unicode_variant_subtag, but any substring matched by unicode_variant_subtag
-        //    is strictly longer than any prefix thereof which could also be matched by one of the other productions.
-        // 3. Let variants be the longest suffix of baseName that starts with a "-" followed by a substring
-        //    that is matched by the unicode_variant_subtag Unicode locale nonterminal. If there is no such
-        //    suffix, return undefined.
-        if loc.id.variants.is_empty() {
+        if loc.inner.id.variants.is_empty() {
             return Ok(JsValue::undefined());
         }
 
-        // 4. Return the substring of variants from 1.
-        Ok(js_string!(loc.id.variants.to_string()).into())
+        Ok(js_string!(loc.inner.id.variants.to_string()).into())
     }
 }

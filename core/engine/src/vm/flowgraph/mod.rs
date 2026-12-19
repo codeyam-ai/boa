@@ -343,6 +343,7 @@ impl CodeBlock {
                 | Instruction::CreateDisposeScope { .. }
                 | Instruction::CreateAsyncDisposeScope { .. }
                 | Instruction::AddDisposableResource { .. }
+                | Instruction::AddAsyncDisposableResource { .. }
                 | Instruction::DisposeResources { .. }
                 | Instruction::AsyncDisposeResources { .. }
                 | Instruction::PushElisionToArray { .. }
@@ -432,8 +433,7 @@ impl CodeBlock {
                 | Instruction::Reserved50
                 | Instruction::Reserved51
                 | Instruction::Reserved52
-                | Instruction::Reserved53
-                | Instruction::Reserved54 => unreachable!("Reserved opcodes are unreachable"),
+                | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
             }
         }
 

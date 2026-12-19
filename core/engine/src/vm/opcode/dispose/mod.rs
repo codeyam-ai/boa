@@ -3,8 +3,8 @@
 use crate::{
     Context, JsExpect, JsResult, JsValue,
     builtins::disposable_stack::{
-        DisposableStackData, add_disposable_resource, async_dispose_resources,
-        create_dispose_scope, dispose_resources,
+        add_disposable_resource, async_dispose_resources_or_sync, create_dispose_scope,
+        dispose_resources,
     },
     object::JsObject,
     vm::opcode::{Operation, RegisterOperand},
@@ -77,7 +77,7 @@ impl Operation for CreateAsyncDisposeScope {
 /// `AddDisposableResource` implements the Opcode Operation for `Opcode::AddDisposableResource`
 ///
 /// Operation:
-///  - `AddDisposableResource(scope, value, hint)`: the hint is the scope's.
+///  - `AddDisposableResource(scope, value, sync-dispose)`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AddDisposableResource;
 
@@ -89,16 +89,39 @@ impl AddDisposableResource {
     ) -> JsResult<()> {
         let scope = scope_object(scope, context)?;
         let value = context.vm.get_register(value.into()).clone();
-        let is_async = scope
-            .downcast_ref::<DisposableStackData>()
-            .is_some_and(|data| data.is_async());
-        add_disposable_resource(&scope, &value, is_async, context)
+        add_disposable_resource(&scope, &value, false, context)
     }
 }
 
 impl Operation for AddDisposableResource {
     const NAME: &'static str = "AddDisposableResource";
     const INSTRUCTION: &'static str = "INST - AddDisposableResource";
+    const COST: u8 = 4;
+}
+
+/// `AddAsyncDisposableResource` implements the Opcode Operation for
+/// `Opcode::AddAsyncDisposableResource`
+///
+/// Operation:
+///  - `AddDisposableResource(scope, value, async-dispose)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AddAsyncDisposableResource;
+
+impl AddAsyncDisposableResource {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (scope, value): (RegisterOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let scope = scope_object(scope, context)?;
+        let value = context.vm.get_register(value.into()).clone();
+        add_disposable_resource(&scope, &value, true, context)
+    }
+}
+
+impl Operation for AddAsyncDisposableResource {
+    const NAME: &'static str = "AddAsyncDisposableResource";
+    const INSTRUCTION: &'static str = "INST - AddAsyncDisposableResource";
     const COST: u8 = 4;
 }
 
@@ -150,8 +173,11 @@ impl AsyncDisposeResources {
     ) -> JsResult<()> {
         let scope = scope_object(scope, context)?;
         let completion = pending_error(has_error, error, context);
-        let promise = async_dispose_resources(&scope, completion, context)?;
-        context.vm.set_register(dst.into(), promise.into());
+        let value = match async_dispose_resources_or_sync(&scope, completion, context)? {
+            Some(promise) => promise.into(),
+            None => JsValue::undefined(),
+        };
+        context.vm.set_register(dst.into(), value);
         Ok(())
     }
 }

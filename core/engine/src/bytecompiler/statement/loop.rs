@@ -21,6 +21,38 @@ impl ByteCompiler<'_> {
         label: Option<Sym>,
         use_expr: bool,
     ) {
+        let using_kind = match for_loop.init() {
+            Some(ForLoopInitializer::Lexical(decl)) => decl.declaration().using_kind(),
+            _ => None,
+        };
+
+        if let Some(is_async) = using_kind {
+            let Some(ForLoopInitializer::Lexical(decl)) = for_loop.init() else {
+                unreachable!()
+            };
+            let mut outer_scope_local = None;
+            let mut outer_scope = None;
+            if decl.scope().all_bindings_local() {
+                outer_scope_local = Some(self.lexical_scope.clone());
+                self.lexical_scope = decl.scope().clone();
+            } else {
+                outer_scope = Some(self.lexical_scope.clone());
+                let scope_index = self.push_scope(decl.scope());
+                self.bytecode.emit_push_scope(scope_index.into());
+            }
+
+            self.compile_with_dispose_scope(use_expr, is_async, |compiler| {
+                compiler.compile_lexical_decl(decl.declaration());
+                compiler.compile_for_loop_body(for_loop, label, use_expr, None);
+            });
+
+            if let Some(outer_scope_local) = outer_scope_local {
+                self.lexical_scope = outer_scope_local;
+            }
+            self.pop_declarative_scope(outer_scope);
+            return;
+        }
+
         let mut let_binding_indices = None;
         let mut outer_scope_local = None;
         let mut outer_scope = None;
@@ -48,7 +80,7 @@ impl ByteCompiler<'_> {
                     };
 
                     let names = bound_names(decl.declaration());
-                    if decl.declaration().is_const() {
+                    if decl.declaration().is_immutable() {
                     } else {
                         let mut indices = Vec::with_capacity(names.len());
                         for name in &names {
@@ -67,6 +99,21 @@ impl ByteCompiler<'_> {
             }
         }
 
+        self.compile_for_loop_body(for_loop, label, use_expr, let_binding_indices);
+
+        if let Some(outer_scope_local) = outer_scope_local {
+            self.lexical_scope = outer_scope_local;
+        }
+        self.pop_declarative_scope(outer_scope);
+    }
+
+    fn compile_for_loop_body(
+        &mut self,
+        for_loop: &ForLoop,
+        label: Option<Sym>,
+        use_expr: bool,
+        let_binding_indices: Option<(Vec<crate::bytecompiler::BindingKind>, Option<u32>)>,
+    ) {
         self.push_empty_loop_jump_control(use_expr);
 
         // Hoist loop-invariant constants from the condition (e.g. `10` in `i < 10`)
@@ -146,11 +193,6 @@ impl ByteCompiler<'_> {
         if let Some(hoisted) = hoisted {
             self.register_allocator.dealloc(hoisted.register);
         }
-
-        if let Some(outer_scope_local) = outer_scope_local {
-            self.lexical_scope = outer_scope_local;
-        }
-        self.pop_declarative_scope(outer_scope);
     }
 
     pub(crate) fn compile_for_in_loop(
@@ -227,7 +269,9 @@ impl ByteCompiler<'_> {
                     }
                 },
                 IterableLoopInitializer::Let(declaration)
-                | IterableLoopInitializer::Const(declaration) => match declaration {
+                | IterableLoopInitializer::Const(declaration)
+                | IterableLoopInitializer::Using(declaration)
+                | IterableLoopInitializer::AwaitUsing(declaration) => match declaration {
                     Binding::Identifier(ident) => {
                         let ident = ident.to_js_string(self.interner());
                         self.emit_binding(BindingOpcode::InitLexical, ident, &value);
@@ -310,87 +354,148 @@ impl ByteCompiler<'_> {
 
         let outer_scope = self.push_declarative_scope(for_of_loop.scope());
 
-        // For let/const with a local identifier binding, emit iterator_value
-        // directly into the binding's persistent register to avoid a Move.
-        let handler_index = if let IterableLoopInitializer::Let(Binding::Identifier(ident))
-        | IterableLoopInitializer::Const(Binding::Identifier(ident)) =
+        // `for (using x of ...)` / `for (await using x of ...)` creates a per-iteration
+        // dispose scope covering resource registration, binding initialization, and the body.
+        let handler_index = if let IterableLoopInitializer::Using(declaration)
+        | IterableLoopInitializer::AwaitUsing(declaration) =
             for_of_loop.initializer()
-            && let ident = ident.to_js_string(self.interner())
-            && let ident = self.lexical_scope.get_identifier_reference(ident)
-            && ident.local()
         {
-            let reg = self.register_allocator.alloc_persistent();
-            self.local_binding_registers.insert(ident, reg.index());
-            self.bytecode.emit_iterator_value(reg.variable());
-
-            self.push_handler()
-        } else {
+            let is_async = matches!(
+                for_of_loop.initializer(),
+                IterableLoopInitializer::AwaitUsing(_)
+            );
             let value = self.register_allocator.alloc();
             self.bytecode.emit_iterator_value(value.variable());
             let handler_index = self.push_handler();
-            match for_of_loop.initializer() {
-                IterableLoopInitializer::Identifier(ident) => {
-                    let ident = ident.to_js_string(self.interner());
-                    match self.lexical_scope.set_mutable_binding(ident.clone()) {
-                        Ok(binding) => {
-                            let index = self.insert_binding(binding);
-                            self.emit_binding_access(
-                                BindingAccessOpcode::DefInitVar,
-                                &index,
-                                &value,
-                            );
-                        }
-                        Err(BindingLocatorError::MutateImmutable) => {
-                            let index = self.get_or_insert_string(ident);
-                            self.bytecode.emit_throw_mutate_immutable(index.into());
-                        }
-                        Err(BindingLocatorError::Silent) => {}
+            self.compile_with_dispose_scope(use_expr, is_async, |compiler| {
+                if let Some(&scope) = compiler.dispose_scopes.last() {
+                    if is_async {
+                        compiler
+                            .bytecode
+                            .emit_add_async_disposable_resource(scope.into(), value.variable());
+                    } else {
+                        compiler
+                            .bytecode
+                            .emit_add_disposable_resource(scope.into(), value.variable());
                     }
                 }
-                IterableLoopInitializer::Access(access) => {
-                    self.access_set(Access::Property { access }, |_| &value);
-                }
-                IterableLoopInitializer::Var(declaration) => {
-                    // ignore initializers since those aren't allowed on for-of loops.
-                    assert!(declaration.init().is_none());
-                    match declaration.binding() {
-                        Binding::Identifier(ident) => {
-                            let ident = ident.to_js_string(self.interner());
-                            self.emit_binding(BindingOpcode::InitVar, ident, &value);
-                        }
-                        Binding::Pattern(pattern) => {
-                            self.compile_declaration_pattern(
-                                pattern,
-                                BindingOpcode::InitVar,
-                                &value,
-                            );
-                        }
-                    }
-                }
-                IterableLoopInitializer::Let(declaration)
-                | IterableLoopInitializer::Const(declaration) => match declaration {
+                match declaration {
                     Binding::Identifier(ident) => {
-                        let ident = ident.to_js_string(self.interner());
-                        self.emit_binding(BindingOpcode::InitLexical, ident, &value);
+                        let ident = ident.to_js_string(compiler.interner());
+                        let binding = compiler
+                            .lexical_scope
+                            .get_identifier_reference(ident.clone());
+                        if binding.local() {
+                            let reg = compiler.register_allocator.alloc_persistent();
+                            compiler
+                                .bytecode
+                                .emit_move(reg.variable(), value.variable());
+                            compiler
+                                .local_binding_registers
+                                .insert(binding, reg.index());
+                        } else {
+                            compiler.emit_binding(BindingOpcode::InitLexical, ident, &value);
+                        }
                     }
                     Binding::Pattern(pattern) => {
-                        self.compile_declaration_pattern(
+                        compiler.compile_declaration_pattern(
                             pattern,
                             BindingOpcode::InitLexical,
                             &value,
                         );
                     }
-                },
-                IterableLoopInitializer::Pattern(pattern) => {
-                    self.compile_declaration_pattern(pattern, BindingOpcode::SetName, &value);
                 }
-            }
+                compiler.register_allocator.dealloc(value);
+                compiler.compile_stmt(for_of_loop.body(), use_expr, true);
+            });
+            handler_index
+        } else {
+            // For let/const with a local identifier binding, emit iterator_value
+            // directly into the binding's persistent register to avoid a Move.
+            let handler_index = if let IterableLoopInitializer::Let(Binding::Identifier(ident))
+            | IterableLoopInitializer::Const(Binding::Identifier(ident)) =
+                for_of_loop.initializer()
+                && let ident = ident.to_js_string(self.interner())
+                && let ident = self.lexical_scope.get_identifier_reference(ident)
+                && ident.local()
+            {
+                let reg = self.register_allocator.alloc_persistent();
+                self.local_binding_registers.insert(ident, reg.index());
+                self.bytecode.emit_iterator_value(reg.variable());
 
-            self.register_allocator.dealloc(value);
+                self.push_handler()
+            } else {
+                let value = self.register_allocator.alloc();
+                self.bytecode.emit_iterator_value(value.variable());
+                let handler_index = self.push_handler();
+                match for_of_loop.initializer() {
+                    IterableLoopInitializer::Identifier(ident) => {
+                        let ident = ident.to_js_string(self.interner());
+                        match self.lexical_scope.set_mutable_binding(ident.clone()) {
+                            Ok(binding) => {
+                                let index = self.insert_binding(binding);
+                                self.emit_binding_access(
+                                    BindingAccessOpcode::DefInitVar,
+                                    &index,
+                                    &value,
+                                );
+                            }
+                            Err(BindingLocatorError::MutateImmutable) => {
+                                let index = self.get_or_insert_string(ident);
+                                self.bytecode.emit_throw_mutate_immutable(index.into());
+                            }
+                            Err(BindingLocatorError::Silent) => {}
+                        }
+                    }
+                    IterableLoopInitializer::Access(access) => {
+                        self.access_set(Access::Property { access }, |_| &value);
+                    }
+                    IterableLoopInitializer::Var(declaration) => {
+                        // ignore initializers since those aren't allowed on for-of loops.
+                        assert!(declaration.init().is_none());
+                        match declaration.binding() {
+                            Binding::Identifier(ident) => {
+                                let ident = ident.to_js_string(self.interner());
+                                self.emit_binding(BindingOpcode::InitVar, ident, &value);
+                            }
+                            Binding::Pattern(pattern) => {
+                                self.compile_declaration_pattern(
+                                    pattern,
+                                    BindingOpcode::InitVar,
+                                    &value,
+                                );
+                            }
+                        }
+                    }
+                    IterableLoopInitializer::Let(declaration)
+                    | IterableLoopInitializer::Const(declaration) => match declaration {
+                        Binding::Identifier(ident) => {
+                            let ident = ident.to_js_string(self.interner());
+                            self.emit_binding(BindingOpcode::InitLexical, ident, &value);
+                        }
+                        Binding::Pattern(pattern) => {
+                            self.compile_declaration_pattern(
+                                pattern,
+                                BindingOpcode::InitLexical,
+                                &value,
+                            );
+                        }
+                    },
+                    IterableLoopInitializer::Pattern(pattern) => {
+                        self.compile_declaration_pattern(pattern, BindingOpcode::SetName, &value);
+                    }
+                    IterableLoopInitializer::Using(_) | IterableLoopInitializer::AwaitUsing(_) => {
+                        unreachable!()
+                    }
+                }
+
+                self.register_allocator.dealloc(value);
+                handler_index
+            };
+
+            self.compile_stmt(for_of_loop.body(), use_expr, true);
             handler_index
         };
-
-        self.compile_stmt(for_of_loop.body(), use_expr, true);
 
         {
             let exit = self.jump();

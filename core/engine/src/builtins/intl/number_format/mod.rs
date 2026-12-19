@@ -21,11 +21,11 @@ use super::{
     options::{IntlOptions, coerce_options_to_object},
 };
 use crate::{
-    Context, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
-    NativeFunction,
+    Context, JsArgs, JsData, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsSymbol,
+    JsValue, NativeFunction,
     builtins::{
-        BuiltInConstructor, BuiltInObject, IntrinsicObject, builder::BuiltInBuilder,
-        options::get_option,
+        Array, BuiltInConstructor, BuiltInObject, IntrinsicObject, OrdinaryObject,
+        builder::BuiltInBuilder, options::get_option,
     },
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     js_string,
@@ -167,6 +167,82 @@ impl NumberFormat {
             .into_owned();
         self.style.apply(&signed, &unsigned, value)
     }
+
+    /// Formats `value` into `(type, value)` parts for `formatToParts`.
+    pub(crate) fn format_parts(&self, value: &mut Decimal) -> Vec<(&'static str, String)> {
+        if self.style.scales_by_hundred() {
+            value.multiply_pow10(2);
+        }
+        self.digit_options.format_fixed_decimal(value);
+        value.apply_sign_display(self.sign_display);
+
+        let signed_parts = collect_decimal_parts(&self.formatter.format(value));
+        if matches!(self.style, StyleFormatter::Decimal) {
+            return signed_parts;
+        }
+        let mut unsigned_value = value.clone();
+        unsigned_value.apply_sign_display(SignDisplay::Never);
+        let unsigned_parts = collect_decimal_parts(&self.formatter.format(&unsigned_value));
+        self.style.apply_parts(signed_parts, unsigned_parts, value)
+    }
+}
+
+fn decimal_part_type(part: writeable::Part) -> &'static str {
+    use icu_decimal::parts;
+    match part {
+        p if p == parts::INTEGER => "integer",
+        p if p == parts::FRACTION => "fraction",
+        p if p == parts::DECIMAL => "decimal",
+        p if p == parts::GROUP => "group",
+        p if p == parts::MINUS_SIGN => "minusSign",
+        p if p == parts::PLUS_SIGN => "plusSign",
+        _ => "literal",
+    }
+}
+
+fn collect_decimal_parts(formatted: &impl Writeable) -> Vec<(&'static str, String)> {
+    struct Collector {
+        stack: Vec<&'static str>,
+        parts: Vec<(&'static str, String)>,
+    }
+
+    impl core::fmt::Write for Collector {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            if s.is_empty() {
+                return Ok(());
+            }
+            let kind = self.stack.last().copied().unwrap_or("literal");
+            if let Some((last_kind, last_val)) = self.parts.last_mut()
+                && *last_kind == kind
+            {
+                last_val.push_str(s);
+            } else {
+                self.parts.push((kind, s.to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    impl writeable::PartsWrite for Collector {
+        type SubPartsWrite = Self;
+        fn with_part(
+            &mut self,
+            part: writeable::Part,
+            mut f: impl FnMut(&mut Self) -> core::fmt::Result,
+        ) -> core::fmt::Result {
+            self.stack.push(decimal_part_type(part));
+            let res = f(self);
+            self.stack.pop();
+            res
+        }
+    }
+
+    let mut collector = Collector {
+        stack: Vec::new(),
+        parts: Vec::new(),
+    };
+    let _ = formatted.write_to_parts(&mut collector);
+    collector.parts
 }
 
 impl Service for NumberFormat {
@@ -198,6 +274,7 @@ impl IntrinsicObject for NumberFormat {
                 None,
                 Attribute::CONFIGURABLE,
             )
+            .method(Self::format_to_parts, js_string!("formatToParts"), 1)
             .method(Self::resolved_options, js_string!("resolvedOptions"), 0)
             .build();
     }
@@ -213,7 +290,7 @@ impl BuiltInObject for NumberFormat {
 
 impl BuiltInConstructor for NumberFormat {
     const CONSTRUCTOR_ARGUMENTS: usize = 0;
-    const PROTOTYPE_STORAGE_SLOTS: usize = 4;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 5;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 1;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
@@ -652,6 +729,34 @@ impl NumberFormat {
 
         // 5. Return nf.[[BoundFormat]].
         Ok(bound_format.into())
+    }
+
+    /// [`Intl.NumberFormat.prototype.formatToParts ( value )`][spec].
+    ///
+    /// [spec]: https://tc39.es/ecma402/#sec-intl.numberformat.prototype.formattoparts
+    fn format_to_parts(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let nf = unwrap_number_format(this, context)?;
+        let value = args.get_or_undefined(0);
+        let mut x = to_intl_mathematical_value(value, context)?;
+        let parts = nf.borrow().data().format_parts(&mut x);
+        let mut result = Vec::with_capacity(parts.len());
+        for (kind, val) in parts {
+            let part = context
+                .intrinsics()
+                .templates()
+                .ordinary_object()
+                .create(OrdinaryObject, vec![]);
+            part.create_data_property_or_throw(js_string!("type"), js_string!(kind), context)
+                .js_expect("operation must not fail per the spec")?;
+            part.create_data_property_or_throw(js_string!("value"), js_string!(val), context)
+                .js_expect("operation must not fail per the spec")?;
+            result.push(JsValue::from(part));
+        }
+        Ok(Array::create_array_from_list(result, context).into())
     }
 
     /// [`Intl.NumberFormat.prototype.resolvedOptions ( )`][spec].

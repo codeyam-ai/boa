@@ -415,6 +415,22 @@ where
         )
         .parse(cursor, interner)?;
 
+        // It is a Syntax Error if the goal symbol is Script and a UsingDeclaration or
+        // AwaitUsingDeclaration appears directly at the top level of ScriptBody (including eval).
+        for item in body.statements() {
+            if let boa_ast::StatementListItem::Declaration(decl) = item
+                && let boa_ast::Declaration::Lexical(
+                    boa_ast::declaration::LexicalDeclaration::Using(_)
+                    | boa_ast::declaration::LexicalDeclaration::AwaitUsing(_),
+                ) = decl.as_ref()
+            {
+                return Err(Error::general(
+                    "`using` declarations are not allowed at the top level of a script",
+                    Position::new(1, 1),
+                ));
+            }
+        }
+
         if !self.direct_eval {
             // It is a Syntax Error if StatementList Contains super unless the source text containing super is eval
             // code that is being processed by a direct eval.

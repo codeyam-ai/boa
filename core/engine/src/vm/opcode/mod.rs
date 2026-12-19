@@ -63,8 +63,6 @@ pub(crate) use binary_ops::*;
 #[doc(inline)]
 pub(crate) use call::*;
 #[doc(inline)]
-pub(crate) use dispose::*;
-#[doc(inline)]
 pub(crate) use concat::*;
 #[doc(inline)]
 pub(crate) use control_flow::*;
@@ -74,6 +72,8 @@ pub(crate) use copy::*;
 pub(crate) use define::*;
 #[doc(inline)]
 pub(crate) use delete::*;
+#[doc(inline)]
+pub(crate) use dispose::*;
 #[doc(inline)]
 pub(crate) use environment::*;
 #[doc(inline)]
@@ -2262,7 +2262,11 @@ generate_opcodes! {
     /// Reserved [`Opcode`].
     Reserved53 => Reserved,
     /// Reserved [`Opcode`].
-    Reserved54 => Reserved,
+    /// `AddDisposableResource(scope, value, async-dispose)` for an `await using` binding.
+    ///
+    /// - Registers:
+    ///   - Input: scope, value
+    AddAsyncDisposableResource { scope: RegisterOperand, value: RegisterOperand },
     /// Create the sync dispose scope of a block, function body or module with `using`
     /// declarations.
     ///

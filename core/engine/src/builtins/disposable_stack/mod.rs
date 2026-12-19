@@ -15,8 +15,8 @@ mod tests;
 pub(crate) use async_stack::AsyncDisposableStack;
 use resource::{DisposableResource, data_of, take_resources};
 pub(crate) use resource::{
-    DisposableStackData, add_disposable_resource, async_dispose_resources, create_dispose_scope,
-    dispose_resources,
+    DisposableStackData, add_disposable_resource, async_dispose_resources_or_sync,
+    create_dispose_scope, dispose_resources,
 };
 
 use crate::{
@@ -128,6 +128,7 @@ fn stack_adopt(
         method: Some(on_dispose),
         argument: Some(value.clone()),
         ignore_result: false,
+        is_async,
     });
     Ok(value.clone())
 }
@@ -149,6 +150,7 @@ fn stack_defer(
         method: Some(on_dispose),
         argument: None,
         ignore_result: false,
+        is_async,
     });
     Ok(JsValue::undefined())
 }

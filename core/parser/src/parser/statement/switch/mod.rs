@@ -175,6 +175,20 @@ where
                     )
                     .parse(cursor, interner)?;
 
+                    for item in statement_list.statements() {
+                        if let ast::StatementListItem::Declaration(decl) = item
+                            && let ast::Declaration::Lexical(
+                                ast::declaration::LexicalDeclaration::Using(_)
+                                | ast::declaration::LexicalDeclaration::AwaitUsing(_),
+                            ) = decl.as_ref()
+                        {
+                            return Err(Error::general(
+                                "`using` declarations are not allowed directly in a switch case clause",
+                                token.span().start(),
+                            ));
+                        }
+                    }
+
                     cases.push(statement::Case::new(cond, statement_list));
                 }
                 TokenKind::Keyword((Keyword::Default, false)) => {
@@ -198,6 +212,20 @@ where
                         false,
                     )
                     .parse(cursor, interner)?;
+
+                    for item in statement_list.statements() {
+                        if let ast::StatementListItem::Declaration(decl) = item
+                            && let ast::Declaration::Lexical(
+                                ast::declaration::LexicalDeclaration::Using(_)
+                                | ast::declaration::LexicalDeclaration::AwaitUsing(_),
+                            ) = decl.as_ref()
+                        {
+                            return Err(Error::general(
+                                "`using` declarations are not allowed directly in a switch default clause",
+                                token.span().start(),
+                            ));
+                        }
+                    }
 
                     cases.push(statement::Case::default(statement_list));
 

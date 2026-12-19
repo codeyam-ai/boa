@@ -1,12 +1,47 @@
 use super::{ByteCompiler, Literal, ToJsString};
 use crate::vm::opcode::BindingOpcode;
-use boa_ast::{ModuleItem, ModuleItemList, declaration::ExportDeclaration};
+use boa_ast::{
+    Declaration, ModuleItem, ModuleItemList, StatementListItem,
+    declaration::{ExportDeclaration, LexicalDeclaration},
+};
 use boa_interner::Sym;
+
+fn module_item_list_using_kind(list: &ModuleItemList) -> Option<bool> {
+    let mut kind = None;
+    for item in list.items() {
+        let decl = match item {
+            ModuleItem::StatementListItem(StatementListItem::Declaration(decl)) => {
+                Some(decl.as_ref())
+            }
+            ModuleItem::ExportDeclaration(export) => match export.as_ref() {
+                ExportDeclaration::Declaration(decl) => Some(decl),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(Declaration::Lexical(lexical)) = decl {
+            match lexical {
+                LexicalDeclaration::AwaitUsing(_) => return Some(true),
+                LexicalDeclaration::Using(_) => kind = Some(false),
+                _ => {}
+            }
+        }
+    }
+    kind
+}
 
 impl ByteCompiler<'_> {
     /// Compiles a [`ModuleItemList`].
     #[inline]
     pub fn compile_module_item_list(&mut self, list: &ModuleItemList) {
+        if let Some(is_async) = module_item_list_using_kind(list) {
+            self.compile_with_dispose_scope(false, is_async, |compiler| {
+                for node in list.items() {
+                    compiler.compile_module_item(node);
+                }
+            });
+            return;
+        }
         for node in list.items() {
             self.compile_module_item(node);
         }

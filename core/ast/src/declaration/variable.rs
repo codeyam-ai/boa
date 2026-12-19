@@ -131,6 +131,22 @@ impl LexicalDeclaration {
     pub const fn is_const(&self) -> bool {
         matches!(self, Self::Const(_))
     }
+
+    /// Returns `true` if the declaration creates immutable bindings (`const`, `using`, `await using`).
+    #[must_use]
+    pub const fn is_immutable(&self) -> bool {
+        matches!(self, Self::Const(_) | Self::Using(_) | Self::AwaitUsing(_))
+    }
+
+    /// Returns `Some(true)` for `await using`, `Some(false)` for `using`, `None` otherwise.
+    #[must_use]
+    pub const fn using_kind(&self) -> Option<bool> {
+        match self {
+            Self::AwaitUsing(_) => Some(true),
+            Self::Using(_) => Some(false),
+            _ => None,
+        }
+    }
 }
 
 impl From<LexicalDeclaration> for Declaration {

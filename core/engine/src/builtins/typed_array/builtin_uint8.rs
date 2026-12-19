@@ -129,8 +129,13 @@ impl BuiltinUint8Array {
                 .into());
         }
 
-        // Check if detached
+        // Check if immutable or detached
         let buffer = uint8array_data.viewed_array_buffer();
+        if buffer.as_buffer().is_immutable() {
+            return Err(JsNativeError::typ()
+                .with_message("TypedArray is backed by an immutable ArrayBuffer")
+                .into());
+        }
         let Some(buf_len) = buffer.as_buffer().bytes(Ordering::SeqCst).map(|s| s.len()) else {
             return Err(JsNativeError::typ()
                 .with_message("TypedArray is detached")
@@ -388,8 +393,13 @@ impl BuiltinUint8Array {
                 .into());
         }
 
-        // Check if detached
+        // Check if immutable or detached
         let buffer = uint8array_data.viewed_array_buffer();
+        if buffer.as_buffer().is_immutable() {
+            return Err(JsNativeError::typ()
+                .with_message("TypedArray is backed by an immutable ArrayBuffer")
+                .into());
+        }
         let Some(buf_len) = buffer.as_buffer().bytes(Ordering::SeqCst).map(|s| s.len()) else {
             return Err(JsNativeError::typ()
                 .with_message("TypedArray is detached")
