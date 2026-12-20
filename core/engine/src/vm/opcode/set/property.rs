@@ -25,7 +25,9 @@ fn set_by_name(
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
 
     let object_borrowed = object.borrow();
-    if let Some(slot) = ic.get(object_borrowed.shape()) {
+    if let Some(slot) =
+        ic.get_with_table::<true>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+    {
         let slot_index = slot.index as usize;
 
         if slot.attributes.is_accessor_descriptor() {
@@ -79,10 +81,11 @@ fn set_by_name(
     // Cache the property.
     let slot = *context.slot();
     if succeeded && slot.is_cacheable() {
-        let ic = &context.vm.frame().code_block.ic[usize::from(index)];
+        let vm = &mut context.vm;
+        let ic = &vm.frames.last().expect("frame").code_block.ic[usize::from(index)];
         let object_borrowed = object.borrow();
         let shape = object_borrowed.shape();
-        ic.set(shape, slot);
+        ic.set_with_table::<true>(shape, slot, &mut vm.megamorphic_cache);
     }
 
     Ok(())

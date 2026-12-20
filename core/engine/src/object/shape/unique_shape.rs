@@ -67,6 +67,7 @@ impl UniqueShape {
     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
         let mut property_table = self.property_table().borrow_mut();
         property_table.insert(key.property_key, key.attributes);
+        boa_gc::bump_collection_epoch();
         self.clone()
     }
 
@@ -147,7 +148,7 @@ impl UniqueShape {
         if slot.attributes.width_match(key.attributes) {
             slot.attributes = key.attributes;
             property_table.keys[index].1.attributes = key.attributes;
-            // TODO: invalidate the pointer.
+            boa_gc::bump_collection_epoch();
             return ChangeTransition {
                 shape: self.clone().into(),
                 action: ChangeTransitionAction::Nothing,
@@ -231,6 +232,17 @@ impl UniqueShape {
     /// Gets all keys first strings then symbols in creation order.
     pub(crate) fn keys(&self) -> Vec<PropertyKey> {
         self.property_table().borrow().keys()
+    }
+
+    /// Visits every `(PropertyKey, Slot)` in insertion order without allocating.
+    #[inline]
+    pub(crate) fn for_each_property(&self, mut f: impl FnMut(&PropertyKey, Slot) -> bool) {
+        let table = self.property_table().borrow();
+        for (key, slot) in &table.keys {
+            if !f(key, *slot) {
+                break;
+            }
+        }
     }
 
     /// Return location in memory of the [`UniqueShape`].

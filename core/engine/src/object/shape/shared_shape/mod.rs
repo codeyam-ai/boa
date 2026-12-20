@@ -140,6 +140,17 @@ impl SharedShape {
     pub fn prototype(&self) -> JsPrototype {
         self.inner.prototype.clone()
     }
+    /// Visits every `(PropertyKey, Slot)` owned by this shape in insertion order without allocating.
+    #[inline]
+    pub(crate) fn for_each_property(&self, mut f: impl FnMut(&PropertyKey, Slot) -> bool) {
+        let inner = self.property_table().inner().borrow();
+        let n = self.property_count() as usize;
+        for (key, slot) in inner.keys.iter().take(n) {
+            if !f(key, *slot) {
+                break;
+            }
+        }
+    }
     /// Get the property this [`SharedShape`] refers to.
     pub(crate) fn property(&self) -> (PropertyKey, Slot) {
         let inner = self.property_table().inner().borrow();

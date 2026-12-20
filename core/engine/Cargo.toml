@@ -114,6 +114,7 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 rand.workspace = true
 num-traits.workspace = true
+memchr.workspace = true
 regress.workspace = true
 rustc-hash = { workspace = true, features = ["std"] }
 num-bigint = { workspace = true, features = ["serde"] }
@@ -121,6 +122,7 @@ num-integer.workspace = true
 bitflags.workspace = true
 indexmap = { workspace = true, features = ["std"] }
 ryu-js.workspace = true
+itoa.workspace = true
 fast-float2.workspace = true
 tap.workspace = true
 small_btree.workspace = true

@@ -25,7 +25,10 @@ impl Harness {
     fn assert_empty_gc() {
         let (is_empty, bytes_allocated) = BOA_GC.with(|current| {
             let gc = current.borrow();
-            (gc.strongs.is_empty(), gc.runtime.bytes_allocated)
+            (
+                gc.strongs.is_empty() && gc.young_strongs.is_empty(),
+                gc.runtime.bytes_allocated,
+            )
         });
 
         assert!(is_empty);

@@ -203,6 +203,16 @@ impl Shape {
         }
     }
 
+    /// Visits every `(PropertyKey, Slot)` in this shape in insertion order without allocating.
+    /// Stops early if `f` returns `false`.
+    #[inline]
+    pub(crate) fn for_each_property(&self, f: impl FnMut(&PropertyKey, Slot) -> bool) {
+        match &self.inner {
+            Inner::Shared(shape) => shape.for_each_property(f),
+            Inner::Unique(shape) => shape.for_each_property(f),
+        }
+    }
+
     /// Return location in memory of the [`Shape`].
     #[inline]
     #[must_use]

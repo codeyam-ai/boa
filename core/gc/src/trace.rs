@@ -22,16 +22,37 @@ use crate::GcErasedPointer;
 #[allow(missing_debug_implementations)]
 pub struct Tracer {
     queue: VecDeque<GcErasedPointer>,
+    minor: bool,
 }
 
 impl Tracer {
     pub(crate) fn new() -> Self {
         Self {
             queue: VecDeque::default(),
+            minor: false,
         }
     }
 
+    pub(crate) fn new_minor() -> Self {
+        Self {
+            queue: VecDeque::default(),
+            minor: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_minor(&self) -> bool {
+        self.minor
+    }
+
     pub(crate) fn enqueue(&mut self, node: GcErasedPointer) {
+        if self.minor {
+            // SAFETY: node comes from a live Gc handle during tracing.
+            let node_ref = unsafe { node.as_ref() };
+            if !node_ref.is_young() {
+                return;
+            }
+        }
         self.queue.push_back(node);
     }
 

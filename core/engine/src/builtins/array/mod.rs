@@ -382,6 +382,121 @@ impl Array {
         Ok(array)
     }
 
+    /// Utility for constructing `Array` objects directly from an [`IndexedProperties`] buffer.
+    #[inline]
+    fn create_dense_array(
+        indexed: IndexedProperties,
+        length: usize,
+        context: &Context,
+    ) -> JsObject {
+        context
+            .intrinsics()
+            .templates()
+            .array()
+            .create_with_indexed_properties(Array, vec![JsValue::new(length)], indexed)
+    }
+
+    /// Returns `true` when `o` is a standard `Array` whose species constructor is the
+    /// unmodified built-in `%Array%` (no subclass, no own `constructor`, no overridden
+    /// `Array.prototype.constructor` or `Array[Symbol.species]`).
+    fn is_default_array_species(o: &JsObject, context: &Context) -> bool {
+        if !o.is_array() {
+            return false;
+        }
+        let default_array_shape = context
+            .intrinsics()
+            .templates()
+            .array()
+            .shape()
+            .to_addr_usize();
+        if o.borrow().shape().to_addr_usize() != default_array_shape {
+            return false;
+        }
+        let array_ctor = context.intrinsics().constructors().array().constructor();
+        let array_proto = context.intrinsics().constructors().array().prototype();
+        {
+            let proto_ref = array_proto.borrow();
+            let Some(ctor_slot) = proto_ref.properties().shape.lookup(&CONSTRUCTOR.into()) else {
+                return false;
+            };
+            if ctor_slot.attributes.is_accessor_descriptor() {
+                return false;
+            }
+            let ctor_val = &proto_ref.properties().storage[ctor_slot.index as usize];
+            if !ctor_val
+                .as_object()
+                .is_some_and(|c| JsObject::equals(&c, &array_ctor))
+            {
+                return false;
+            }
+        }
+        let ctor_ref = array_ctor.borrow();
+        let Some(species_slot) = ctor_ref
+            .properties()
+            .shape
+            .lookup(&JsSymbol::species().into())
+        else {
+            return false;
+        };
+        if !species_slot.attributes.has_get() {
+            return false;
+        }
+        let getter = &ctor_ref.properties().storage[species_slot.index as usize];
+        getter.as_object().is_some_and(|g| {
+            g.downcast_ref::<crate::native_function::NativeFunctionObject>()
+                .is_some_and(|nf| nf.f.is_fn_ptr(Self::get_species))
+        })
+    }
+
+    /// Returns `true` if `%Array.prototype%` and `%Object.prototype%` form a clean chain
+    /// with no indexed properties (so appending at `len` cannot hit prototype setters).
+    #[inline]
+    fn array_proto_chain_has_no_indices(context: &Context) -> bool {
+        let array_proto = context.intrinsics().constructors().array().prototype();
+        let object_proto = context.intrinsics().constructors().object().prototype();
+        let ap = array_proto.borrow();
+        if !ap.properties().indexed_properties.is_empty() {
+            return false;
+        }
+        let Some(ap_proto) = ap.prototype() else {
+            return false;
+        };
+        if !JsObject::equals(&ap_proto, &object_proto) {
+            return false;
+        }
+        let op = object_proto.borrow();
+        op.properties().indexed_properties.is_empty() && op.prototype().is_none()
+    }
+
+    /// Returns the dense element length if `o` is a standard `Array` with contiguous
+    /// hole-free dense storage matching its `length` property.
+    #[inline]
+    fn dense_array_len(o: &JsObject, context: &Context) -> Option<u32> {
+        if !o.is_array() {
+            return None;
+        }
+        let default_array_shape = context
+            .intrinsics()
+            .templates()
+            .array()
+            .shape()
+            .to_addr_usize();
+        let borrowed = o.borrow();
+        if borrowed.shape().to_addr_usize() != default_array_shape {
+            return None;
+        }
+        let props = borrowed.properties();
+        let dense_len = props.indexed_properties.dense_len()?;
+        let len = props.storage.first()?.as_number()? as u64;
+        if len == dense_len as u64
+            && let Ok(len_u32) = u32::try_from(len)
+        {
+            Some(len_u32)
+        } else {
+            None
+        }
+    }
+
     /// Utility for constructing `Array` objects from an iterator of `JsValue`s.
     ///
     /// More information:
@@ -861,6 +976,30 @@ impl Array {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        // Fast path for ordinary extensible dense arrays with unmodified prototype chain.
+        if let Some(o) = this.as_object()
+            && o.is_array()
+            && let Some(len) = Self::dense_array_len(&o, context)
+            && o.borrow().extensible
+            && Self::array_proto_chain_has_no_indices(context)
+            && let Some(new_len) = u64::from(len).checked_add(args.len() as u64)
+            && let Ok(new_len_u32) = u32::try_from(new_len)
+        {
+            let mut borrowed = o.borrow_mut();
+            let props = borrowed.properties_mut();
+            let mut all_dense = true;
+            for element in args {
+                if !props.indexed_properties.push_dense(element) {
+                    all_dense = false;
+                    break;
+                }
+            }
+            if all_dense {
+                props.storage[0] = new_len_u32.into();
+                return Ok(new_len.into());
+            }
+        }
+
         // 1. Let O be ? ToObject(this value).
         let o = this.to_object(context)?;
         // 2. Let len be ? LengthOfArrayLike(O).
@@ -952,6 +1091,25 @@ impl Array {
         let callback = args.get_or_undefined(0).as_callable().ok_or_else(|| {
             JsNativeError::typ().with_message("Array.prototype.forEach: invalid callback function")
         })?;
+        let this_arg = args.get_or_undefined(1);
+        let o_val = JsValue::new(o.clone());
+
+        // Fast path for dense arrays: read elements directly from contiguous storage,
+        // falling back to `try_get` on any index where the callback shrank or sparsified `o`.
+        if o.is_array() && u32::try_from(len).is_ok() {
+            for k in 0..len {
+                let dense = o.borrow().properties().get_dense_property(k as u32);
+                let k_value = match dense {
+                    Some(v) => Some(v),
+                    None => o.try_get(k, context)?,
+                };
+                if let Some(k_value) = k_value {
+                    callback.call(this_arg, &[k_value, k.into(), o_val.clone()], context)?;
+                }
+            }
+            return Ok(JsValue::undefined());
+        }
+
         // 4. Let k be 0.
         // 5. Repeat, while k < len,
         for k in 0..len {
@@ -962,8 +1120,7 @@ impl Array {
             // c.i. Let kValue be ? Get(O, Pk).
             if let Some(k_value) = o.try_get(pk, context)? {
                 // ii. Perform ? Call(callbackfn, thisArg, « kValue, 𝔽(k), O »).
-                let this_arg = args.get_or_undefined(1);
-                callback.call(this_arg, &[k_value, k.into(), o.clone().into()], context)?;
+                callback.call(this_arg, &[k_value, k.into(), o_val.clone()], context)?;
             }
             // d. Set k to k + 1.
         }
@@ -1000,6 +1157,146 @@ impl Array {
         } else {
             separator.to_string(context)?
         };
+
+        if len == 0 {
+            return Ok(js_string!().into());
+        }
+
+        // Fast path for dense arrays: write directly into a single flat buffer without
+        // allocating a `Vec<JsString>` of `2 * len` strings.
+        if let Some(dense_len) = Self::dense_array_len(&o, context)
+            && u64::from(dense_len) == len
+        {
+            let borrowed = o.borrow();
+            match &borrowed.properties().indexed_properties {
+                IndexedProperties::DenseI32(vec) => {
+                    let mut out = Vec::with_capacity(vec.len() * (4 + separator.len()));
+                    let mut itoa_buf = itoa::Buffer::new();
+                    if let boa_string::JsStrVariant::Latin1(sep_bytes) =
+                        separator.as_str().variant()
+                    {
+                        for (i, &n) in vec.iter().enumerate() {
+                            if i > 0 {
+                                out.extend_from_slice(sep_bytes);
+                            }
+                            out.extend_from_slice(itoa_buf.format(n).as_bytes());
+                        }
+                        return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                    }
+                    let mut out16: Vec<u16> = Vec::with_capacity(vec.len() * (4 + separator.len()));
+                    for (i, &n) in vec.iter().enumerate() {
+                        if i > 0 {
+                            out16.extend(separator.iter());
+                        }
+                        for &b in itoa_buf.format(n).as_bytes() {
+                            out16.push(u16::from(b));
+                        }
+                    }
+                    return Ok(js_string!(&out16[..]).into());
+                }
+                IndexedProperties::DenseF64(vec) => {
+                    let mut out = Vec::with_capacity(vec.len() * (8 + separator.len()));
+                    let mut ryu_buf = ryu_js::Buffer::new();
+                    if let boa_string::JsStrVariant::Latin1(sep_bytes) =
+                        separator.as_str().variant()
+                    {
+                        for (i, &n) in vec.iter().enumerate() {
+                            if i > 0 {
+                                out.extend_from_slice(sep_bytes);
+                            }
+                            out.extend_from_slice(ryu_buf.format(n).as_bytes());
+                        }
+                        return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                    }
+                    let mut out16: Vec<u16> = Vec::with_capacity(vec.len() * (8 + separator.len()));
+                    for (i, &n) in vec.iter().enumerate() {
+                        if i > 0 {
+                            out16.extend(separator.iter());
+                        }
+                        for &b in ryu_buf.format(n).as_bytes() {
+                            out16.push(u16::from(b));
+                        }
+                    }
+                    return Ok(js_string!(&out16[..]).into());
+                }
+                IndexedProperties::DenseElement(vec) => {
+                    // Pure-primitive fast path: no JS `toString()` calls or re-entrant mutations.
+                    let all_simple = vec.iter().all(|v| {
+                        v.is_string()
+                            || v.is_null_or_undefined()
+                            || v.as_i32().is_some()
+                            || v.is_boolean()
+                    });
+                    if all_simple {
+                        let sep_is_latin1 = matches!(
+                            separator.as_str().variant(),
+                            boa_string::JsStrVariant::Latin1(_)
+                        );
+                        let all_latin1 = sep_is_latin1
+                            && vec.iter().all(|v| match v.variant() {
+                                JsVariant::String(s) => matches!(
+                                    s.as_str().variant(),
+                                    boa_string::JsStrVariant::Latin1(_)
+                                ),
+                                _ => true,
+                            });
+                        let mut itoa_buf = itoa::Buffer::new();
+                        if all_latin1 {
+                            let boa_string::JsStrVariant::Latin1(sep_bytes) =
+                                separator.as_str().variant()
+                            else {
+                                unreachable!()
+                            };
+                            let mut out: Vec<u8> = Vec::with_capacity(vec.len() * 8);
+                            for (i, elem) in vec.iter().enumerate() {
+                                if i > 0 {
+                                    out.extend_from_slice(sep_bytes);
+                                }
+                                match elem.variant() {
+                                    JsVariant::Null | JsVariant::Undefined => {}
+                                    JsVariant::String(s) => {
+                                        if let boa_string::JsStrVariant::Latin1(bytes) =
+                                            s.as_str().variant()
+                                        {
+                                            out.extend_from_slice(bytes);
+                                        }
+                                    }
+                                    JsVariant::Integer32(n) => {
+                                        out.extend_from_slice(itoa_buf.format(n).as_bytes());
+                                    }
+                                    JsVariant::Boolean(true) => out.extend_from_slice(b"true"),
+                                    JsVariant::Boolean(false) => out.extend_from_slice(b"false"),
+                                    _ => unreachable!(),
+                                }
+                            }
+                            return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                        }
+                        let mut out16: Vec<u16> = Vec::with_capacity(vec.len() * 8);
+                        for (i, elem) in vec.iter().enumerate() {
+                            if i > 0 {
+                                out16.extend(separator.iter());
+                            }
+                            match elem.variant() {
+                                JsVariant::Null | JsVariant::Undefined => {}
+                                JsVariant::String(s) => out16.extend(s.iter()),
+                                JsVariant::Integer32(n) => {
+                                    out16.extend(itoa_buf.format(n).bytes().map(u16::from));
+                                }
+                                JsVariant::Boolean(true) => {
+                                    out16.extend(b"true".iter().map(|&b| u16::from(b)));
+                                }
+                                JsVariant::Boolean(false) => {
+                                    out16.extend(b"false".iter().map(|&b| u16::from(b)));
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        return Ok(js_string!(&out16[..]).into());
+                    }
+                }
+                IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {}
+            }
+        }
 
         // 5. Let R be the empty String.
         let mut r = Vec::with_capacity(len as usize + len.saturating_sub(1) as usize);
@@ -1406,10 +1703,55 @@ impl Array {
             JsNativeError::typ().with_message("Array.prototype.map: Callbackfn is not callable")
         })?;
 
+        let this_arg = args.get_or_undefined(1);
+
+        // Fast path: standard Array with unmodified species constructor and dense storage.
+        // Accumulates mapped values directly into a compact `IndexedProperties` buffer
+        // instead of invoking `create_data_property_or_throw` per element.
+        if Self::is_default_array_species(&o, context)
+            && Self::dense_array_len(&o, context).is_some_and(|d| u64::from(d) == len)
+        {
+            let o_val = JsValue::new(o.clone());
+            let mut out = IndexedProperties::DenseI32(ThinVec::with_capacity(len as usize));
+            let mut bailout_index = None;
+
+            for k in 0..len {
+                let dense = o.borrow().properties().get_dense_property(k as u32);
+                let k_value = match dense {
+                    Some(v) => Some(v),
+                    None => o.try_get(k, context)?,
+                };
+                if let Some(k_value) = k_value {
+                    let mapped_value =
+                        callback.call(this_arg, &[k_value, k.into(), o_val.clone()], context)?;
+                    let pushed = out.push_dense(&mapped_value);
+                    debug_assert!(pushed);
+                } else {
+                    // Callback deleted element `k`, creating a hole in the result array.
+                    bailout_index = Some(k);
+                    break;
+                }
+            }
+
+            let Some(start_k) = bailout_index else {
+                return Ok(Self::create_dense_array(out, len as usize, context).into());
+            };
+
+            // Materialize the partially built dense prefix into a sparse-capable Array
+            // and finish `start_k + 1..len` via the spec slow path.
+            let a = Self::create_dense_array(out, len as usize, context);
+            for k in (start_k + 1)..len {
+                if let Some(k_value) = o.try_get(k, context)? {
+                    let mapped_value =
+                        callback.call(this_arg, &[k_value, k.into(), o_val.clone()], context)?;
+                    a.create_data_property_or_throw(k, mapped_value, context)?;
+                }
+            }
+            return Ok(a.into());
+        }
+
         // 4. Let A be ? ArraySpeciesCreate(O, len).
         let a = Self::array_species_create(&o, len, context)?;
-
-        let this_arg = args.get_or_undefined(1);
 
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
@@ -2116,6 +2458,33 @@ impl Array {
         // 11. Let count be max(final - k, 0).
         let count = final_.saturating_sub(k);
 
+        // Fast path: standard dense Array with unmodified species constructor —
+        // directly copy the underlying typed slice in one shot.
+        if Self::is_default_array_species(&o, context)
+            && Self::dense_array_len(&o, context).is_some_and(|d| u64::from(d) == len)
+        {
+            let start = k as usize;
+            let end = final_ as usize;
+            let indexed = {
+                let borrowed = o.borrow();
+                match &borrowed.properties().indexed_properties {
+                    IndexedProperties::DenseI32(vec) => {
+                        IndexedProperties::DenseI32(vec[start..end].iter().copied().collect())
+                    }
+                    IndexedProperties::DenseF64(vec) => {
+                        IndexedProperties::DenseF64(vec[start..end].iter().copied().collect())
+                    }
+                    IndexedProperties::DenseElement(vec) => {
+                        IndexedProperties::DenseElement(vec[start..end].iter().cloned().collect())
+                    }
+                    IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
+                        unreachable!()
+                    }
+                }
+            };
+            return Ok(Self::create_dense_array(indexed, count as usize, context).into());
+        }
+
         // 12. Let A be ? ArraySpeciesCreate(O, count).
         let a = Self::array_species_create(&o, count, context)?;
 
@@ -2540,6 +2909,36 @@ impl Array {
         })?;
         let this_arg = args.get_or_undefined(1);
 
+        // Fast path: standard dense Array with unmodified species constructor.
+        if Self::is_default_array_species(&o, context)
+            && Self::dense_array_len(&o, context).is_some_and(|d| u64::from(d) == length)
+        {
+            let o_val = JsValue::new(o.clone());
+            let mut out = IndexedProperties::DenseI32(ThinVec::new());
+            for idx in 0..length {
+                let dense = o.borrow().properties().get_dense_property(idx as u32);
+                let element = match dense {
+                    Some(v) => Some(v),
+                    None => o.try_get(idx, context)?,
+                };
+                if let Some(element) = element {
+                    let selected = callback
+                        .call(
+                            this_arg,
+                            &[element.clone(), JsValue::new(idx), o_val.clone()],
+                            context,
+                        )?
+                        .to_boolean();
+                    if selected {
+                        let pushed = out.push_dense(&element);
+                        debug_assert!(pushed);
+                    }
+                }
+            }
+            let out_len = out.dense_len().unwrap_or(0);
+            return Ok(Self::create_dense_array(out, out_len, context).into());
+        }
+
         // 4. Let A be ? ArraySpeciesCreate(O, 0).
         let a = Self::array_species_create(&o, 0, context)?;
 
@@ -2880,6 +3279,26 @@ impl Array {
         }
 
         // 9. Repeat, while k < len,
+        let o_val = JsValue::new(o.clone());
+        if o.is_array() && u32::try_from(len).is_ok() {
+            while k < len {
+                let dense = o.borrow().properties().get_dense_property(k as u32);
+                let k_value = match dense {
+                    Some(v) => Some(v),
+                    None => o.try_get(k, context)?,
+                };
+                if let Some(k_value) = k_value {
+                    accumulator = callback.call(
+                        &JsValue::undefined(),
+                        &[accumulator, k_value, k.into(), o_val.clone()],
+                        context,
+                    )?;
+                }
+                k += 1;
+            }
+            return Ok(accumulator);
+        }
+
         while k < len {
             // a. Let Pk be ! ToString(𝔽(k)).
             let pk = k;
@@ -2890,7 +3309,7 @@ impl Array {
                 // ii. Set accumulator to ? Call(callbackfn, undefined, « accumulator, kValue, 𝔽(k), O »).
                 accumulator = callback.call(
                     &JsValue::undefined(),
-                    &[accumulator, k_value, k.into(), o.clone().into()],
+                    &[accumulator, k_value, k.into(), o_val.clone()],
                     context,
                 )?;
             }

@@ -39,7 +39,9 @@ fn get_by_name<const LENGTH: bool>(
 
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
     let object_borrowed = object.borrow();
-    if let Some(slot) = ic.get(object_borrowed.shape()) {
+    if let Some(slot) =
+        ic.get_with_table::<false>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+    {
         let mut result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
             let prototype = object_borrowed
                 .shape()
@@ -73,10 +75,11 @@ fn get_by_name<const LENGTH: bool>(
     // Cache the property.
     let slot = *context.slot();
     if slot.is_cacheable() {
-        let ic = &context.vm.frame().code_block.ic[usize::from(index)];
+        let vm = &mut context.vm;
+        let ic = &vm.frames.last().expect("frame").code_block.ic[usize::from(index)];
         let object_borrowed = object.borrow();
         let shape = object_borrowed.shape();
-        ic.set(shape, slot);
+        ic.set_with_table::<false>(shape, slot, &mut vm.megamorphic_cache);
     }
 
     context.vm.set_register(dst.into(), result);

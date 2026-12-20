@@ -162,6 +162,12 @@ impl NativeFunction {
         }
     }
 
+    /// Returns `true` if this `NativeFunction` wraps the exact function pointer `function`.
+    #[inline]
+    pub(crate) fn is_fn_ptr(&self, function: NativeFunctionPointer) -> bool {
+        matches!(self.inner, Inner::PointerFn(ptr) if std::ptr::fn_addr_eq(ptr, function))
+    }
+
     /// Creates a `NativeFunction` from a function returning a [`Future`]-like.
     ///
     /// The returned `NativeFunction` will return an ECMAScript `Promise` that will be fulfilled

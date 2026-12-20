@@ -34,6 +34,30 @@ impl<T: Trace + ?Sized> GcBox<T> {
         self.header.is_marked()
     }
 
+    /// Returns `true` if this box belongs to the young (nursery) generation.
+    #[inline]
+    pub(crate) fn is_young(&self) -> bool {
+        self.header.is_young()
+    }
+
+    /// Promotes this box to the old generation.
+    #[inline]
+    pub(crate) fn promote(&self) {
+        self.header.promote();
+    }
+
+    /// Returns `true` if this box is bump-allocated in a nursery chunk.
+    #[inline]
+    pub(crate) fn is_arena(&self) -> bool {
+        self.header.is_arena()
+    }
+
+    /// Marks this box as bump-allocated in a nursery chunk.
+    #[inline]
+    pub(crate) fn set_arena(&self) {
+        self.header.set_arena();
+    }
+
     #[inline]
     pub(crate) fn inc_ref_count(&self) {
         self.header.inc_ref_count();
@@ -77,6 +101,10 @@ impl<T: Trace + ?Sized> GcBox<T> {
 
     pub(crate) fn drop_fn(&self) -> DropFn {
         self.vtable.drop_fn()
+    }
+
+    pub(crate) fn drop_in_place_fn(&self) -> DropFn {
+        self.vtable.drop_in_place_fn()
     }
 
     pub(crate) fn size(&self) -> usize {

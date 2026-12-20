@@ -46,7 +46,7 @@ pub(crate) use code_block::GlobalFunctionBinding;
 mod call_frame;
 mod code_block;
 mod completion_record;
-mod inline_cache;
+pub(crate) mod inline_cache;
 mod runtime_limits;
 
 pub(crate) mod opcode;
@@ -95,6 +95,8 @@ pub struct Vm {
     pub(crate) host_call_depth: usize,
 
     pub(crate) shadow_stack: ShadowStack,
+
+    pub(crate) megamorphic_cache: inline_cache::MegamorphicCache,
 
     #[cfg(feature = "trace")]
     pub(crate) trace: bool,
@@ -421,6 +423,7 @@ impl Vm {
             native_active_function: None,
             host_call_depth: 0,
             shadow_stack: ShadowStack::default(),
+            megamorphic_cache: inline_cache::MegamorphicCache::default(),
             #[cfg(feature = "trace")]
             trace: false,
             #[cfg(feature = "trace")]

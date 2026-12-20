@@ -202,6 +202,13 @@ impl<T: Trace + ?Sized> Gc<T> {
         //   collect it since `weak` is still live.
         unsafe { weak.inner().inner_ptr().as_mut().set(&gc, ()) }
 
+        // If `data_fn` triggered a minor collection that promoted `weak` to the old generation
+        // while `gc` is still young, promote `gc` as well so no old ephemeron ever references
+        // a young key.
+        if !unsafe { weak.inner().inner_ptr().as_ref().header.is_young() } {
+            Allocator::promote_fresh_gc(gc.as_erased_pointer());
+        }
+
         gc
     }
 

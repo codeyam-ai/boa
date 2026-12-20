@@ -733,6 +733,129 @@ impl JsObject {
         kind: PropertyNameKind,
         context: &mut Context,
     ) -> JsResult<Vec<JsValue>> {
+        // Fast path for ordinary objects and arrays with dense (or empty) indexed storage
+        // and no own enumerable accessors: walk the shape's property table and storage slice
+        // directly without allocating intermediate `PropertyKey` lists or `PropertyDescriptor`s.
+        if self.is_ordinary() || self.is_array() {
+            let borrowed = self.borrow();
+            let props = borrowed.properties();
+            if props.indexed_properties.dense_len().is_some() {
+                let mut properties = Vec::new();
+                let mut hit_accessor = false;
+
+                match &props.indexed_properties {
+                    crate::object::IndexedProperties::DenseI32(vec) => {
+                        properties.reserve(vec.len());
+                        for (idx, &v) in vec.iter().enumerate() {
+                            match kind {
+                                PropertyNameKind::Key => {
+                                    properties.push(crate::JsString::from(idx).into());
+                                }
+                                PropertyNameKind::Value => {
+                                    properties.push(JsValue::from(v));
+                                }
+                                PropertyNameKind::KeyAndValue => {
+                                    properties.push(
+                                        Array::create_array_from_list(
+                                            [crate::JsString::from(idx).into(), JsValue::from(v)],
+                                            context,
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    crate::object::IndexedProperties::DenseF64(vec) => {
+                        properties.reserve(vec.len());
+                        for (idx, &v) in vec.iter().enumerate() {
+                            match kind {
+                                PropertyNameKind::Key => {
+                                    properties.push(crate::JsString::from(idx).into());
+                                }
+                                PropertyNameKind::Value => {
+                                    properties.push(JsValue::from(v));
+                                }
+                                PropertyNameKind::KeyAndValue => {
+                                    properties.push(
+                                        Array::create_array_from_list(
+                                            [crate::JsString::from(idx).into(), JsValue::from(v)],
+                                            context,
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    crate::object::IndexedProperties::DenseElement(vec) => {
+                        properties.reserve(vec.len());
+                        for (idx, v) in vec.iter().enumerate() {
+                            match kind {
+                                PropertyNameKind::Key => {
+                                    properties.push(crate::JsString::from(idx).into());
+                                }
+                                PropertyNameKind::Value => {
+                                    properties.push(v.clone());
+                                }
+                                PropertyNameKind::KeyAndValue => {
+                                    properties.push(
+                                        Array::create_array_from_list(
+                                            [crate::JsString::from(idx).into(), v.clone()],
+                                            context,
+                                        )
+                                        .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    crate::object::IndexedProperties::SparseElement(_)
+                    | crate::object::IndexedProperties::SparseProperty(_) => unreachable!(),
+                }
+
+                props.shape.for_each_property(|key, slot| {
+                    if !slot
+                        .attributes
+                        .contains(crate::object::shape::slot::SlotAttributes::ENUMERABLE)
+                    {
+                        return true;
+                    }
+                    let PropertyKey::String(s) = key else {
+                        return true;
+                    };
+                    match kind {
+                        PropertyNameKind::Key => {
+                            properties.push(s.clone().into());
+                        }
+                        PropertyNameKind::Value => {
+                            if slot.attributes.is_accessor_descriptor() {
+                                hit_accessor = true;
+                                return false;
+                            }
+                            properties.push(props.storage[slot.index as usize].clone());
+                        }
+                        PropertyNameKind::KeyAndValue => {
+                            if slot.attributes.is_accessor_descriptor() {
+                                hit_accessor = true;
+                                return false;
+                            }
+                            let val = props.storage[slot.index as usize].clone();
+                            properties.push(
+                                Array::create_array_from_list([s.clone().into(), val], context)
+                                    .into(),
+                            );
+                        }
+                    }
+                    true
+                });
+
+                if !hit_accessor {
+                    return Ok(properties);
+                }
+            }
+        }
+
         // 1. Assert: Type(O) is Object.
         // 2. Let ownKeys be ? O.[[OwnPropertyKeys]]().
         let own_keys =

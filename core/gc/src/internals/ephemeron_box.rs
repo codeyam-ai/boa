@@ -152,7 +152,12 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
         // `key` when it is unreachable, making `key` always valid.
         let key = unsafe { data.key.as_ref() };
 
-        let is_key_marked = key.is_marked();
+        // During a minor collection, old-generation keys are guaranteed live.
+        let is_key_marked = if tracer.is_minor() && !key.is_young() {
+            true
+        } else {
+            key.is_marked()
+        };
 
         if is_key_marked {
             // SAFETY: this is safe to call, since we want to trace all reachable objects

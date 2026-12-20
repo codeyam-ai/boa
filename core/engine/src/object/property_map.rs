@@ -59,6 +59,29 @@ impl Default for IndexedProperties {
 }
 
 impl IndexedProperties {
+    /// Returns `true` if there are no indexed properties stored.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::DenseI32(vec) => vec.is_empty(),
+            Self::DenseF64(vec) => vec.is_empty(),
+            Self::DenseElement(vec) => vec.is_empty(),
+            Self::SparseElement(map) => map.is_empty(),
+            Self::SparseProperty(map) => map.is_empty(),
+        }
+    }
+
+    /// Returns the length if indexed properties use dense contiguous storage, or `None` if sparse.
+    #[inline]
+    pub(crate) fn dense_len(&self) -> Option<usize> {
+        match self {
+            Self::DenseI32(vec) => Some(vec.len()),
+            Self::DenseF64(vec) => Some(vec.len()),
+            Self::DenseElement(vec) => Some(vec.len()),
+            Self::SparseElement(_) | Self::SparseProperty(_) => None,
+        }
+    }
+
     pub(crate) fn from_dense_js_value(elements: ThinVec<JsValue>) -> Self {
         if elements.is_empty() {
             return Self::default();

@@ -50,6 +50,7 @@ const fn to_hex_digit(val: u16) -> u16 {
     }
 }
 
+mod fast;
 #[cfg(test)]
 mod tests;
 
@@ -237,11 +238,21 @@ impl Json {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/JSON/parse
     pub(crate) fn parse(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let jsonString be ? ToString(text).
-        let json_string = args
+        let raw_js_string = args
             .first()
             .cloned()
             .unwrap_or_default()
-            .to_string(context)?
+            .to_string(context)?;
+
+        // Check if a reviver is provided, to determine if we need source text tracking
+        let has_reviver = args.get_or_undefined(1).is_callable();
+
+        // Fast path: direct single-pass recursive-descent parser when no reviver is passed.
+        if !has_reviver && let Some(result) = fast::parse_fast(&raw_js_string, context) {
+            return result;
+        }
+
+        let json_string = raw_js_string
             .to_std_string()
             .map_err(|e| JsNativeError::syntax().with_message(e.to_string()))?;
 
@@ -250,9 +261,6 @@ impl Json {
         if let Err(e) = serde_json::from_str::<serde_json::Value>(&json_string) {
             return Err(JsNativeError::syntax().with_message(e.to_string()).into());
         }
-
-        // Check if a reviver is provided, to determine if we need source text tracking
-        let has_reviver = args.get_or_undefined(1).is_callable();
 
         // 3. Let scriptString be the string-concatenation of "(", jsonString, and ");".
         let script_string = format!("({json_string});");
@@ -733,6 +741,14 @@ impl Json {
             // a. Let gap be the empty String.
             js_string!()
         };
+
+        // Fast path: single-buffer serializer when no replacer function or property list is set.
+        if replacer_function.is_none()
+            && property_list.is_none()
+            && let Some(fast_result) = fast::stringify_fast(args.get_or_undefined(0), &gap, context)
+        {
+            return Ok(fast_result?.map(Into::into).unwrap_or_default());
+        }
 
         // 9. Let wrapper be ! OrdinaryObjectCreate(%Object.prototype%).
         let wrapper = JsObject::with_object_proto(context.intrinsics());

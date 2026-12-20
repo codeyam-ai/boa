@@ -971,6 +971,7 @@ impl OrdinaryObject {
         }
 
         // 3. For each element nextSource of sources, do
+        let obj_proto = context.intrinsics().constructors().object().prototype();
         for source in &args[1..] {
             // 3.a. If nextSource is neither undefined nor null, then
             if !source.is_null_or_undefined() {
@@ -978,6 +979,100 @@ impl OrdinaryObject {
                 let from = source
                     .to_object(context)
                     .js_expect("this ToObject call must not fail")?;
+
+                // Fast path when `from` is an ordinary object with no indexed properties
+                // and no enumerable own accessors: read `(key, value)` directly from shape+storage.
+                if from.is_ordinary() && from.borrow().properties().indexed_properties.is_empty() {
+                    let mut fast_entries: Vec<(PropertyKey, JsValue)> = Vec::new();
+                    let mut fast_symbols: Vec<(PropertyKey, JsValue)> = Vec::new();
+                    let mut hit_accessor = false;
+                    {
+                        let from_ref = from.borrow();
+                        let props = from_ref.properties();
+                        props.shape.for_each_property(|key, slot| {
+                            if !slot
+                                .attributes
+                                .contains(crate::object::shape::slot::SlotAttributes::ENUMERABLE)
+                            {
+                                return true;
+                            }
+                            if slot.attributes.is_accessor_descriptor() {
+                                hit_accessor = true;
+                                return false;
+                            }
+                            let val = props.storage[slot.index as usize].clone();
+                            match key {
+                                PropertyKey::Symbol(_) => fast_symbols.push((key.clone(), val)),
+                                _ => fast_entries.push((key.clone(), val)),
+                            }
+                            true
+                        });
+                    }
+
+                    if !hit_accessor {
+                        fast_entries.extend(fast_symbols);
+                        let mut can_fast_write =
+                            to.is_ordinary() && !JsObject::equals(&to, &from) && {
+                                let to_ref = to.borrow();
+                                to_ref.extensible
+                                    && match to_ref.prototype() {
+                                        None => true,
+                                        Some(ref p) => {
+                                            JsObject::equals(p, &obj_proto)
+                                                && p.borrow().prototype().is_none()
+                                        }
+                                    }
+                            };
+                        let has_obj_proto = can_fast_write && to.borrow().prototype().is_some();
+
+                        for (key, val) in fast_entries {
+                            if can_fast_write {
+                                let mut wrote_fast = false;
+                                {
+                                    let mut to_mut = to.borrow_mut();
+                                    let props = to_mut.properties_mut();
+                                    if let Some(slot) = props.shape.lookup(&key) {
+                                        if !slot.attributes.is_accessor_descriptor()
+                                            && slot.attributes.contains(
+                                                crate::object::shape::slot::SlotAttributes::WRITABLE,
+                                            )
+                                        {
+                                            props.storage[slot.index as usize] = val.clone();
+                                            wrote_fast = true;
+                                        }
+                                    } else if !has_obj_proto
+                                        || obj_proto
+                                            .borrow()
+                                            .properties()
+                                            .shape
+                                            .lookup(&key)
+                                            .is_none()
+                                    {
+                                        props.insert(
+                                            &key,
+                                            PropertyDescriptor::builder()
+                                                .value(val.clone())
+                                                .writable(true)
+                                                .enumerable(true)
+                                                .configurable(true)
+                                                .build(),
+                                        );
+                                        wrote_fast = true;
+                                    }
+                                }
+                                if wrote_fast {
+                                    continue;
+                                }
+                                // A setter or non-writable property may mutate `to` or its prototype;
+                                // fall back to full `[[Set]]` for this and remaining keys of `from`.
+                                can_fast_write = false;
+                            }
+                            to.set(key, val, true, context)?;
+                        }
+                        continue;
+                    }
+                }
+
                 // 3.a.ii. Let keys be ? from.[[OwnPropertyKeys]]().
                 let keys =
                     from.__own_property_keys__(&mut InternalMethodPropertyContext::new(context))?;

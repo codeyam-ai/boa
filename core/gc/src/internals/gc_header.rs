@@ -1,14 +1,16 @@
 use std::{cell::Cell, fmt};
 
 const MARK_MASK: u32 = 1 << (u32::BITS - 1);
-const NON_ROOTS_MASK: u32 = !MARK_MASK;
+const YOUNG_MASK: u32 = 1 << (u32::BITS - 2);
+const ARENA_MASK: u32 = 1 << (u32::BITS - 3);
+const NON_ROOTS_MASK: u32 = !(MARK_MASK | YOUNG_MASK | ARENA_MASK);
 const NON_ROOTS_MAX: u32 = NON_ROOTS_MASK;
 
 /// The `Gcheader` contains the `GcBox`'s and `EphemeronBox`'s current state for the `Collector`'s
 /// Mark/Sweep as well as a pointer to the next node in the heap.
 ///
 /// `ref_count` is the number of Gc instances, and `non_root_count` is the number of
-/// Gc instances in the heap. `non_root_count` also includes Mark Flag bit.
+/// Gc instances in the heap. `non_root_count` also includes Mark, Young, and Arena flag bits.
 ///
 /// The next node is set by the `Allocator` during initialization and by the
 /// `Collector` during the sweep phase.
@@ -18,12 +20,38 @@ pub(crate) struct GcHeader {
 }
 
 impl GcHeader {
-    /// Creates a new [`GcHeader`] with a root of 1 and next set to None.
+    /// Creates a new [`GcHeader`] with a root of 1 and marked as young generation.
     pub(crate) fn new() -> Self {
         Self {
             ref_count: Cell::new(1),
-            non_root_count: Cell::new(0),
+            non_root_count: Cell::new(YOUNG_MASK),
         }
+    }
+
+    /// Returns `true` if this allocation belongs to the young (nursery) generation.
+    #[inline]
+    pub(crate) fn is_young(&self) -> bool {
+        self.non_root_count.get() & YOUNG_MASK != 0
+    }
+
+    /// Promotes this allocation from the young generation to the old generation.
+    #[inline]
+    pub(crate) fn promote(&self) {
+        self.non_root_count
+            .set(self.non_root_count.get() & !YOUNG_MASK);
+    }
+
+    /// Returns `true` if this allocation lives inside a bump-allocated nursery chunk.
+    #[inline]
+    pub(crate) fn is_arena(&self) -> bool {
+        self.non_root_count.get() & ARENA_MASK != 0
+    }
+
+    /// Marks this allocation as bump-allocated inside a nursery chunk.
+    #[inline]
+    pub(crate) fn set_arena(&self) {
+        self.non_root_count
+            .set(self.non_root_count.get() | ARENA_MASK);
     }
 
     /// Returns the [`GcHeader`]'s current ref count.
@@ -38,6 +66,10 @@ impl GcHeader {
 
     /// Increments [`GcHeader`]'s non-roots count.
     pub(crate) fn inc_non_root_count(&self) {
+        if crate::is_minor_tracing() && !self.is_young() {
+            return;
+        }
+
         let non_root_count = self.non_root_count.get() & NON_ROOTS_MASK;
 
         // `non_root_count` must not exceed `ref_count`.

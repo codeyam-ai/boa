@@ -42,6 +42,16 @@ pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
             // SAFETY: The caller must ensure the erased pointer is not dropped or deallocated.
             let _value = unsafe { Box::from_raw(this.as_ptr()) };
         }
+
+        // SAFETY: The caller must ensure that the passed erased pointer is `GcBox<Self>`
+        // allocated in a nursery chunk (not via `Box::new`).
+        unsafe fn drop_in_place_fn(this: GcErasedPointer) {
+            let this = this.cast::<GcBox<Self>>();
+            // SAFETY: The caller ensures the erased pointer is valid and has not been dropped.
+            unsafe {
+                std::ptr::drop_in_place(this.as_ptr());
+            }
+        }
     }
 
     impl<T: Trace + 'static> HasVTable for T {
@@ -50,6 +60,7 @@ pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
             trace_non_roots_fn: T::trace_non_roots_fn,
             run_finalizer_fn: T::run_finalizer_fn,
             drop_fn: T::drop_fn,
+            drop_in_place_fn: T::drop_in_place_fn,
             type_id: TypeId::of::<T>(),
             size: size_of::<GcBox<T>>(),
         };
@@ -69,6 +80,7 @@ pub(crate) struct VTable {
     trace_non_roots_fn: TraceNonRootsFn,
     run_finalizer_fn: RunFinalizerFn,
     drop_fn: DropFn,
+    drop_in_place_fn: DropFn,
     type_id: TypeId,
     size: usize,
 }
@@ -88,6 +100,10 @@ impl VTable {
 
     pub(crate) fn drop_fn(&self) -> DropFn {
         self.drop_fn
+    }
+
+    pub(crate) fn drop_in_place_fn(&self) -> DropFn {
+        self.drop_in_place_fn
     }
 
     pub(crate) const fn type_id(&self) -> TypeId {
