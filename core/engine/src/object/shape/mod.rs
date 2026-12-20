@@ -184,6 +184,16 @@ impl Shape {
         }
     }
 
+    /// Runs `f` with a borrowed reference to this shape's prototype, avoiding
+    /// a `JsObject` `Gc::clone`/`Gc::drop` on the common `SharedShape` path.
+    #[inline]
+    pub(crate) fn with_prototype<R>(&self, f: impl FnOnce(Option<&crate::JsObject>) -> R) -> R {
+        match &self.inner {
+            Inner::Shared(shape) => f(shape.prototype_ref()),
+            Inner::Unique(shape) => f(shape.prototype().as_ref()),
+        }
+    }
+
     /// Lookup a property in the shape
     #[inline]
     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {

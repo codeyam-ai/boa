@@ -33,7 +33,7 @@ use thin_vec::ThinVec;
 ///
 /// This method uses more space, since we also have to store the property descriptors, not just the value.
 /// It is also slower because we need to do a hash lookup.
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Finalize)]
 pub enum IndexedProperties {
     /// Dense [`i32`] storage.
     DenseI32(ThinVec<i32>),
@@ -49,6 +49,40 @@ pub enum IndexedProperties {
 
     /// Sparse storage that keeps full property descriptors.
     SparseProperty(Box<FxHashMap<u32, PropertyDescriptor>>),
+}
+
+unsafe impl Trace for IndexedProperties {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
+    boa_gc::custom_trace!(this, mark, {
+        match this {
+            Self::DenseI32(_) | Self::DenseF64(_) => {}
+            Self::DenseElement(v) => mark(v),
+            Self::SparseElement(m) => mark(m),
+            Self::SparseProperty(m) => mark(m),
+        }
+    });
 }
 
 impl Default for IndexedProperties {

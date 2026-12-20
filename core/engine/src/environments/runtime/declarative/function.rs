@@ -4,18 +4,45 @@ use std::cell::RefCell;
 
 use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::OrdinaryFunction};
 
-#[derive(Debug, Trace, Finalize)]
+#[derive(Debug, Finalize)]
 pub(crate) struct FunctionEnvironment {
     bindings: GcRefCell<Vec<Option<JsValue>>>,
-    #[unsafe_ignore_trace]
     deletable_bindings: RefCell<Vec<bool>>,
-    #[unsafe_ignore_trace]
     deleted_bindings: RefCell<Vec<bool>>,
     slots: Box<FunctionSlots>,
 
     // Safety: Nothing in `Scope` needs tracing.
-    #[unsafe_ignore_trace]
     scope: Scope,
+}
+
+unsafe impl Trace for FunctionEnvironment {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        FunctionSlots::has_custom_finalizer()
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        Self::has_custom_finalizer()
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
+    custom_trace!(this, mark, {
+        mark(&this.bindings);
+        mark(&this.slots);
+    });
 }
 
 impl FunctionEnvironment {
@@ -237,6 +264,29 @@ pub(crate) enum ThisBindingStatus {
 }
 
 unsafe impl Trace for ThisBindingStatus {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         match this {
             Self::Initialized(obj) => mark(obj),

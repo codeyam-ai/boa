@@ -131,12 +131,46 @@ impl Debug for GcErased {
 }
 
 impl Finalize for GcErased {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     fn finalize(&self) {}
 }
 
 // SAFETY: We only have one transparent field in GcErased that needs trace,
 //         so this is safe.
 unsafe impl Trace for GcErased {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         mark(&this.inner);
     });
@@ -160,6 +194,7 @@ pub struct Gc<T: Trace + ?Sized + 'static> {
 impl<T: Trace + ?Sized> Gc<T> {
     /// Constructs a new `Gc<T>` with the given value.
     #[must_use]
+    #[inline]
     pub fn new(value: T) -> Self
     where
         T: Sized,
@@ -167,7 +202,7 @@ impl<T: Trace + ?Sized> Gc<T> {
         // Create GcBox and allocate it to heap.
         //
         // Note: Allocator can cause Collector to run
-        let inner_ptr = Allocator::alloc_gc(GcBox::new(value));
+        let inner_ptr = Allocator::alloc_gc(value);
 
         Self {
             inner_ptr,
@@ -325,6 +360,14 @@ impl<T: Trace + ?Sized> Gc<T> {
 }
 
 impl<T: Trace + ?Sized> Finalize for Gc<T> {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     fn finalize(&self) {
         // SAFETY: inner_ptr should be alive when calling finalize.
         // We don't call inner_ptr() to avoid overhead of calling finalizer_safe().
@@ -337,6 +380,32 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
 // SAFETY: `Gc` maintains it's own rootedness and implements all methods of
 // Trace. It is not possible to root an already rooted `Gc` and vice versa.
 unsafe impl<T: Trace + ?Sized> Trace for Gc<T> {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     unsafe fn trace(&self, tracer: &mut Tracer) {
         tracer.enqueue(self.as_erased_pointer());
     }

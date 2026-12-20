@@ -116,6 +116,14 @@ impl<K: Trace + ?Sized, V: Trace> Ephemeron<K, V> {
 }
 
 impl<K: Trace + ?Sized, V: Trace> Finalize for Ephemeron<K, V> {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     fn finalize(&self) {
         // SAFETY: inner_ptr should be alive when calling finalize.
         // We don't call inner_ptr() to avoid overhead of calling finalizer_safe().
@@ -128,6 +136,32 @@ impl<K: Trace + ?Sized, V: Trace> Finalize for Ephemeron<K, V> {
 // SAFETY: `Ephemeron`s trace implementation only marks its inner box because we want to stop
 // tracing through weakly held pointers.
 unsafe impl<K: Trace + ?Sized, V: Trace> Trace for Ephemeron<K, V> {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     unsafe fn trace(&self, tracer: &mut Tracer) {
         if tracer.is_minor() && !self.inner().header.is_young() {
             return;

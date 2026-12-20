@@ -124,7 +124,7 @@ pub struct Vm {
 /// ```
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) struct Stack {
-    stack: Vec<JsValue>,
+    pub(crate) stack: Vec<JsValue>,
 }
 
 impl Stack {
@@ -230,6 +230,22 @@ impl Stack {
     ) -> Vec<JsValue> {
         let index = self.stack.len() - argument_count;
         self.stack.split_off(index)
+    }
+
+    /// Pop up to `N` function arguments into a stack-allocated `ArrayVec` without heap allocation.
+    #[inline]
+    pub(crate) fn calling_convention_pop_arguments_inline<const N: usize>(
+        &mut self,
+        argument_count: usize,
+    ) -> arrayvec::ArrayVec<JsValue, N> {
+        debug_assert!(argument_count <= N);
+        let index = self.stack.len() - argument_count;
+        let mut out = arrayvec::ArrayVec::new();
+        for v in self.stack.drain(index..) {
+            // SAFETY: caller ensures `argument_count <= N`.
+            unsafe { out.push_unchecked(v) };
+        }
+        out
     }
 
     /// Push the function arguments according to the calling convention.
@@ -385,6 +401,29 @@ pub enum ActiveRunnable {
 }
 
 unsafe impl Trace for ActiveRunnable {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         match this {
             Self::Script(script) => mark(script),

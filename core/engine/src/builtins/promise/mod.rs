@@ -49,6 +49,29 @@ pub enum PromiseState {
 }
 
 unsafe impl Trace for PromiseState {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         match this {
             Self::Fulfilled(v) | Self::Rejected(v) => mark(v),
@@ -128,6 +151,29 @@ pub struct ResolvingFunctions {
 
 // Manually implementing `Trace` to allow destructuring.
 unsafe impl Trace for ResolvingFunctions {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         mark(&this.resolve);
         mark(&this.reject);
@@ -183,6 +229,29 @@ pub(crate) struct PromiseCapability {
 
 // SAFETY: manually implementing `Trace` to allow destructuring.
 unsafe impl Trace for PromiseCapability {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         mark(&this.promise);
         mark(&this.functions);

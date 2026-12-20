@@ -656,6 +656,10 @@ impl CodeBlock {
                 let ic = &self.ic[u32::from(*ic_index) as usize];
                 format!("dst:{dst}, value:{value}, ic:{ic}")
             }
+            Instruction::PushMethodByName { value, ic_index } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("value:{value}, ic:{ic}")
+            }
             Instruction::GetPropertyByNameWithThis {
                 dst,
                 receiver,
@@ -943,8 +947,7 @@ impl CodeBlock {
             | Instruction::Reserved49
             | Instruction::Reserved50
             | Instruction::Reserved51
-            | Instruction::Reserved52
-            | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved52 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

@@ -16,6 +16,32 @@ pub struct WeakMap<K: Trace + ?Sized + 'static, V: Trace + 'static> {
 }
 
 unsafe impl<K: Trace + ?Sized + 'static, V: Trace + 'static> Trace for WeakMap<K, V> {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         mark(&this.inner);
     });
@@ -76,6 +102,13 @@ where
     K: Trace + ?Sized + 'static,
     V: Trace + 'static,
 {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 }
 
 // SAFETY: The implementation correctly marks all ephemerons inside the map.
@@ -84,6 +117,32 @@ where
     K: Trace + ?Sized + 'static,
     V: Trace + 'static,
 {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         for eph in this.iter() {
             mark(eph);

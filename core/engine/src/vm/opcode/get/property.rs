@@ -7,25 +7,41 @@ use crate::{
     vm::opcode::{IndexOperand, Operation, RegisterOperand},
 };
 
-fn get_by_name<const LENGTH: bool>(
-    (dst, object, receiver, index): (RegisterOperand, &JsValue, &JsValue, IndexOperand),
+fn get_by_name_value<const LENGTH: bool>(
+    object: &JsValue,
+    receiver: &JsValue,
+    index: IndexOperand,
     context: &mut Context,
-) -> JsResult<()> {
+) -> JsResult<JsValue> {
     if LENGTH {
-        if let Some(object) = object.as_object()
+        if let Some(object) = object.as_object_borrowed()
             && object.is_array()
         {
-            let value = object.borrow().properties().storage[0].clone();
-            context.vm.set_register(dst.into(), value);
-            return Ok(());
+            return Ok(object.borrow().properties().storage[0].clone());
         } else if let Some(string) = object.as_string() {
             // NOTE: Since we’re using the prototype returned directly by `base_class()`,
             //       we need to handle string primitives separately due to the
             //       string exotic internal methods.
-            context
-                .vm
-                .set_register(dst.into(), (string.len() as u32).into());
-            return Ok(());
+            return Ok((string.len() as u32).into());
+        }
+    }
+
+    // Fast path for object receivers: borrow without cloning/dropping the `JsObject` Gc handle.
+    if let Some(obj_ref) = object.as_object_borrowed() {
+        let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+        let object_borrowed = obj_ref.borrow();
+        if let Some((slot, mut result)) =
+            ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
+        {
+            drop(object_borrowed);
+            if slot.attributes.has_get() && result.is_object() {
+                result =
+                    result
+                        .as_object()
+                        .expect("should contain getter")
+                        .call(receiver, &[], context)?;
+            }
+            return Ok(result);
         }
     }
 
@@ -43,12 +59,10 @@ fn get_by_name<const LENGTH: bool>(
         ic.get_with_table::<false>(object_borrowed.shape(), &context.vm.megamorphic_cache)
     {
         let mut result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-            let prototype = object_borrowed
-                .shape()
-                .prototype()
-                .expect("prototype should have value");
-            let prototype = prototype.borrow();
-            prototype.properties().storage[slot.index as usize].clone()
+            object_borrowed.shape().with_prototype(|prototype| {
+                let prototype = prototype.expect("prototype should have value").borrow();
+                prototype.properties().storage[slot.index as usize].clone()
+            })
         } else {
             object_borrowed.properties().storage[slot.index as usize].clone()
         };
@@ -61,8 +75,7 @@ fn get_by_name<const LENGTH: bool>(
                     .expect("should contain getter")
                     .call(receiver, &[], context)?;
         }
-        context.vm.set_register(dst.into(), result);
-        return Ok(());
+        return Ok(result);
     }
 
     drop(object_borrowed);
@@ -82,6 +95,14 @@ fn get_by_name<const LENGTH: bool>(
         ic.set_with_table::<false>(shape, slot, &mut vm.megamorphic_cache);
     }
 
+    Ok(result)
+}
+
+fn get_by_name<const LENGTH: bool>(
+    (dst, object, receiver, index): (RegisterOperand, &JsValue, &JsValue, IndexOperand),
+    context: &mut Context,
+) -> JsResult<()> {
+    let result = get_by_name_value::<LENGTH>(object, receiver, index, context)?;
     context.vm.set_register(dst.into(), result);
     Ok(())
 }
@@ -171,6 +192,31 @@ impl GetLengthProperty {
         (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        let obj_val = context.vm.get_register(object.into());
+        if let Some(obj_ref) = obj_val.as_object_borrowed() {
+            if obj_ref.is_array() {
+                let value = obj_ref.borrow().properties().storage[0].clone();
+                drop(obj_ref);
+                context.vm.set_register(dst.into(), value);
+                return Ok(());
+            }
+            let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+            let object_borrowed = obj_ref.borrow();
+            if let Some((slot, result)) =
+                ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
+            {
+                drop(object_borrowed);
+                if !slot.attributes.has_get() || !result.is_object() {
+                    drop(obj_ref);
+                    context.vm.set_register(dst.into(), result);
+                    return Ok(());
+                }
+            }
+        } else if let Some(string) = obj_val.as_string() {
+            let len = (string.len() as u32).into();
+            context.vm.set_register(dst.into(), len);
+            return Ok(());
+        }
         let object = context.vm.get_register(object.into()).clone();
         get_by_name::<true>((dst, &object, &object, index), context)
     }
@@ -195,6 +241,21 @@ impl GetPropertyByName {
         (dst, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        let obj_val = context.vm.get_register(object.into());
+        if let Some(obj_ref) = obj_val.as_object_borrowed() {
+            let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+            let object_borrowed = obj_ref.borrow();
+            if let Some((slot, result)) =
+                ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
+            {
+                drop(object_borrowed);
+                if !slot.attributes.has_get() || !result.is_object() {
+                    drop(obj_ref);
+                    context.vm.set_register(dst.into(), result);
+                    return Ok(());
+                }
+            }
+        }
         let object = context.vm.get_register(object.into()).clone();
         get_by_name::<false>((dst, &object, &object, index), context)
     }
@@ -203,6 +264,60 @@ impl GetPropertyByName {
 impl Operation for GetPropertyByName {
     const NAME: &'static str = "GetPropertyByName";
     const INSTRUCTION: &'static str = "INST - GetPropertyByName";
+    const COST: u8 = 4;
+}
+
+/// `PushMethodByName` implements the Opcode Operation for `Opcode::PushMethodByName`.
+///
+/// Operation:
+///  - Look up a property by name on an object register and push `this` followed by
+///    the property value directly onto the VM stack for a method call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PushMethodByName;
+
+impl PushMethodByName {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (object, index): (RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let obj_val = context.vm.get_register(object.into());
+        if let Some(obj_ref) = obj_val.as_object_borrowed() {
+            let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+            let object_borrowed = obj_ref.borrow();
+            if let Some((slot, result)) =
+                ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
+            {
+                drop(object_borrowed);
+                if !slot.attributes.has_get() || !result.is_object() {
+                    let this_val = obj_val.clone();
+                    drop(obj_ref);
+                    context.vm.stack.push(this_val);
+                    context.vm.stack.push(result);
+                    return Ok(());
+                }
+            }
+        }
+        Self::operation_slow((object, index), context)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn operation_slow(
+        (object, index): (RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let object = context.vm.get_register(object.into()).clone();
+        let result = get_by_name_value::<false>(&object, &object, index, context)?;
+        context.vm.stack.push(object);
+        context.vm.stack.push(result);
+        Ok(())
+    }
+}
+
+impl Operation for PushMethodByName {
+    const NAME: &'static str = "PushMethodByName";
+    const INSTRUCTION: &'static str = "INST - PushMethodByName";
     const COST: u8 = 4;
 }
 

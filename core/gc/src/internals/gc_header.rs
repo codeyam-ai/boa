@@ -3,7 +3,10 @@ use std::{cell::Cell, fmt};
 const MARK_MASK: u32 = 1 << (u32::BITS - 1);
 const YOUNG_MASK: u32 = 1 << (u32::BITS - 2);
 const ARENA_MASK: u32 = 1 << (u32::BITS - 3);
-const NON_ROOTS_MASK: u32 = !(MARK_MASK | YOUNG_MASK | ARENA_MASK);
+const NEEDS_FINALIZE_MASK: u32 = 1 << (u32::BITS - 4);
+const CUSTOM_FINALIZER_MASK: u32 = 1 << (u32::BITS - 5);
+const NON_ROOTS_MASK: u32 =
+    !(MARK_MASK | YOUNG_MASK | ARENA_MASK | NEEDS_FINALIZE_MASK | CUSTOM_FINALIZER_MASK);
 const NON_ROOTS_MAX: u32 = NON_ROOTS_MASK;
 
 /// The `Gcheader` contains the `GcBox`'s and `EphemeronBox`'s current state for the `Collector`'s
@@ -21,11 +24,47 @@ pub(crate) struct GcHeader {
 
 impl GcHeader {
     /// Creates a new [`GcHeader`] with a root of 1 and marked as young generation.
+    #[inline]
     pub(crate) fn new() -> Self {
         Self {
             ref_count: Cell::new(1),
-            non_root_count: Cell::new(YOUNG_MASK),
+            non_root_count: Cell::new(YOUNG_MASK | NEEDS_FINALIZE_MASK | CUSTOM_FINALIZER_MASK),
         }
+    }
+
+    /// Creates a new [`GcHeader`] with explicit finalizer/arena flag bits.
+    #[inline]
+    pub(crate) const fn new_with_flags(
+        arena: bool,
+        needs_finalize: bool,
+        has_custom_finalizer: bool,
+    ) -> Self {
+        let mut flags = YOUNG_MASK;
+        if arena {
+            flags |= ARENA_MASK;
+        }
+        if needs_finalize {
+            flags |= NEEDS_FINALIZE_MASK;
+        }
+        if has_custom_finalizer {
+            flags |= CUSTOM_FINALIZER_MASK;
+        }
+        Self {
+            ref_count: Cell::new(1),
+            non_root_count: Cell::new(flags),
+        }
+    }
+
+    /// Returns `true` if this allocation needs `run_finalizer` called when unreachable.
+    #[inline]
+    pub(crate) fn needs_finalize(&self) -> bool {
+        self.non_root_count.get() & NEEDS_FINALIZE_MASK != 0
+    }
+
+    /// Returns `true` if this allocation may run a custom `Finalize` capable of resurrection.
+    #[inline]
+    pub(crate) fn has_custom_finalizer(&self) -> bool {
+        self.non_root_count.get() & CUSTOM_FINALIZER_MASK != 0
     }
 
     /// Returns `true` if this allocation belongs to the young (nursery) generation.

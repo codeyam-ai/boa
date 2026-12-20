@@ -222,13 +222,39 @@ impl Display for BorrowMutError {
     }
 }
 
-impl<T: Trace + ?Sized> Finalize for GcRefCell<T> {}
+impl<T: Trace + ?Sized> Finalize for GcRefCell<T> {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+}
 
 // SAFETY: GcCell maintains its own BorrowState and rootedness. GcCell's implementation
 // focuses on only continuing Trace-based methods while the cell state is not written.
 // Implementing a Trace while the cell is being written to or incorrectly implementing Trace
 // on GcCell's value may cause Undefined Behavior
 unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        match self.borrow.get().borrowed() {
+            BorrowState::Writing => true,
+            // SAFETY: Not mutably borrowed.
+            _ => unsafe { (*self.cell.get()).value_has_custom_finalizer() },
+        }
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        match self.borrow.get().borrowed() {
+            BorrowState::Writing => true,
+            // SAFETY: Not mutably borrowed.
+            _ => unsafe { (*self.cell.get()).value_needs_finalize() },
+        }
+    }
+
     unsafe fn trace(&self, tracer: &mut Tracer) {
         match self.borrow.get().borrowed() {
             BorrowState::Writing => (),

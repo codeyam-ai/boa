@@ -344,6 +344,22 @@ fn derive_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
             return s.unsafe_bound_impl(
                 quote!(::boa_gc::Trace),
                 quote! {
+                    #[inline]
+                    fn has_custom_finalizer() -> bool where Self: Sized {
+                        <Self as ::boa_gc::Finalize>::needs_custom_finalize()
+                    }
+                    #[inline]
+                    fn needs_finalize() -> bool where Self: Sized {
+                        <Self as ::boa_gc::Finalize>::needs_custom_finalize()
+                    }
+                    #[inline]
+                    fn value_has_custom_finalizer(&self) -> bool {
+                        <Self as ::boa_gc::Finalize>::value_needs_custom_finalize(self)
+                    }
+                    #[inline]
+                    fn value_needs_finalize(&self) -> bool {
+                        <Self as ::boa_gc::Finalize>::value_needs_custom_finalize(self)
+                    }
                     #[inline(always)]
                     unsafe fn trace(&self, _tracer: &mut ::boa_gc::Tracer) {}
                     #[inline(always)]
@@ -365,11 +381,85 @@ fn derive_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
     });
     let trace_body = s.each(|bi| quote!(::boa_gc::Trace::trace(#bi, tracer)));
     let trace_other_body = s.each(|bi| quote!(mark(#bi)));
+    let has_unsized_param = s.ast().generics.type_params().any(|tp| {
+        tp.bounds
+            .iter()
+            .any(|b| b.to_token_stream().to_string().contains('?'))
+    }) || s.ast().generics.where_clause.as_ref().is_some_and(|wc| {
+        wc.predicates.iter().any(|p| {
+            matches!(p, syn::WherePredicate::Type(pt) if pt.bounds.iter().any(|b| {
+                b.to_token_stream().to_string().contains('?')
+            }))
+        })
+    });
+
+    let finalizer_methods = if has_unsized_param {
+        let val_custom_body = s.each(|bi| {
+            quote! {
+                if ::boa_gc::Trace::value_has_custom_finalizer(#bi) {
+                    return true;
+                }
+            }
+        });
+        let val_needs_body = s.each(|bi| {
+            quote! {
+                if ::boa_gc::Trace::value_needs_finalize(#bi) {
+                    return true;
+                }
+            }
+        });
+        quote! {
+            #[inline]
+            fn value_has_custom_finalizer(&self) -> bool {
+                if <Self as ::boa_gc::Finalize>::value_needs_custom_finalize(self) {
+                    return true;
+                }
+                match *self { #val_custom_body }
+                false
+            }
+            #[inline]
+            fn value_needs_finalize(&self) -> bool {
+                if <Self as ::boa_gc::Finalize>::value_needs_custom_finalize(self) {
+                    return true;
+                }
+                match *self { #val_needs_body }
+                false
+            }
+        }
+    } else {
+        let field_tys: Vec<_> = s
+            .variants()
+            .iter()
+            .flat_map(|v| v.bindings().iter())
+            .map(|bi| &bi.ast().ty)
+            .collect();
+        quote! {
+            #[inline]
+            fn has_custom_finalizer() -> bool where Self: Sized {
+                <Self as ::boa_gc::Finalize>::needs_custom_finalize()
+                    #( || <#field_tys as ::boa_gc::Trace>::has_custom_finalizer() )*
+            }
+            #[inline]
+            fn needs_finalize() -> bool where Self: Sized {
+                <Self as ::boa_gc::Finalize>::needs_custom_finalize()
+                    #( || <#field_tys as ::boa_gc::Trace>::needs_finalize() )*
+            }
+            #[inline]
+            fn value_has_custom_finalizer(&self) -> bool {
+                Self::has_custom_finalizer()
+            }
+            #[inline]
+            fn value_needs_finalize(&self) -> bool {
+                Self::needs_finalize()
+            }
+        }
+    };
 
     s.add_bounds(AddBounds::Fields);
     let trace_impl = s.unsafe_bound_impl(
         quote!(::boa_gc::Trace),
         quote! {
+            #finalizer_methods
             #[inline]
             unsafe fn trace(&self, tracer: &mut ::boa_gc::Tracer) {
                 #[allow(dead_code)]
@@ -441,7 +531,19 @@ decl_derive! {
 /// Derives the `Finalize` trait.
 #[allow(clippy::needless_pass_by_value)]
 fn derive_finalize(s: Structure<'_>) -> proc_macro2::TokenStream {
-    s.unbound_impl(quote!(::boa_gc::Finalize), quote!())
+    s.unbound_impl(
+        quote!(::boa_gc::Finalize),
+        quote! {
+            #[inline]
+            fn needs_custom_finalize() -> bool where Self: Sized {
+                false
+            }
+            #[inline]
+            fn value_needs_custom_finalize(&self) -> bool {
+                false
+            }
+        },
+    )
 }
 
 decl_derive! {

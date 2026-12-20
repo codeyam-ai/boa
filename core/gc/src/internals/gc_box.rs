@@ -13,10 +13,26 @@ pub struct GcBox<T: Trace + ?Sized + 'static> {
 
 impl<T: Trace> GcBox<T> {
     /// Returns a new `GcBox` with a rooted `GcBoxHeader`.
+    #[inline]
     pub(crate) fn new(value: T) -> Self {
         let vtable = vtable_of::<T>();
+        let needs_finalize = value.value_needs_finalize();
+        let has_custom_finalizer = value.value_has_custom_finalizer();
         Self {
-            header: GcHeader::new(),
+            header: GcHeader::new_with_flags(false, needs_finalize, has_custom_finalizer),
+            vtable,
+            value,
+        }
+    }
+
+    /// Returns a new `GcBox` with a rooted `GcBoxHeader` pre-marked as arena-allocated.
+    #[inline]
+    pub(crate) fn new_arena(value: T) -> Self {
+        let vtable = vtable_of::<T>();
+        let needs_finalize = value.value_needs_finalize();
+        let has_custom_finalizer = value.value_has_custom_finalizer();
+        Self {
+            header: GcHeader::new_with_flags(true, needs_finalize, has_custom_finalizer),
             vtable,
             value,
         }
@@ -107,7 +123,23 @@ impl<T: Trace + ?Sized> GcBox<T> {
         self.vtable.drop_in_place_fn()
     }
 
+    #[inline]
     pub(crate) fn size(&self) -> usize {
         self.vtable.size()
+    }
+
+    #[inline]
+    pub(crate) fn needs_drop(&self) -> bool {
+        self.vtable.needs_drop()
+    }
+
+    #[inline]
+    pub(crate) fn needs_finalize(&self) -> bool {
+        self.header.needs_finalize()
+    }
+
+    #[inline]
+    pub(crate) fn has_custom_finalizer(&self) -> bool {
+        self.header.has_custom_finalizer()
     }
 }

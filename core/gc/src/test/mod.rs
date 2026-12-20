@@ -14,7 +14,8 @@ impl Harness {
     #[track_caller]
     fn assert_collections(o: usize) {
         let collections = BOA_GC.with(|current| {
-            let gc = current.borrow();
+            let mut gc = current.gc.borrow_mut();
+            current.fast.flush_into(&mut gc);
             gc.runtime.collections
         });
 
@@ -24,7 +25,8 @@ impl Harness {
     #[track_caller]
     fn assert_empty_gc() {
         let (is_empty, bytes_allocated) = BOA_GC.with(|current| {
-            let gc = current.borrow();
+            let mut gc = current.gc.borrow_mut();
+            current.fast.flush_into(&mut gc);
             (
                 gc.strongs.is_empty() && gc.young_strongs.is_empty(),
                 gc.runtime.bytes_allocated,
@@ -38,7 +40,8 @@ impl Harness {
     #[track_caller]
     fn assert_bytes_allocated() {
         let bytes_allocated = BOA_GC.with(|current| {
-            let gc = current.borrow();
+            let mut gc = current.gc.borrow_mut();
+            current.fast.flush_into(&mut gc);
             gc.runtime.bytes_allocated
         });
 
@@ -48,7 +51,8 @@ impl Harness {
     #[track_caller]
     fn assert_exact_bytes_allocated(bytes: usize) {
         let bytes_allocated = BOA_GC.with(|current| {
-            let gc = current.borrow();
+            let mut gc = current.gc.borrow_mut();
+            current.fast.flush_into(&mut gc);
             gc.runtime.bytes_allocated
         });
         assert_eq!(bytes_allocated, bytes);

@@ -202,6 +202,7 @@ impl CodeBlock {
                 Instruction::GetPropertyByNameWithThis { .. }
                 | Instruction::GetLengthProperty { .. }
                 | Instruction::GetPropertyByName { .. }
+                | Instruction::PushMethodByName { .. }
                 | Instruction::GetPropertyByValue { .. }
                 | Instruction::GetPropertyByValuePush { .. }
                 | Instruction::SetPropertyByName { .. }
@@ -432,8 +433,7 @@ impl CodeBlock {
                 | Instruction::Reserved49
                 | Instruction::Reserved50
                 | Instruction::Reserved51
-                | Instruction::Reserved52
-                | Instruction::Reserved53 => unreachable!("Reserved opcodes are unreachable"),
+                | Instruction::Reserved52 => unreachable!("Reserved opcodes are unreachable"),
             }
         }
 

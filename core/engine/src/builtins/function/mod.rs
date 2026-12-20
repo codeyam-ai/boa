@@ -23,11 +23,12 @@ use crate::{
     js_error, js_string,
     native_function::NativeFunctionObject,
     object::{
-        JsData, JsFunction, JsObject, PrivateElement, PrivateName,
+        JsData, JsFunction, JsObject, PROTOTYPE, PrivateElement, PrivateName,
         internal_methods::{
             CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
             get_prototype_from_constructor,
         },
+        shape::{WeakShape, slot::SlotAttributes},
     },
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -45,7 +46,7 @@ use boa_ast::{
     },
     scope::BindingLocatorScope,
 };
-use boa_gc::{self, Finalize, Gc, Trace, custom_trace};
+use boa_gc::{self, Finalize, Gc, GcRefCell, Trace, custom_trace};
 use boa_interner::Sym;
 use boa_macros::js_str;
 use boa_parser::{Parser, Source};
@@ -145,6 +146,29 @@ pub enum ClassFieldDefinition {
 }
 
 unsafe impl Trace for ClassFieldDefinition {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace! {this, mark, {
         match this {
             Self::Public(_key, func, _) => {
@@ -185,6 +209,10 @@ pub struct OrdinaryFunction {
 
     /// The `[[PrivateMethods]]` internal slot.
     private_methods: ThinVec<(PrivateName, PrivateElement)>,
+
+    /// Cached initial instance `SharedShape` for constructors whose own `prototype`
+    /// property is non-writable and non-configurable (all ES6 `class` constructors).
+    cached_instance_shape: GcRefCell<Option<WeakShape>>,
 }
 
 impl JsData for OrdinaryFunction {
@@ -223,6 +251,7 @@ impl OrdinaryFunction {
             realm,
             fields: ThinVec::default(),
             private_methods: ThinVec::default(),
+            cached_instance_shape: GcRefCell::new(None),
         }
     }
 
@@ -1033,14 +1062,21 @@ pub(crate) fn function_call(
     let context = context.context();
 
     let lexical_this_mode = context.vm.frame().code_block.this_mode == ThisMode::Lexical;
+    let has_binding_identifier = context.vm.frame().code_block().has_binding_identifier();
+    let has_function_scope = context.vm.frame().code_block().has_function_scope();
+
     let this = if lexical_this_mode {
         ThisBindingStatus::Lexical
+    } else if context.vm.frame().code_block.strict() {
+        context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
+        if has_function_scope {
+            ThisBindingStatus::Initialized(context.vm.stack.get_this(context.vm.frame()))
+        } else {
+            ThisBindingStatus::Uninitialized
+        }
     } else {
         let this = context.vm.stack.get_this(context.vm.frame());
-        if context.vm.frame().code_block.strict() {
-            context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
-            ThisBindingStatus::Initialized(this)
-        } else if this.is_null_or_undefined() {
+        if this.is_null_or_undefined() {
             context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
             let this: JsValue = context.realm().global_this().clone().into();
             context.vm.stack.set_this(
@@ -1063,9 +1099,6 @@ pub(crate) fn function_call(
     };
 
     let mut last_env = 0;
-
-    let has_binding_identifier = context.vm.frame().code_block().has_binding_identifier();
-    let has_function_scope = context.vm.frame().code_block().has_function_scope();
 
     if has_binding_identifier {
         let frame = context.vm.frame_mut();
@@ -1107,6 +1140,11 @@ fn function_construct(
 ) -> JsResult<CallValue> {
     context.check_runtime_limits()?;
 
+    let new_target = context.vm.stack.pop();
+    let same_new_target = new_target
+        .as_object_borrowed()
+        .is_some_and(|nt| JsObject::equals(this_function_object, &nt));
+
     let function = this_function_object
         .downcast_ref::<OrdinaryFunction>()
         .js_expect("not a function")?;
@@ -1120,14 +1158,29 @@ fn function_construct(
     let code = function.code.clone();
     let environments = function.environments.clone();
     let script_or_module = function.script_or_module.clone();
+    let has_instance_elements =
+        !function.fields.is_empty() || !function.private_methods.is_empty();
+    let cached_shape = if same_new_target && !code.is_derived_constructor() {
+        function
+            .cached_instance_shape
+            .borrow()
+            .as_ref()
+            .and_then(WeakShape::upgrade)
+    } else {
+        None
+    };
     drop(function);
 
     let env_fp = environments.len() as u32;
 
-    let new_target = context.vm.stack.pop();
-
     let this = if code.is_derived_constructor() {
         None
+    } else if let Some(shape) = cached_shape {
+        let this = JsObject::from_shape_and_data(shape, OrdinaryObject).upcast();
+        if has_instance_elements {
+            this.initialize_instance_elements(this_function_object, context)?;
+        }
+        Some(this)
     } else {
         // If the prototype of the constructor is not an object, then use the default object
         // prototype as prototype for the new object
@@ -1142,7 +1195,34 @@ fn function_construct(
         )
         .upcast();
 
-        this.initialize_instance_elements(this_function_object, context)?;
+        if same_new_target
+            && std::ptr::fn_addr_eq(
+                this_function_object.vtable().__get__,
+                ORDINARY_INTERNAL_METHODS.__get__,
+            )
+        {
+            let can_cache = {
+                let key = PropertyKey::from(PROTOTYPE);
+                let borrowed = this_function_object.borrow();
+                borrowed.shape().lookup(&key).is_some_and(|slot| {
+                    !slot.attributes.is_accessor_descriptor()
+                        && !slot
+                            .attributes
+                            .intersects(SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE)
+                        && borrowed.properties().storage[slot.index as usize].is_object()
+                })
+            };
+            if can_cache {
+                let weak_shape = WeakShape::from(this.borrow().shape());
+                if let Some(func) = this_function_object.downcast_ref::<OrdinaryFunction>() {
+                    *func.cached_instance_shape.borrow_mut() = Some(weak_shape);
+                }
+            }
+        }
+
+        if has_instance_elements {
+            this.initialize_instance_elements(this_function_object, context)?;
+        }
 
         Some(this)
     };

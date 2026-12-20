@@ -182,18 +182,160 @@ impl Operation for CallEvalSpread {
 pub(crate) struct Call;
 
 impl Call {
+    /// Fast in-place execution for non-reentrant leaf `Map`/`Set` prototype methods.
+    /// Operates directly on the VM stack slice without allocating argument buffers,
+    /// cloning `this`/`func`, or pushing shadow-stack entries on the happy path.
+    /// Returns `Some(Ok(()))` if handled, `None` to fall through to normal `__call__`.
+    #[inline]
+    fn try_leaf_collection_call(
+        argument_count: usize,
+        context: &mut Context,
+    ) -> Option<JsResult<()>> {
+        use crate::{
+            builtins::{
+                Map, Set, canonicalize_keyed_collection_key, map::ordered_map::OrderedMap,
+                set::ordered_set::OrderedSet,
+            },
+            native_function::{NativeFunctionObject, native_function_call},
+        };
+
+        let stack_len = context.vm.stack.stack.len();
+        let base = stack_len - argument_count - 2;
+        // Stack layout: [..., this (base), func (base+1), arg0 (base+2), ...]
+        let fn_ptr = {
+            let func_obj = context.vm.stack.stack[base + 1].as_object_borrowed()?;
+            let native_call: fn(
+                &JsObject,
+                usize,
+                &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+            ) -> JsResult<crate::object::internal_methods::CallValue> = native_function_call;
+            if !std::ptr::fn_addr_eq(func_obj.vtable().__call__, native_call) {
+                return None;
+            }
+            let nf = func_obj.downcast_ref::<NativeFunctionObject>()?;
+            if nf.constructor.is_some() {
+                return None;
+            }
+            nf.f.as_fn_ptr()?
+        };
+
+        let map_set: crate::native_function::NativeFunctionPointer = Map::set;
+        if std::ptr::fn_addr_eq(fn_ptr, map_set) {
+            {
+                let (head, args) = context.vm.stack.stack.split_at_mut(base + 2);
+                let this_obj = head[base].as_object_borrowed()?;
+                let mut map = this_obj.downcast_mut::<OrderedMap<JsValue>>()?;
+                let key = if argument_count > 0 {
+                    let raw = std::mem::replace(&mut args[0], JsValue::undefined());
+                    if raw.as_i32().is_some() {
+                        raw
+                    } else {
+                        canonicalize_keyed_collection_key(raw)
+                    }
+                } else {
+                    JsValue::undefined()
+                };
+                let val = if argument_count > 1 {
+                    std::mem::replace(&mut args[1], JsValue::undefined())
+                } else {
+                    JsValue::undefined()
+                };
+                map.insert(key, val);
+            }
+            // Return value is `this`, which is already sitting at `stack[base]`.
+            context.vm.stack.stack.truncate(base + 1);
+            return Some(Ok(()));
+        }
+        let set_add: crate::native_function::NativeFunctionPointer = Set::add;
+        if std::ptr::fn_addr_eq(fn_ptr, set_add) {
+            {
+                let (head, args) = context.vm.stack.stack.split_at_mut(base + 2);
+                let this_obj = head[base].as_object_borrowed()?;
+                let mut set = this_obj.downcast_mut::<OrderedSet>()?;
+                let val = if argument_count > 0 {
+                    let raw = std::mem::replace(&mut args[0], JsValue::undefined());
+                    if raw.as_i32().is_some() {
+                        raw
+                    } else {
+                        canonicalize_keyed_collection_key(raw)
+                    }
+                } else {
+                    JsValue::undefined()
+                };
+                set.add(val);
+            }
+            // Return value is `this`, which is already sitting at `stack[base]`.
+            context.vm.stack.stack.truncate(base + 1);
+            return Some(Ok(()));
+        }
+        let map_get: crate::native_function::NativeFunctionPointer = Map::get;
+        if std::ptr::fn_addr_eq(fn_ptr, map_get) {
+            let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
+            let map = this_obj.downcast_ref::<OrderedMap<JsValue>>()?;
+            let result = if argument_count > 0 {
+                map.get(&context.vm.stack.stack[base + 2])
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                map.get(&JsValue::undefined()).cloned().unwrap_or_default()
+            };
+            drop(map);
+            drop(this_obj);
+            context.vm.stack.stack[base] = result;
+            context.vm.stack.stack.truncate(base + 1);
+            return Some(Ok(()));
+        }
+        let set_has: crate::native_function::NativeFunctionPointer = Set::has;
+        if std::ptr::fn_addr_eq(fn_ptr, set_has) {
+            let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
+            let set = this_obj.downcast_ref::<OrderedSet>()?;
+            let hit = if argument_count > 0 {
+                set.contains(&context.vm.stack.stack[base + 2])
+            } else {
+                set.contains(&JsValue::undefined())
+            };
+            drop(set);
+            drop(this_obj);
+            context.vm.stack.stack[base] = JsValue::from(hit);
+            context.vm.stack.stack.truncate(base + 1);
+            return Some(Ok(()));
+        }
+        let map_has: crate::native_function::NativeFunctionPointer = Map::has;
+        if std::ptr::fn_addr_eq(fn_ptr, map_has) {
+            let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
+            let map = this_obj.downcast_ref::<OrderedMap<JsValue>>()?;
+            let hit = if argument_count > 0 {
+                map.contains_key(&context.vm.stack.stack[base + 2])
+            } else {
+                map.contains_key(&JsValue::undefined())
+            };
+            drop(map);
+            drop(this_obj);
+            context.vm.stack.stack[base] = JsValue::from(hit);
+            context.vm.stack.stack.truncate(base + 1);
+            return Some(Ok(()));
+        }
+
+        None
+    }
+
     #[inline(always)]
     pub(super) fn operation(argument_count: IndexOperand, context: &mut Context) -> JsResult<()> {
+        let arg_count: usize = argument_count.into();
+        if let Some(res) = Self::try_leaf_collection_call(arg_count, context) {
+            return res;
+        }
+
         let func = context
             .vm
             .stack
-            .calling_convention_get_function(argument_count.into());
+            .calling_convention_get_function(arg_count);
 
         let Some(object) = func.as_object() else {
             return Err(Self::handle_not_callable());
         };
 
-        object.__call__(argument_count.into()).resolve(context)?;
+        object.__call__(arg_count).resolve(context)?;
 
         Ok(())
     }

@@ -129,6 +129,9 @@ pub(crate) trait ErasedEphemeronBox {
     /// Runs the finalization logic of the `EphemeronBox`'s held value, if the key is still live,
     /// and clears its contents.
     fn finalize_and_clear(&self);
+
+    /// Whether clearing this ephemeron's value may invoke a custom `Finalize` implementation.
+    fn has_custom_finalizer(&self) -> bool;
 }
 
 impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
@@ -182,5 +185,10 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
         // SAFETY: the invariants of the garbage collector ensures this is only executed when
         // there are no remaining references to the inner data.
         unsafe { (*self.data.get()).take() };
+    }
+
+    #[inline]
+    fn has_custom_finalizer(&self) -> bool {
+        V::has_custom_finalizer()
     }
 }

@@ -20,52 +20,93 @@ fn set_by_name(
 ) -> JsResult<()> {
     let value = context.vm.get_register(value.into()).clone();
 
+    // Fast path for object receivers: avoid cloning/dropping `JsObject` on IC or transition hit.
+    if let Some(obj_ref) = value_object.as_object_borrowed() {
+        let same_receiver = std::ptr::eq(value_object, receiver)
+            || receiver
+                .as_object_borrowed()
+                .is_some_and(|r| crate::JsObject::equals(&obj_ref, &r));
+        let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+        let object_borrowed = obj_ref.borrow();
+        if let Some(slot) =
+            ic.get_with_table::<true>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+        {
+            let slot_index = slot.index as usize;
+            if slot.attributes.is_accessor_descriptor() {
+                let result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                    object_borrowed.shape().with_prototype(|prototype| {
+                        let prototype = prototype.expect("prototype should have value").borrow();
+                        prototype.properties().storage[slot_index + 1].clone()
+                    })
+                } else {
+                    object_borrowed.properties().storage[slot_index + 1].clone()
+                };
+
+                drop(object_borrowed);
+                if slot.attributes.has_set() && result.is_object() {
+                    result.as_object().expect("should contain getter").call(
+                        receiver,
+                        std::slice::from_ref(&value),
+                        context,
+                    )?;
+                }
+            } else if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                object_borrowed.shape().with_prototype(|prototype| {
+                    let mut prototype = prototype
+                        .expect("prototype should have value")
+                        .borrow_mut();
+                    prototype.properties_mut().storage[slot_index] = value;
+                });
+            } else {
+                drop(object_borrowed);
+                let mut object_borrowed = obj_ref.borrow_mut();
+                object_borrowed.properties_mut().storage[slot_index] = value;
+            }
+            return Ok(());
+        }
+
+        // Fast path for adding a new own data property via a cached SharedShape transition.
+        if same_receiver
+            && object_borrowed.extensible
+            && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
+            && let Some((to_shape, expected_len)) = ic.get_transition(object_borrowed.shape())
+            && object_borrowed.properties().storage.len() == expected_len
+        {
+            drop(object_borrowed);
+            let mut object_borrowed = obj_ref.borrow_mut();
+            let props = object_borrowed.properties_mut();
+            props.shape = to_shape;
+            props.storage.push(value);
+            return Ok(());
+        }
+    }
+
     let object = value_object.to_object(context)?;
+    let same_receiver = std::ptr::eq(value_object, receiver)
+        || receiver
+            .as_object_borrowed()
+            .is_some_and(|r| crate::JsObject::equals(&object, &r));
 
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
 
     let object_borrowed = object.borrow();
-    if let Some(slot) =
-        ic.get_with_table::<true>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+    let before_transition = if same_receiver
+        && object_borrowed.extensible
+        && object_borrowed.shape().is_shared()
+        && crate::vm::inline_cache::has_ordinary_set(&object)
     {
-        let slot_index = slot.index as usize;
-
-        if slot.attributes.is_accessor_descriptor() {
-            let result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-                let prototype = object_borrowed
-                    .shape()
-                    .prototype()
-                    .expect("prototype should have value");
-                let prototype = prototype.borrow();
-
-                prototype.properties().storage[slot_index + 1].clone()
-            } else {
-                object_borrowed.properties().storage[slot_index + 1].clone()
-            };
-
-            drop(object_borrowed);
-            if slot.attributes.has_set() && result.is_object() {
-                result.as_object().expect("should contain getter").call(
-                    receiver,
-                    std::slice::from_ref(&value),
-                    context,
-                )?;
-            }
-        } else if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-            let prototype = object_borrowed
-                .shape()
-                .prototype()
-                .expect("prototype should have value");
-            let mut prototype = prototype.borrow_mut();
-
-            prototype.properties_mut().storage[slot_index] = value.clone();
-        } else {
-            drop(object_borrowed);
-            let mut object_borrowed = object.borrow_mut();
-            object_borrowed.properties_mut().storage[slot_index] = value.clone();
-        }
-        return Ok(());
-    }
+        crate::vm::inline_cache::collect_ordinary_proto_shapes(object_borrowed.shape()).map(
+            |proto_shapes| {
+                (
+                    object_borrowed.shape().clone(),
+                    object_borrowed.properties().storage.len(),
+                    proto_shapes,
+                )
+            },
+        )
+    } else {
+        None
+    };
     drop(object_borrowed);
 
     let name: PropertyKey = ic.name.clone().into();
@@ -78,14 +119,26 @@ fn set_by_name(
             .into());
     }
 
-    // Cache the property.
+    // Cache the property (or add-property shape transition).
     let slot = *context.slot();
-    if succeeded && slot.is_cacheable() {
+    if succeeded {
         let vm = &mut context.vm;
         let ic = &vm.frames.last().expect("frame").code_block.ic[usize::from(index)];
         let object_borrowed = object.borrow();
         let shape = object_borrowed.shape();
-        ic.set_with_table::<true>(shape, slot, &mut vm.megamorphic_cache);
+        if let Some((before_shape, before_len, proto_shapes)) = before_transition
+            && shape.is_shared()
+            && shape.to_addr_usize() != before_shape.to_addr_usize()
+            && object_borrowed.properties().storage.len() == before_len + 1
+            && let Some(added_slot) = shape.lookup(&name)
+            && !added_slot.attributes.is_accessor_descriptor()
+            && added_slot.attributes.contains(SlotAttributes::WRITABLE)
+            && added_slot.index as usize == before_len
+        {
+            ic.set_transition(&before_shape, shape, before_len, proto_shapes);
+        } else if slot.is_cacheable() {
+            ic.set_with_table::<true>(shape, slot, &mut vm.megamorphic_cache);
+        }
     }
 
     Ok(())
@@ -104,6 +157,43 @@ impl SetPropertyByName {
         (value, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        let obj_val = context.vm.get_register(object.into());
+        if let Some(obj_ref) = obj_val.as_object_borrowed() {
+            let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+            let object_borrowed = obj_ref.borrow();
+            if let Some(slot) =
+                ic.get_with_table::<true>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+            {
+                if !slot.attributes.is_accessor_descriptor() {
+                    let val = context.vm.get_register(value.into()).clone();
+                    let slot_index = slot.index as usize;
+                    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                        object_borrowed.shape().with_prototype(|prototype| {
+                            let mut prototype = prototype
+                                .expect("prototype should have value")
+                                .borrow_mut();
+                            prototype.properties_mut().storage[slot_index] = val;
+                        });
+                    } else {
+                        drop(object_borrowed);
+                        obj_ref.borrow_mut().properties_mut().storage[slot_index] = val;
+                    }
+                    return Ok(());
+                }
+            } else if object_borrowed.extensible
+                && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
+                && let Some((to_shape, expected_len)) = ic.get_transition(object_borrowed.shape())
+                && object_borrowed.properties().storage.len() == expected_len
+            {
+                let val = context.vm.get_register(value.into()).clone();
+                drop(object_borrowed);
+                let mut object_borrowed = obj_ref.borrow_mut();
+                let props = object_borrowed.properties_mut();
+                props.shape = to_shape;
+                props.storage.push(val);
+                return Ok(());
+            }
+        }
         let object = context.vm.get_register(object.into()).clone();
         set_by_name(value, &object, &object, index, context)
     }

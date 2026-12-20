@@ -51,7 +51,11 @@ const NURSERY_CHUNK_ALIGN: usize = NURSERY_CHUNK_SIZE;
 const NURSERY_DATA_OFFSET: usize = 16;
 const NURSERY_MAX_OBJ_SIZE: usize = 4096;
 const NURSERY_MAX_OBJ_ALIGN: usize = 16;
-const MAX_FREE_CHUNKS: usize = 8;
+const MIN_NURSERY_THRESHOLD: usize = 2 * 1_048_576;
+const MAX_NURSERY_THRESHOLD: usize = 16 * 1_048_576;
+const MIN_FREE_CHUNKS: usize = 32;
+const MAX_FREE_CHUNKS: usize = 256;
+const FAST_NURSERY_BUF_CAP: usize = 2048;
 
 /// Header stored at offset 0 of every 64 KB-aligned nursery arena chunk.
 #[repr(C)]
@@ -168,18 +172,9 @@ impl NurseryArena {
         }
     }
 
-    /// Decrements the live object count of the nursery chunk containing `node`.
-    #[inline]
-    unsafe fn decrement_live(node: GcErasedPointer) {
-        let base = (node.as_ptr() as usize) & !(NURSERY_CHUNK_SIZE - 1);
-        // SAFETY: Every arena-allocated pointer lies within a 64 KiB-aligned `NurseryChunk`
-        // whose `ChunkHeader` is at `base`.
-        let header = unsafe { &*(base as *const ChunkHeader) };
-        header.live_objects.set(header.live_objects.get() - 1);
-    }
-
-    fn recycle_chunk(&mut self, chunk: NonNull<ChunkHeader>) {
-        if self.free.len() < MAX_FREE_CHUNKS {
+    /// Recycles a dead chunk up to `max_free` cached chunks, otherwise deallocates it.
+    fn recycle_chunk(&mut self, chunk: NonNull<ChunkHeader>, max_free: usize) {
+        if self.free.len() < max_free {
             // SAFETY: chunk has 0 live objects.
             unsafe {
                 chunk.as_ref().offset.set(NURSERY_DATA_OFFSET);
@@ -193,7 +188,7 @@ impl NurseryArena {
         }
     }
 
-    fn recycle_after_minor(&mut self) {
+    fn recycle_after_minor(&mut self, max_free: usize) {
         if let Some(active) = self.active {
             // SAFETY: active is a valid chunk.
             let header = unsafe { active.as_ref() };
@@ -206,21 +201,21 @@ impl NurseryArena {
             // SAFETY: chunk is a valid chunk.
             let live = unsafe { chunk.as_ref().live_objects.get() };
             if live == 0 {
-                self.recycle_chunk(chunk);
+                self.recycle_chunk(chunk, max_free);
             } else {
                 self.tenured.push(chunk);
             }
         }
     }
 
-    fn recycle_after_major(&mut self) {
-        self.recycle_after_minor();
+    fn recycle_after_major(&mut self, max_free: usize) {
+        self.recycle_after_minor(max_free);
         let tenured = mem::take(&mut self.tenured);
         for chunk in tenured {
             // SAFETY: chunk is a valid chunk.
             let live = unsafe { chunk.as_ref().live_objects.get() };
             if live == 0 {
-                self.recycle_chunk(chunk);
+                self.recycle_chunk(chunk, max_free);
             } else {
                 self.tenured.push(chunk);
             }
@@ -247,23 +242,224 @@ impl NurseryArena {
     }
 }
 
+/// Batches `ChunkHeader::live_objects` decrements across consecutive dead
+/// objects from the same 64 KiB nursery chunk during sweep/dump.
+struct ChunkLiveBatcher {
+    last_header: *const ChunkHeader,
+    pending_dead: usize,
+}
+
+impl ChunkLiveBatcher {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            last_header: ptr::null(),
+            pending_dead: 0,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn record_dead(&mut self, node: GcErasedPointer) {
+        // Preserve pointer provenance via `map_addr` while masking down to the 64 KiB chunk base.
+        let header = node
+            .as_ptr()
+            .map_addr(|addr| addr & !(NURSERY_CHUNK_SIZE - 1))
+            .cast::<ChunkHeader>()
+            .cast_const();
+        if ptr::addr_eq(header, self.last_header) {
+            self.pending_dead += 1;
+        } else {
+            // SAFETY: Flushes previous valid chunk header if any.
+            unsafe { self.flush() };
+            self.last_header = header;
+            self.pending_dead = 1;
+        }
+    }
+
+    #[inline]
+    unsafe fn flush(&mut self) {
+        if self.pending_dead > 0 {
+            // SAFETY: `last_header` points to a live `ChunkHeader` with at least `pending_dead` live objects.
+            let header = unsafe { &*self.last_header };
+            header
+                .live_objects
+                .set(header.live_objects.get() - self.pending_dead);
+            self.pending_dead = 0;
+        }
+    }
+}
+
+/// Fast thread-local bump-pointer cache backed solely by `Cell`s so common-case
+/// `Gc::new` allocates without borrowing `RefCell<BoaGc>`.
+struct FastNursery {
+    chunk_base: Cell<*mut u8>,
+    offset: Cell<usize>,
+    limit_offset: Cell<usize>,
+    active_allocs: Cell<usize>,
+    young_bytes_delta: Cell<usize>,
+    buf_ptr: Cell<*mut GcErasedPointer>,
+    buf_len: Cell<usize>,
+    buf_cap: Cell<usize>,
+}
+
+impl FastNursery {
+    const fn new() -> Self {
+        Self {
+            chunk_base: Cell::new(ptr::null_mut()),
+            offset: Cell::new(0),
+            limit_offset: Cell::new(0),
+            active_allocs: Cell::new(0),
+            young_bytes_delta: Cell::new(0),
+            buf_ptr: Cell::new(ptr::null_mut()),
+            buf_len: Cell::new(0),
+            buf_cap: Cell::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn try_reserve_slot(&self, size: usize, align: usize) -> Option<*mut u8> {
+        let aligned = (self.offset.get() + (align - 1)) & !(align - 1);
+        let next = aligned + size;
+        let idx = self.buf_len.get();
+        if next <= self.limit_offset.get() && idx < self.buf_cap.get() {
+            // SAFETY: `chunk_base` is a valid 64 KiB-aligned chunk pointer and
+            // `next <= limit_offset <= NURSERY_CHUNK_SIZE`.
+            let slot = unsafe { self.chunk_base.get().add(aligned) };
+            // SAFETY: `idx < buf_cap` and `buf_ptr` points to `buf_cap` allocated slots.
+            unsafe {
+                self.buf_ptr
+                    .get()
+                    .add(idx)
+                    .write(NonNull::new_unchecked(slot.cast::<GcBox<NonTraceable>>()));
+            }
+            self.offset.set(next);
+            self.buf_len.set(idx + 1);
+            self.active_allocs.set(self.active_allocs.get() + 1);
+            self.young_bytes_delta
+                .set(self.young_bytes_delta.get() + size);
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn flush_into(&self, gc: &mut BoaGc) {
+        let active_allocs = self.active_allocs.get();
+        if active_allocs > 0 {
+            let base = self.chunk_base.get();
+            debug_assert!(!base.is_null());
+            // SAFETY: `chunk_base` points to the active chunk's `ChunkHeader`.
+            unsafe {
+                let header = &*base.cast::<ChunkHeader>();
+                header.offset.set(self.offset.get());
+                header
+                    .live_objects
+                    .set(header.live_objects.get() + active_allocs);
+            }
+            self.active_allocs.set(0);
+        }
+        let buf_len = self.buf_len.get();
+        if buf_len > 0 {
+            // SAFETY: `buf_ptr` holds `buf_len` initialized `GcErasedPointer`s.
+            let slice = unsafe { std::slice::from_raw_parts(self.buf_ptr.get(), buf_len) };
+            gc.young_strongs.extend_from_slice(slice);
+            self.buf_len.set(0);
+        }
+        let delta = self.young_bytes_delta.get();
+        if delta > 0 {
+            gc.runtime.young_bytes += delta;
+            gc.runtime.bytes_allocated += delta;
+            self.young_bytes_delta.set(0);
+        }
+        self.limit_offset.set(0);
+    }
+
+    #[inline]
+    fn arm_from(&self, gc: &BoaGc) {
+        if self.buf_ptr.get().is_null() {
+            let Ok(layout) = Layout::array::<GcErasedPointer>(FAST_NURSERY_BUF_CAP) else {
+                unreachable!("FAST_NURSERY_BUF_CAP layout cannot overflow");
+            };
+            // SAFETY: layout has non-zero size.
+            let raw = unsafe { alloc(layout) };
+            if raw.is_null() {
+                handle_alloc_error(layout);
+            }
+            self.buf_ptr.set(raw.cast::<GcErasedPointer>());
+            self.buf_cap.set(FAST_NURSERY_BUF_CAP);
+        }
+
+        let Some(chunk) = gc.arena.active else {
+            self.limit_offset.set(0);
+            return;
+        };
+        let remaining = gc
+            .config
+            .nursery_threshold
+            .saturating_sub(gc.runtime.young_bytes);
+        if remaining == 0 {
+            self.limit_offset.set(0);
+            return;
+        }
+
+        // SAFETY: `chunk` is a valid initialized `ChunkHeader`.
+        let offset = unsafe { chunk.as_ref().offset.get() };
+        let limit = offset.saturating_add(remaining).min(NURSERY_CHUNK_SIZE);
+        self.chunk_base.set(chunk.as_ptr().cast::<u8>());
+        self.offset.set(offset);
+        self.limit_offset.set(limit);
+    }
+}
+
+impl Drop for FastNursery {
+    fn drop(&mut self) {
+        let ptr = self.buf_ptr.get();
+        let cap = self.buf_cap.get();
+        if !ptr.is_null() && cap > 0 {
+            if let Ok(layout) = Layout::array::<GcErasedPointer>(cap) {
+                // SAFETY: `ptr` was allocated with `layout`.
+                unsafe {
+                    dealloc(ptr.cast::<u8>(), layout);
+                }
+            }
+            self.buf_ptr.set(ptr::null_mut());
+            self.buf_cap.set(0);
+        }
+    }
+}
+
+struct GcThreadState {
+    fast: FastNursery,
+    gc: RefCell<BoaGc>,
+}
+
+impl Drop for GcThreadState {
+    fn drop(&mut self) {
+        self.fast.flush_into(self.gc.get_mut());
+    }
+}
+
 thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
 thread_local!(static MINOR_TRACING: Cell<bool> = const { Cell::new(false) });
-thread_local!(static BOA_GC: RefCell<BoaGc> = const { RefCell::new( BoaGc {
-    config: GcConfig::DEFAULT,
-    runtime: GcRuntimeData {
-        collections: 0,
-        minor_collections: 0,
-        bytes_allocated: 0,
-        young_bytes: 0,
-    },
-    young_strongs: Vec::new(),
-    strongs: Vec::new(),
-    young_weaks: Vec::new(),
-    weaks: Vec::new(),
-    weak_maps: Vec::new(),
-    arena: NurseryArena::new(),
-}) });
+thread_local!(static BOA_GC: GcThreadState = const { GcThreadState {
+    fast: FastNursery::new(),
+    gc: RefCell::new(BoaGc {
+        config: GcConfig::DEFAULT,
+        runtime: GcRuntimeData {
+            collections: 0,
+            minor_collections: 0,
+            bytes_allocated: 0,
+            young_bytes: 0,
+        },
+        young_strongs: Vec::new(),
+        strongs: Vec::new(),
+        young_weaks: Vec::new(),
+        weaks: Vec::new(),
+        weak_maps: Vec::new(),
+        arena: NurseryArena::new(),
+    }),
+} });
 
 /// Process-wide monotonically increasing epoch that advances whenever at least
 /// one GC allocation is swept and freed (or when an in-place shape mutation
@@ -338,9 +534,14 @@ impl GcConfig {
     const DEFAULT: Self = Self {
         // Start major threshold at 8MB and young nursery at 2MB (V8-style young gen).
         threshold: 8 * 1_048_576,
-        nursery_threshold: 2 * 1_048_576,
+        nursery_threshold: MIN_NURSERY_THRESHOLD,
         used_space_percentage: 70,
     };
+
+    #[inline]
+    fn max_free_chunks(self) -> usize {
+        (self.nursery_threshold / NURSERY_CHUNK_SIZE).clamp(MIN_FREE_CHUNKS, MAX_FREE_CHUNKS)
+    }
 }
 
 impl Default for GcConfig {
@@ -425,18 +626,42 @@ struct Allocator;
 
 impl Allocator {
     /// Allocate a new garbage collected value to the Garbage Collector's nursery.
-    fn alloc_gc<T: Trace>(value: GcBox<T>) -> NonNull<GcBox<T>> {
-        let element_size = size_of_val::<GcBox<T>>(&value);
+    #[inline]
+    fn alloc_gc<T: Trace>(value: T) -> NonNull<GcBox<T>> {
+        let size = size_of::<GcBox<T>>();
+        let align = align_of::<GcBox<T>>();
+        if size > 0 && size <= NURSERY_MAX_OBJ_SIZE && align <= NURSERY_MAX_OBJ_ALIGN {
+            let slot = BOA_GC.with(|st| st.fast.try_reserve_slot(size, align));
+            if let Some(slot) = slot {
+                let ptr = slot.cast::<GcBox<T>>();
+                // SAFETY: `try_reserve_slot` guarantees `slot` is aligned to `align`, has `size`
+                // writable bytes inside the active 64 KiB chunk, and recorded the erased pointer.
+                unsafe {
+                    ptr::write(ptr, GcBox::new_arena(value));
+                    return NonNull::new_unchecked(ptr);
+                }
+            }
+        }
+
+        Self::alloc_gc_slow(value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_gc_slow<T: Trace>(value: T) -> NonNull<GcBox<T>> {
+        let boxed = GcBox::new(value);
+        let element_size = size_of_val::<GcBox<T>>(&boxed);
         BOA_GC.with(|st| {
-            let mut gc = st.borrow_mut();
+            let mut gc = st.gc.borrow_mut();
+            st.fast.flush_into(&mut gc);
 
             Self::manage_state(&mut gc);
-            let ptr = match gc.arena.alloc_box(value) {
+            let ptr = match gc.arena.alloc_box(boxed) {
                 Ok(arena_ptr) => arena_ptr,
-                Err(value) => {
+                Err(boxed) => {
                     // Fallback for oversized or overaligned GcBox allocations.
                     // SAFETY: `Box::into_raw` never returns null.
-                    unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(value))) }
+                    unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(boxed))) }
                 }
             };
             let erased: NonNull<GcBox<NonTraceable>> = ptr.cast();
@@ -445,6 +670,7 @@ impl Allocator {
             gc.runtime.young_bytes += element_size;
             gc.runtime.bytes_allocated += element_size;
 
+            st.fast.arm_from(&gc);
             ptr
         })
     }
@@ -455,7 +681,8 @@ impl Allocator {
     /// preserving the invariant that no old ephemeron holds a young key.
     fn promote_fresh_gc(ptr: GcErasedPointer) {
         BOA_GC.with(|st| {
-            let mut gc = st.borrow_mut();
+            let mut gc = st.gc.borrow_mut();
+            st.fast.flush_into(&mut gc);
             // SAFETY: `ptr` is a live `GcBox` just allocated by `alloc_gc`.
             let node_ref = unsafe { ptr.as_ref() };
             if !node_ref.is_young() {
@@ -479,7 +706,8 @@ impl Allocator {
     ) -> NonNull<EphemeronBox<K, V>> {
         let element_size = size_of_val::<EphemeronBox<K, V>>(&value);
         BOA_GC.with(|st| {
-            let mut gc = st.borrow_mut();
+            let mut gc = st.gc.borrow_mut();
+            st.fast.flush_into(&mut gc);
 
             Self::manage_state(&mut gc);
             // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
@@ -501,7 +729,8 @@ impl Allocator {
         let weak = WeakGc::new(&weak_map.inner);
 
         BOA_GC.with(|st| {
-            let mut gc = st.borrow_mut();
+            let mut gc = st.gc.borrow_mut();
+            st.fast.flush_into(&mut gc);
 
             let weak_box = WeakMapBox { map: weak };
 
@@ -538,21 +767,28 @@ impl Allocator {
 struct Unreachables {
     strong: Vec<GcErasedPointer>,
     weak: Vec<NonNull<dyn ErasedEphemeronBox>>,
+    has_custom_finalizer: bool,
 }
 
 /// Drops a `GcBox` allocated either in a nursery chunk or via `Box::new`,
-/// returning its size in bytes.
+/// returning its size in bytes. Skips `drop_in_place` for trivially-droppable
+/// arena boxes and batches nursery chunk live-count decrements.
 #[inline]
-unsafe fn drop_gc_box(node: GcErasedPointer) -> usize {
+unsafe fn drop_gc_box_batched(node: GcErasedPointer, batcher: &mut ChunkLiveBatcher) -> usize {
     // SAFETY: Caller guarantees `node` is a valid live `GcBox` that has not been dropped.
     let node_ref = unsafe { node.as_ref() };
     let size = node_ref.size();
     if node_ref.is_arena() {
-        let drop_in_place = node_ref.drop_in_place_fn();
-        // SAFETY: `drop_in_place` matches the concrete type of `node`.
+        if node_ref.needs_drop() {
+            let drop_in_place = node_ref.drop_in_place_fn();
+            // SAFETY: `drop_in_place` matches the concrete type of `node`.
+            unsafe {
+                drop_in_place(node);
+            }
+        }
+        // SAFETY: `node` lives in a 64 KiB-aligned nursery chunk.
         unsafe {
-            drop_in_place(node);
-            NurseryArena::decrement_live(node);
+            batcher.record_dead(node);
         }
     } else {
         let drop_fn = node_ref.drop_fn();
@@ -566,11 +802,12 @@ unsafe fn drop_gc_box(node: GcErasedPointer) -> usize {
 
 /// This collector currently functions in four main phases
 ///
-/// Mark -> Finalize -> Mark -> Sweep
+/// Mark -> Finalize -> (optional Re-Mark) -> Sweep
 ///
 /// 1. Mark nodes as reachable.
-/// 2. Finalize the unreachable nodes.
-/// 3. Mark again because `Finalize::finalize` can potentially resurrect dead nodes.
+/// 2. Finalize unreachable nodes that require ref-count release or custom finalization.
+/// 3. Mark again ONLY if any finalized node or ephemeron had a custom `Finalize`
+///    implementation that could resurrect dead nodes.
 /// 4. Sweep and drop all dead nodes.
 struct Collector;
 
@@ -588,6 +825,7 @@ impl Collector {
         }
 
         gc.runtime.minor_collections += 1;
+        let young_bytes_before = gc.runtime.young_bytes;
 
         {
             let _minor_guard = MinorTraceGuard::new();
@@ -605,22 +843,27 @@ impl Collector {
 
         assert!(tracer.is_empty(), "The queue should be empty");
 
+        let has_custom_finalizer = unreachables.has_custom_finalizer;
         if !unreachables.strong.is_empty() || !unreachables.weak.is_empty() {
             // SAFETY: All passed pointers are valid, since we won't deallocate until sweep.
             unsafe { Self::finalize(unreachables) };
 
-            let _final_unreachables = Self::mark_heap(
-                &mut tracer,
-                &gc.young_strongs,
-                &gc.young_weaks,
-                &gc.weak_maps,
-            );
+            if has_custom_finalizer {
+                let _final_unreachables = Self::mark_heap(
+                    &mut tracer,
+                    &gc.young_strongs,
+                    &gc.young_weaks,
+                    &gc.weak_maps,
+                );
+            }
         }
 
+        let mut swept_bytes = 0usize;
         let (swept_any, weak_swept) = {
             let _guard = DropGuard::new();
             let mut swept_any = false;
             let mut weak_swept = false;
+            let mut batcher = ChunkLiveBatcher::new();
 
             for node in gc.young_strongs.drain(..) {
                 // SAFETY: Every pointer in `young_strongs` is valid until dropped here.
@@ -632,11 +875,14 @@ impl Collector {
                     gc.strongs.push(node);
                 } else {
                     // SAFETY: Unmarked/unreachable node is dropped once here.
-                    let size = unsafe { drop_gc_box(node) };
+                    let size = unsafe { drop_gc_box_batched(node, &mut batcher) };
                     gc.runtime.bytes_allocated -= size;
+                    swept_bytes += size;
                     swept_any = true;
                 }
             }
+            // SAFETY: Flush pending batched live-count decrements before recycling chunks.
+            unsafe { batcher.flush() };
 
             for eph in gc.young_weaks.drain(..) {
                 // SAFETY: Every pointer in `young_weaks` is valid until dropped here.
@@ -652,6 +898,7 @@ impl Collector {
                     let unmarked_eph = unsafe { Box::from_raw(eph.as_ptr()) };
                     let unallocated_bytes = size_of_val(&*unmarked_eph);
                     gc.runtime.bytes_allocated -= unallocated_bytes;
+                    swept_bytes += unallocated_bytes;
                     swept_any = true;
                     weak_swept = true;
                 }
@@ -661,6 +908,18 @@ impl Collector {
         };
 
         gc.runtime.young_bytes = 0;
+
+        // Adaptive nursery sizing (2 MiB to 16 MiB) based on promotion rate.
+        if young_bytes_before > 0 {
+            let promoted_bytes = young_bytes_before.saturating_sub(swept_bytes);
+            if promoted_bytes.saturating_mul(100) > young_bytes_before.saturating_mul(40) {
+                gc.config.nursery_threshold =
+                    gc.config.nursery_threshold.saturating_mul(2).min(MAX_NURSERY_THRESHOLD);
+            } else if promoted_bytes.saturating_mul(100) < young_bytes_before.saturating_mul(15) {
+                gc.config.nursery_threshold =
+                    (gc.config.nursery_threshold / 2).max(MIN_NURSERY_THRESHOLD);
+            }
+        }
 
         if swept_any {
             bump_collection_epoch();
@@ -676,7 +935,7 @@ impl Collector {
             }
         }
 
-        gc.arena.recycle_after_minor();
+        gc.arena.recycle_after_minor(gc.config.max_free_chunks());
     }
 
     /// Run a full collection on both young and old generations.
@@ -705,14 +964,17 @@ impl Collector {
         assert!(tracer.is_empty(), "The queue should be empty");
 
         // Only finalize if there are any unreachable nodes.
+        let has_custom_finalizer = unreachables.has_custom_finalizer;
         if !unreachables.strong.is_empty() || !unreachables.weak.is_empty() {
             // Finalize all the unreachable nodes.
             // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
             unsafe { Self::finalize(unreachables) };
 
-            // Reuse the tracer's already allocated capacity.
-            let _final_unreachables =
-                Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
+            if has_custom_finalizer {
+                // Reuse the tracer's already allocated capacity.
+                let _final_unreachables =
+                    Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
+            }
         }
 
         // SAFETY: All pointers in `gc.strongs` and `gc.weaks` are valid per GC invariants.
@@ -747,7 +1009,7 @@ impl Collector {
             }
         });
 
-        gc.arena.recycle_after_major();
+        gc.arena.recycle_after_major(gc.config.max_free_chunks());
 
         gc.strongs.shrink_to(gc.strongs.len() >> 2);
         gc.weaks.shrink_to(gc.weaks.len() >> 2);
@@ -798,20 +1060,30 @@ impl Collector {
                 unsafe {
                     tracer.trace_until_empty();
                 }
-            } else if !node_ref.is_marked() {
+            } else if !node_ref.is_marked() && node_ref.needs_finalize() {
                 strong_dead.push(*node);
             }
         }
 
         // 0.1. Early return if there are no ephemerons in the GC
         if weaks.is_empty() {
+            let mut has_custom_finalizer = false;
             strong_dead.retain_mut(|node| {
                 // SAFETY: node must be valid as this phase cannot drop any node.
-                unsafe { !node.as_ref().is_marked() }
+                let node_ref = unsafe { node.as_ref() };
+                if node_ref.is_marked() {
+                    false
+                } else {
+                    if node_ref.has_custom_finalizer() {
+                        has_custom_finalizer = true;
+                    }
+                    true
+                }
             });
             return Unreachables {
                 strong: strong_dead,
                 weak: Vec::new(),
+                has_custom_finalizer,
             };
         }
 
@@ -882,14 +1154,33 @@ impl Collector {
         // 4. The remaining list should contain the ephemerons that are either unreachable or its key
         // is dead. Cleanup the strong pointers since this procedure could have marked some more strong
         // pointers.
+        let mut has_custom_finalizer = false;
         strong_dead.retain_mut(|node| {
             // SAFETY: node must be valid as this phase cannot drop any node.
-            unsafe { !node.as_ref().is_marked() }
+            let node_ref = unsafe { node.as_ref() };
+            if node_ref.is_marked() {
+                false
+            } else {
+                if node_ref.has_custom_finalizer() {
+                    has_custom_finalizer = true;
+                }
+                true
+            }
         });
+        if !has_custom_finalizer {
+            for eph in &pending_ephemerons {
+                // SAFETY: `eph` is valid until sweep.
+                if unsafe { eph.as_ref().has_custom_finalizer() } {
+                    has_custom_finalizer = true;
+                    break;
+                }
+            }
+        }
 
         Unreachables {
             strong: strong_dead,
             weak: pending_ephemerons,
+            has_custom_finalizer,
         }
     }
 
@@ -927,6 +1218,7 @@ impl Collector {
     ) -> bool {
         let _guard = DropGuard::new();
         let mut swept_any = false;
+        let mut batcher = ChunkLiveBatcher::new();
 
         strong.retain(|node| {
             // SAFETY: The caller must ensure the validity of every node of `heap_start`.
@@ -938,13 +1230,15 @@ impl Collector {
                 true
             } else {
                 // SAFETY: The algorithm ensures only unmarked/unreachable pointers are dropped.
-                let size = unsafe { drop_gc_box(*node) };
+                let size = unsafe { drop_gc_box_batched(*node, &mut batcher) };
                 *total_allocated -= size;
                 swept_any = true;
 
                 false
             }
         });
+        // SAFETY: Flush any remaining batched chunk live-count decrements.
+        unsafe { batcher.flush() };
 
         weak.retain(|eph| {
             // SAFETY: The caller must ensure the validity of every node of `heap_start`.
@@ -984,14 +1278,17 @@ impl Collector {
         // Not initializing a dropguard since this should only be invoked when BOA_GC is being dropped.
         {
             let _guard = DropGuard::new();
+            let mut batcher = ChunkLiveBatcher::new();
 
             for node in mem::take(&mut gc.young_strongs)
                 .into_iter()
                 .chain(mem::take(&mut gc.strongs))
             {
                 // SAFETY: Every pointer was allocated by `Allocator` and is dropped once here.
-                let _size = unsafe { drop_gc_box(node) };
+                let _size = unsafe { drop_gc_box_batched(node, &mut batcher) };
             }
+            // SAFETY: Flush batched chunk decrements before deallocating chunks.
+            unsafe { batcher.flush() };
 
             for node in mem::take(&mut gc.young_weaks)
                 .into_iter()
@@ -1011,7 +1308,8 @@ impl Collector {
 /// Forcefully runs a garbage collection of all inaccessible nodes.
 pub fn force_collect() {
     BOA_GC.with(|current| {
-        let mut gc = current.borrow_mut();
+        let mut gc = current.gc.borrow_mut();
+        current.fast.flush_into(&mut gc);
 
         if gc.runtime.bytes_allocated > 0 {
             Collector::collect_major(&mut gc);
@@ -1027,7 +1325,8 @@ mod test;
 #[must_use]
 pub fn has_weak_maps() -> bool {
     BOA_GC.with(|current| {
-        let gc = current.borrow();
+        let mut gc = current.gc.borrow_mut();
+        current.fast.flush_into(&mut gc);
 
         !gc.weak_maps.is_empty()
     })

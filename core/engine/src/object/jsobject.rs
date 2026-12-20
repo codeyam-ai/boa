@@ -226,6 +226,23 @@ impl JsObject {
         JsObject { inner }.upcast()
     }
 
+    /// Creates a new object directly with a pre-resolved [`Shape`] and object data.
+    #[inline]
+    pub(crate) fn from_shape_and_data<T: NativeObject>(shape: super::Shape, data: T) -> JsObject<T> {
+        let internal_methods = data.internal_methods();
+        let inner = Gc::new(VTableObject {
+            object: GcRefCell::new(Object {
+                data: ObjectData::new(data),
+                properties: PropertyMap::new(shape, super::IndexedProperties::default()),
+                extensible: true,
+                private_elements: ThinVec::new(),
+            }),
+            vtable: internal_methods,
+        });
+
+        JsObject { inner }
+    }
+
     /// Creates a new object with the provided prototype and object data.
     ///
     /// This is equivalent to calling the specification's abstract operation [`OrdinaryObjectCreate`],

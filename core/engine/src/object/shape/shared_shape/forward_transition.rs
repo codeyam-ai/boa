@@ -38,10 +38,42 @@ impl<T: Debug + Trace + Finalize> TransitionMap<T> {
 }
 
 /// The internal representation of [`ForwardTransition`].
-#[derive(Default, Debug, Trace, Finalize)]
+#[derive(Default, Debug, Finalize)]
 struct Inner {
     properties: Option<Box<TransitionMap<TransitionKey>>>,
     prototypes: Option<Box<TransitionMap<JsPrototype>>>,
+    last_prototype: Option<WeakGc<SharedShapeInner>>,
+}
+
+unsafe impl Trace for Inner {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
+    boa_gc::custom_trace!(this, mark, {
+        mark(&this.properties);
+        mark(&this.prototypes);
+        mark(&this.last_prototype);
+    });
 }
 
 /// Holds a forward reference to a previously created transition.
@@ -68,13 +100,15 @@ impl ForwardTransition {
     /// Insert a prototype transition.
     pub(super) fn insert_prototype(&self, key: JsPrototype, value: &Gc<SharedShapeInner>) {
         let mut this = self.inner.borrow_mut();
+        let weak = WeakGc::new(value);
+        this.last_prototype = Some(weak.clone());
         let prototypes = this.prototypes.get_or_insert_with(Box::default);
 
         if prototypes.get_and_increment_count() == u8::MAX {
             prototypes.map.retain(|_, v| v.is_upgradable());
         }
 
-        prototypes.map.insert(key, WeakGc::new(value));
+        prototypes.map.insert(key, weak);
     }
 
     /// Get a property transition, return [`None`] otherwise.
@@ -84,11 +118,34 @@ impl ForwardTransition {
         transitions.map.get(key).cloned()
     }
 
-    /// Get a prototype transition, return [`None`] otherwise.
-    pub(super) fn get_prototype(&self, key: &JsPrototype) -> Option<WeakGc<SharedShapeInner>> {
-        let this = self.inner.borrow();
-        let transitions = this.prototypes.as_ref()?;
-        transitions.map.get(key).cloned()
+    /// Get an upgraded prototype transition directly (checking a 1-entry MRU slot first
+    /// to avoid hashing and `WeakGc` ref-count churn on repeated allocations with the same prototype).
+    /// Returns `Some(Ok(shape))` on hit, `Some(Err(()))` if an expired weak entry needs pruning,
+    /// or `None` if no entry exists.
+    #[inline]
+    pub(super) fn get_prototype_upgraded(
+        &self,
+        key: &JsPrototype,
+    ) -> Option<Result<Gc<SharedShapeInner>, ()>> {
+        {
+            let this = self.inner.borrow();
+            if let Some(ref last) = this.last_prototype
+                && let Some(upgraded) = last.upgrade()
+                && upgraded.prototype == *key
+            {
+                return Some(Ok(upgraded));
+            }
+            let transitions = this.prototypes.as_ref()?;
+            let weak = transitions.map.get(key)?;
+            if let Some(upgraded) = weak.upgrade() {
+                let weak_clone = weak.clone();
+                drop(this);
+                let mut this_mut = self.inner.borrow_mut();
+                this_mut.last_prototype = Some(weak_clone);
+                return Some(Ok(upgraded));
+            }
+        }
+        Some(Err(()))
     }
 
     /// Prunes the [`WeakGc`]s that have been garbage collected.

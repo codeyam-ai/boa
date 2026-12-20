@@ -23,6 +23,14 @@ pub(crate) enum EnumBasedValue {
 }
 
 impl Finalize for EnumBasedValue {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     fn finalize(&self) {
         if let Some(o) = self.as_object() {
             o.finalize();
@@ -32,6 +40,32 @@ impl Finalize for EnumBasedValue {
 
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe impl Trace for EnumBasedValue {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace! {this, mark, {
         if let Some(o) = this.as_object() {
             mark(&o);
@@ -40,6 +74,16 @@ unsafe impl Trace for EnumBasedValue {
 }
 
 impl EnumBasedValue {
+    /// The `SameValueZero` answer when it follows from the int32 payloads alone.
+    #[must_use]
+    #[inline]
+    pub(crate) fn same_value_zero_by_bits(&self, other: &Self) -> Option<bool> {
+        match (self, other) {
+            (Self::Integer32(x), Self::Integer32(y)) => Some(x == y),
+            _ => None,
+        }
+    }
+
     /// The strict-equality (`===`) answer when it follows from the two
     /// values' int32 payloads alone, or `None` to compare them by kind.
     #[must_use]
@@ -244,6 +288,16 @@ impl EnumBasedValue {
     pub(crate) fn as_bigint(&self) -> Option<JsBigInt> {
         match self {
             Self::BigInt(value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns a non-cloning borrow of the boxed `[JsObject]`, if this value is an object.
+    #[must_use]
+    #[inline]
+    pub(crate) fn as_object_borrowed(&self) -> Option<&JsObject> {
+        match self {
+            Self::Object(value) => Some(value),
             _ => None,
         }
     }

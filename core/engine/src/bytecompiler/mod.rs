@@ -1061,6 +1061,16 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
     }
 
+    fn emit_push_method_by_name(&mut self, value: RegisterOperand, ident: Sym) {
+        let ic_index = self.ic.len() as u32;
+        let name_index = self.get_or_insert_name(ident);
+        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+            unreachable!("there should be a string at index")
+        };
+        self.ic.push(InlineCache::new(name.clone()));
+        self.bytecode.emit_push_method_by_name(value, ic_index.into());
+    }
+
     fn emit_set_property_by_name(
         &mut self,
         value: &Register,
@@ -2771,13 +2781,22 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         match call.function().flatten() {
             Expression::PropertyAccess(access) if kind == CallKind::Call => {
-                let this = self.register_allocator.alloc();
-                let dst = self.register_allocator.alloc();
-                self.compile_access_preserve_this(access, &this, &dst);
-                self.push_from_register(&this);
-                self.push_from_register(&dst);
-                self.register_allocator.dealloc(this);
-                self.register_allocator.dealloc(dst);
+                if let PropertyAccess::Simple(simple) = access
+                    && let PropertyAccessField::Const(ident) = simple.field()
+                {
+                    let sym = ident.sym();
+                    self.compile_expr_operand(simple.target(), |compiler, this_op| {
+                        compiler.emit_push_method_by_name(this_op, sym);
+                    });
+                } else {
+                    let this = self.register_allocator.alloc();
+                    let dst = self.register_allocator.alloc();
+                    self.compile_access_preserve_this(access, &this, &dst);
+                    self.push_from_register(&this);
+                    self.push_from_register(&dst);
+                    self.register_allocator.dealloc(this);
+                    self.register_allocator.dealloc(dst);
+                }
             }
             Expression::Optional(opt) if kind == CallKind::Call => {
                 let this = self.register_allocator.alloc();

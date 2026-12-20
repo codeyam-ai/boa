@@ -63,6 +63,7 @@ pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
             drop_in_place_fn: T::drop_in_place_fn,
             type_id: TypeId::of::<T>(),
             size: size_of::<GcBox<T>>(),
+            needs_drop: std::mem::needs_drop::<GcBox<T>>(),
         };
     }
 
@@ -83,6 +84,7 @@ pub(crate) struct VTable {
     drop_in_place_fn: DropFn,
     type_id: TypeId,
     size: usize,
+    needs_drop: bool,
 }
 
 impl VTable {
@@ -112,5 +114,10 @@ impl VTable {
 
     pub(crate) fn size(&self) -> usize {
         self.size
+    }
+
+    #[inline]
+    pub(crate) const fn needs_drop(&self) -> bool {
+        self.needs_drop
     }
 }

@@ -345,6 +345,14 @@ impl fmt::Debug for NanBoxedValue {
 }
 
 impl Finalize for NanBoxedValue {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     fn finalize(&self) {
         if let Some(o) = self.as_object() {
             o.finalize();
@@ -354,6 +362,32 @@ impl Finalize for NanBoxedValue {
 
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe impl Trace for NanBoxedValue {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace! {this, mark, {
         if let Some(o) = this.as_object() {
             mark(&o);
@@ -565,6 +599,23 @@ impl NanBoxedValue {
         bits::is_object(self.value())
     }
 
+    /// The `SameValueZero` answer when it follows from the bits alone, or `None`
+    /// when values must be compared by kind (e.g. `-0.0` vs `+0.0`, `i32` vs `f64`,
+    /// or distinct string/bigint allocations).
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn same_value_zero_by_bits(&self, other: &Self) -> Option<bool> {
+        let (x, y) = (self.value(), other.value());
+        if x == y {
+            // Identical bits are always SameValueZero (including canonical NaN == NaN).
+            return Some(true);
+        }
+        if bits::is_integer32(x) && bits::is_integer32(y) {
+            return Some(false);
+        }
+        None
+    }
+
     /// The strict-equality (`===`) answer when it follows from the bits
     /// alone, or `None` when the values must be compared by kind.
     ///
@@ -679,6 +730,19 @@ impl NanBoxedValue {
             ManuallyDrop::new(JsBigInt::from_raw(
                 self.ptr.with_addr(addr).cast::<RawBigInt>().cast_const(),
             ))
+        }
+    }
+
+    /// Returns a non-cloning borrow of the boxed [`JsObject`], if this value is an object.
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn as_object_borrowed(&self) -> Option<ManuallyDrop<JsObject>> {
+        if self.is_object() {
+            // SAFETY: `self.is_object()` guarantees the payload is a valid `JsObject` pointer
+            // kept alive for at least `&self`'s lifetime.
+            unsafe { Some(self.as_object_unchecked()) }
+        } else {
+            None
         }
     }
 

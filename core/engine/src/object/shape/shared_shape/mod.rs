@@ -140,6 +140,12 @@ impl SharedShape {
     pub fn prototype(&self) -> JsPrototype {
         self.inner.prototype.clone()
     }
+    /// Borrow the prototype of the shape without cloning its `JsObject`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn prototype_ref(&self) -> Option<&JsObject> {
+        self.inner.prototype.as_ref()
+    }
     /// Visits every `(PropertyKey, Slot)` owned by this shape in insertion order without allocating.
     #[inline]
     pub(crate) fn for_each_property(&self, mut f: impl FnMut(&PropertyKey, Slot) -> bool) {
@@ -198,12 +204,11 @@ impl SharedShape {
 
     /// Create a [`SharedShape`] change prototype transition.
     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
-        if let Some(shape) = self.forward_transitions().get_prototype(&prototype) {
-            if let Some(inner) = shape.upgrade() {
-                return Self { inner };
+        if let Some(res) = self.forward_transitions().get_prototype_upgraded(&prototype) {
+            match res {
+                Ok(inner) => return Self { inner },
+                Err(()) => self.forward_transitions().prune_prototype_transitions(),
             }
-
-            self.forward_transitions().prune_prototype_transitions();
         }
         let new_inner_shape = Inner {
             forward_transitions: ForwardTransition::default(),

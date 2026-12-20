@@ -114,6 +114,34 @@ pub use boa_macros::js_value;
 /// let value = JsValue::new(3);
 /// assert_eq!(value.to_string(&mut context), Ok(js_string!("3")));
 /// ```
+/// A non-cloning borrow of a [`JsObject`] stored inside a [`JsValue`].
+///
+/// Avoids bumping and decrementing the `Gc` reference count on hot VM paths.
+pub(crate) struct JsObjectBorrow<'a> {
+    #[cfg(not(feature = "jsvalue-enum"))]
+    inner: std::mem::ManuallyDrop<JsObject>,
+    #[cfg(feature = "jsvalue-enum")]
+    inner: &'a JsObject,
+    _marker: std::marker::PhantomData<&'a JsValue>,
+}
+
+impl std::ops::Deref for JsObjectBorrow<'_> {
+    type Target = JsObject;
+
+    #[inline(always)]
+    fn deref(&self) -> &JsObject {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            &self.inner
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            self.inner
+        }
+    }
+}
+
+/// A JavaScript value.
 #[derive(Finalize, Debug, Clone, Trace)]
 pub struct JsValue(inner::InnerValue);
 
@@ -317,6 +345,17 @@ impl JsValue {
     /// let number = JsValue::new(42);
     /// assert!(number.as_object().is_none());
     /// ```
+    /// Returns a non-cloning borrow of the inner [`JsObject`] without touching its GC ref count.
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_object_borrowed(&self) -> Option<JsObjectBorrow<'_>> {
+        self.0.as_object_borrowed().map(|inner| JsObjectBorrow {
+            inner,
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    /// Returns the object if the value is an object, otherwise `None`.
     #[inline]
     #[must_use]
     pub fn as_object(&self) -> Option<JsObject> {

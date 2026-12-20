@@ -86,6 +86,29 @@ pub struct NativeFunctionObject {
 
 // SAFETY: this traces all fields that need to be traced by the GC.
 unsafe impl Trace for NativeFunctionObject {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         mark(&this.f);
         mark(&this.realm);
@@ -140,6 +163,29 @@ enum Inner {
 // Manual implementation because deriving `Trace` triggers the `single_use_lifetimes` lint.
 // SAFETY: Only closures can contain `Trace` captures, so this implementation is safe.
 unsafe impl Trace for NativeFunction {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         if let Inner::Closure(c) = &this.inner {
             mark(c);
@@ -159,6 +205,15 @@ impl NativeFunction {
     pub fn from_fn_ptr(function: NativeFunctionPointer) -> Self {
         Self {
             inner: Inner::PointerFn(function),
+        }
+    }
+
+    /// Returns the raw function pointer if this `NativeFunction` is a plain function pointer.
+    #[inline]
+    pub(crate) const fn as_fn_ptr(&self) -> Option<NativeFunctionPointer> {
+        match self.inner {
+            Inner::PointerFn(f) => Some(f),
+            Inner::Closure(_) => None,
         }
     }
 
@@ -331,10 +386,36 @@ pub(crate) fn native_function_call(
     argument_count: usize,
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
-    let args = context
-        .vm
-        .stack
-        .calling_convention_pop_arguments(argument_count);
+    enum NativeArgs {
+        Inline(arrayvec::ArrayVec<JsValue, 8>),
+        Heap(Vec<JsValue>),
+    }
+
+    impl NativeArgs {
+        #[inline]
+        fn as_slice(&self) -> &[JsValue] {
+            match self {
+                Self::Inline(v) => v.as_slice(),
+                Self::Heap(v) => v.as_slice(),
+            }
+        }
+    }
+
+    let args = if argument_count <= 8 {
+        NativeArgs::Inline(
+            context
+                .vm
+                .stack
+                .calling_convention_pop_arguments_inline::<8>(argument_count),
+        )
+    } else {
+        NativeArgs::Heap(
+            context
+                .vm
+                .stack
+                .calling_convention_pop_arguments(argument_count),
+        )
+    };
     let _func = context.vm.stack.pop();
     let this = context.vm.stack.pop();
 
@@ -343,15 +424,17 @@ pub(crate) fn native_function_call(
     context.check_runtime_limits()?;
     let this_function_object = obj.clone();
 
-    let NativeFunctionObject {
-        f: function,
-        name,
-        constructor,
-        realm,
-    } = obj
-        .downcast_ref::<NativeFunctionObject>()
-        .expect("the object should be a native function object")
-        .clone();
+    let (function, name, constructor, mut realm) = {
+        let nf = obj
+            .downcast_ref::<NativeFunctionObject>()
+            .expect("the object should be a native function object");
+        (
+            nf.f.clone(),
+            nf.name.clone(),
+            nf.constructor,
+            nf.realm.clone(),
+        )
+    };
 
     let pc = context.vm.frame().pc;
     let native_source_info = context.native_source_info();
@@ -360,20 +443,22 @@ pub(crate) fn native_function_call(
         .shadow_stack
         .push_native(pc, name, native_source_info);
 
-    let mut realm = realm.unwrap_or_else(|| context.realm().clone());
-
-    context.swap_realm(&mut realm);
+    if let Some(ref mut realm) = realm {
+        context.swap_realm(realm);
+    }
     context.vm.native_active_function = Some(this_function_object);
 
     let result = if constructor.is_some() {
-        function.call(&JsValue::undefined(), &args, context)
+        function.call(&JsValue::undefined(), args.as_slice(), context)
     } else {
-        function.call(&this, &args, context)
+        function.call(&this, args.as_slice(), context)
     }
     .map_err(|err| err.inject_realm(context.realm().clone()));
 
     context.vm.native_active_function = None;
-    context.swap_realm(&mut realm);
+    if let Some(ref mut realm) = realm {
+        context.swap_realm(realm);
+    }
 
     context.vm.shadow_stack.pop();
 

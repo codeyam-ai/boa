@@ -218,7 +218,17 @@ impl JsValue {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-samevaluezero
     #[must_use]
+    #[inline]
     pub fn same_value_zero(x: &Self, y: &Self) -> bool {
+        if let Some(eq) = x.0.same_value_zero_by_bits(&y.0) {
+            return eq;
+        }
+        Self::same_value_zero_slow(x, y)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn same_value_zero_slow(x: &Self, y: &Self) -> bool {
         if x.get_type() != y.get_type() {
             return false;
         }

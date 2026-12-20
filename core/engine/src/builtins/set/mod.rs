@@ -289,23 +289,25 @@ impl Set {
     pub(crate) fn add(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Let S be the this value.
         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
-        let set = this
-            .as_object()
-            .and_then(|o| o.downcast::<OrderedSet>().ok())
-            .ok_or_else(|| {
+        let obj = this.as_object().ok_or_else(|| {
+            js_error!(TypeError: "method `Set.prototype.add` called on incompatible receiver")
+        })?;
+        {
+            let mut set = obj.downcast_mut::<OrderedSet>().ok_or_else(|| {
                 js_error!(TypeError: "method `Set.prototype.add` called on incompatible receiver")
             })?;
 
-        // 3. Set value to CanonicalizeKeyedCollectionKey(value).
-        let value = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
+            // 3. Set value to CanonicalizeKeyedCollectionKey(value).
+            let value = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
 
-        // 4. For each element e of S.[[SetData]], do
-        //   a. If e is not empty and SameValueZero(e, value) is true, then
-        //     i. Return S.
-        // 5. Append value to S.[[SetData]].
-        set.borrow_mut().data_mut().add(value.clone());
+            // 4. For each element e of S.[[SetData]], do
+            //   a. If e is not empty and SameValueZero(e, value) is true, then
+            //     i. Return S.
+            // 5. Append value to S.[[SetData]].
+            set.add(value);
+        }
 
-        Ok(this.clone())
+        Ok(obj.into())
         // 6. Return S.
     }
 
@@ -504,6 +506,7 @@ impl Set {
                     if let Some(k) = set.get_index(index) {
                         k.clone()
                     } else {
+                        index += 1;
                         continue;
                     }
                 } else {
@@ -529,14 +532,12 @@ impl Set {
     pub(crate) fn has(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Let M be the this value.
         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
-        let this = this
-            .as_object()
-            .and_then(|o| o.downcast::<OrderedSet>().ok())
-            .ok_or_else(|| {
-                js_error!(
-                    TypeError: "method `Set.prototype.has` called on incompatible receiver"
-                )
-            })?;
+        let obj = this.as_object().ok_or_else(|| {
+            js_error!(TypeError: "method `Set.prototype.has` called on incompatible receiver")
+        })?;
+        let set = obj.downcast_ref::<OrderedSet>().ok_or_else(|| {
+            js_error!(TypeError: "method `Set.prototype.has` called on incompatible receiver")
+        })?;
 
         // 3. Set value to CanonicalizeKeyedCollectionKey(key).
         let value = args.get_or_undefined(0);
@@ -545,7 +546,7 @@ impl Set {
         // 4. For each element e of S.[[SetData]], do
         //    a. If e is not empty and SameValue(e, value) is true, return true.
         // 5. Return false.
-        Ok(this.borrow().data().contains(&value).into())
+        Ok(set.contains(&value).into())
     }
 
     /// `Set.prototype.values( )`
@@ -606,6 +607,7 @@ impl Set {
 
         // 4. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if this.borrow().data().len() <= other_rec.size {
+            let _lock = SetLock::new(&this);
             // a. Let thisSize be the number of elements in O.[[SetData]].
             let mut this_size = this.borrow().data().full_len();
             // b. Let index be 0.
@@ -693,6 +695,7 @@ impl Set {
         }
 
         // 5. Let thisSize be the number of elements in O.[[SetData]].
+        let _lock = SetLock::new(&this);
         let mut this_size = this.borrow().data().full_len();
         // 6. Let index be 0.
         let mut index = 0;
@@ -938,6 +941,7 @@ impl Set {
 
         // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if this.borrow().data().len() <= other_rec.size {
+            let _lock = SetLock::new(&this);
             // a. Let thisSize be the number of elements in O.[[SetData]].
             let mut this_size = this.borrow().data().full_len();
             // b. Let index be 0.
@@ -1039,8 +1043,10 @@ impl Set {
 
         // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if result_set.len() <= other_rec.size {
+            // Lock `result_set` so O(1) tombstone deletions preserve indices across the loop.
+            result_set.lock();
             // a. Let thisSize be the number of elements in O.[[SetData]].
-            let this_size = this.borrow().data().full_len();
+            let this_size = result_set.full_len();
             // b. Let index be 0.
             let mut index = 0;
 
@@ -1060,16 +1066,13 @@ impl Set {
                     if in_other {
                         // a. Set resultSetData[index] to empty.
                         result_set.delete(&e);
-
-                        // No need to increment the index, after deletion we're
-                        // in the correct next position.
-                        continue;
                     }
                 }
 
                 // iii. Set index to index + 1.
                 index += 1;
             }
+            result_set.unlock();
         }
         // 6. Else,
         else {

@@ -34,7 +34,15 @@ unsafe impl<T: ?Sized + Trace> Trace for HostDefined<T> {
     });
 }
 
-impl<T: ?Sized + Finalize> Finalize for HostDefined<T> {}
+impl<T: ?Sized + Finalize> Finalize for HostDefined<T> {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+}
 
 impl HostDefined<dyn Any> {
     /// Insert a type into the [`HostDefined`].

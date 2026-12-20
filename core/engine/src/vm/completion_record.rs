@@ -20,6 +20,29 @@ pub(crate) enum CompletionRecord {
 // SAFETY: this matches all possible variants and traces
 // their inner contents, which makes this safe.
 unsafe impl Trace for CompletionRecord {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
     custom_trace!(this, mark, {
         match this {
             Self::Normal(v) => mark(v),

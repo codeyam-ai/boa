@@ -1181,9 +1181,24 @@ where
     // The corresponding object must be an intrinsic that is intended to be used
     // as the [[Prototype]] value of an object.
     // 2. Let proto be ? Get(constructor, "prototype").
-    let realm = if let Some(constructor) = constructor.as_object() {
+    let realm = if let Some(constructor) = constructor.as_object_borrowed() {
+        // Fast path: ordinary constructor with an own data `prototype` property.
+        if std::ptr::fn_addr_eq(
+            constructor.vtable().__get__,
+            ORDINARY_INTERNAL_METHODS.__get__,
+        ) {
+            let key = PropertyKey::from(PROTOTYPE);
+            let borrowed = constructor.borrow();
+            if let Some(slot) = borrowed.shape().lookup(&key)
+                && !slot.attributes.is_accessor_descriptor()
+                && let Some(proto) =
+                    borrowed.properties().storage[slot.index as usize].as_object()
+            {
+                return Ok(proto);
+            }
+        }
         if let Some(proto) = constructor.get(PROTOTYPE, context)?.as_object() {
-            return Ok(proto.clone());
+            return Ok(proto);
         }
         // 3. If Type(proto) is not Object, then
         // a. Let realm be ? GetFunctionRealm(constructor).

@@ -2259,8 +2259,19 @@ generate_opcodes! {
     Reserved51 => Reserved,
     /// Reserved [`Opcode`].
     Reserved52 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved53 => Reserved,
+    /// Look up a method property by name on `value` and push `this` (`value`)
+    /// followed by the property value onto the stack for a method call.
+    ///
+    /// - Operands:
+    ///   - ic_index: `IndexOperand`
+    /// - Registers:
+    ///   - Input: value
+    /// - Stack:
+    ///   - Output: this, method
+    PushMethodByName {
+        value: RegisterOperand,
+        ic_index: IndexOperand
+    },
     /// Reserved [`Opcode`].
     /// `AddDisposableResource(scope, value, async-dispose)` for an `await using` binding.
     ///
