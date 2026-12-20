@@ -248,8 +248,9 @@ impl Json {
         let has_reviver = args.get_or_undefined(1).is_callable();
 
         // Fast path: direct single-pass recursive-descent parser when no reviver is passed.
-        if !has_reviver && let Some(result) = fast::parse_fast(&raw_js_string, context) {
-            return result;
+        // On syntax error, fall through to `serde_json` so error messages stay identical.
+        if !has_reviver && let Some(Ok(val)) = fast::parse_fast(&raw_js_string, context) {
+            return Ok(val);
         }
 
         let json_string = raw_js_string
