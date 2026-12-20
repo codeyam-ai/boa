@@ -908,6 +908,101 @@ impl Context {
         codeblock: &CodeBlock,
         configurable_globals: bool,
     ) -> JsResult<()> {
+        let global_object = self.realm().global_object().clone();
+        let ordinary_extensible_global = {
+            let vtable = global_object.vtable();
+            std::ptr::fn_addr_eq(
+                vtable.__get_own_property__,
+                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get_own_property__,
+            ) && std::ptr::fn_addr_eq(
+                vtable.__define_own_property__,
+                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__define_own_property__,
+            ) && std::ptr::fn_addr_eq(
+                vtable.__is_extensible__,
+                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__is_extensible__,
+            ) && global_object.borrow().extensible
+        };
+
+        if ordinary_extensible_global {
+            // Fast validation in a single borrow of `global_object`.
+            {
+                let borrowed = global_object.borrow();
+                let shape = borrowed.shape();
+                for fun in codeblock.global_fns.iter().rev() {
+                    let name = codeblock.constant_string(fun.name_index as usize);
+                    let key = PropertyKey::from(name);
+                    if let Some(slot) = shape.lookup(&key) {
+                        use crate::object::shape::slot::SlotAttributes;
+                        let ok = slot.attributes.contains(SlotAttributes::CONFIGURABLE)
+                            || (!slot.attributes.is_accessor_descriptor()
+                                && slot.attributes.contains(SlotAttributes::WRITABLE)
+                                && slot.attributes.contains(SlotAttributes::ENUMERABLE));
+                        if !ok {
+                            return Err(js_error!(TypeError: "cannot declare global function"));
+                        }
+                    }
+                }
+            }
+
+            if codeblock.global_fns.len() > 16 {
+                let mut borrowed = global_object.borrow_mut();
+                if let Some(unique) = borrowed.shape().as_unique() {
+                    unique.reserve_properties(codeblock.global_fns.len());
+                }
+                borrowed
+                    .properties_mut()
+                    .storage
+                    .reserve(codeblock.global_fns.len());
+            }
+
+            let closure_envs = self.vm.frame().environments.snapshot_for_closure();
+            let script_or_module = self.get_active_script_or_module();
+            for fun in &codeblock.global_fns {
+                let function = crate::vm::create_function_object_fast_with_env(
+                    codeblock.constant_function(fun.function_index as usize),
+                    closure_envs.clone(),
+                    script_or_module.clone(),
+                    self,
+                );
+                let name = codeblock.constant_string(fun.name_index as usize);
+                let key = PropertyKey::from(name.clone());
+                let inserted_fast = {
+                    let mut borrowed = global_object.borrow_mut();
+                    if borrowed.shape().lookup(&key).is_none() {
+                        let attrs = Attribute::WRITABLE
+                            | Attribute::ENUMERABLE
+                            | if configurable_globals {
+                                Attribute::CONFIGURABLE
+                            } else {
+                                Attribute::empty()
+                            };
+                        borrowed.insert(
+                            key,
+                            PropertyDescriptor::builder()
+                                .value(function.clone())
+                                .writable(attrs.writable())
+                                .enumerable(attrs.enumerable())
+                                .configurable(attrs.configurable())
+                                .build(),
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !inserted_fast {
+                    self.create_global_function_binding(name, function, configurable_globals)?;
+                }
+            }
+
+            for global_declared_var in &codeblock.global_vars {
+                let name = codeblock.constant_string(*global_declared_var as usize);
+                self.create_global_var_binding(name, configurable_globals)?;
+            }
+
+            return Ok(());
+        }
+
         // 8. For each element d of varDeclarations, in reverse List order, do
         //    a. If d is not either a VariableDeclaration, a ForBinding, or a BindingIdentifier, then
         //       i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.

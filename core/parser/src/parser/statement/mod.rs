@@ -301,6 +301,20 @@ where
         let mut end_position = None;
 
         loop {
+            if !strict && !cursor.strict() && !self.allow_yield.0 && !self.allow_await.0 {
+                while let Some(func_decl) = cursor.try_prescan_simple_function_decl(interner) {
+                    if directive_prologues {
+                        directive_prologues = false;
+                        directives_stack.clear();
+                    }
+                    linear_pos_end = func_decl.linear_span().end();
+                    end_position = Some(func_decl.body().span().end());
+                    items.push(ast::StatementListItem::Declaration(Box::new(
+                        ast::Declaration::FunctionDeclaration(func_decl),
+                    )));
+                }
+            }
+
             let peek_token = cursor.peek(0, interner)?;
             if let Some(peek_token) = peek_token {
                 linear_pos_end = peek_token.linear_span().end();

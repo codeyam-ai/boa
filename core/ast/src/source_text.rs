@@ -40,6 +40,19 @@ impl SourceText {
         self.source_text.pop();
     }
 
+    /// Push a single BMP UTF-16 code unit directly.
+    #[inline]
+    pub fn push_u16(&mut self, cu: u16) {
+        self.source_text.push(cu);
+    }
+
+    /// Bulk-append a slice of ASCII bytes as UTF-16 code units in a single reserve+copy.
+    #[inline]
+    pub fn extend_from_ascii(&mut self, bytes: &[u8]) {
+        self.source_text.reserve(bytes.len());
+        self.source_text.extend(bytes.iter().map(|&b| u16::from(b)));
+    }
+
     /// Collect code point.
     ///
     /// # Panics
@@ -47,8 +60,9 @@ impl SourceText {
     /// On invalid code point.
     #[inline]
     pub fn collect_code_point(&mut self, cp: u32) {
-        if let Ok(cu) = cp.try_into() {
-            self.push(cu);
+        if cp < 0x10000 {
+            #[allow(clippy::cast_possible_truncation)]
+            self.push(cp as u16);
             return;
         }
         let cp = cp - 0x10000;

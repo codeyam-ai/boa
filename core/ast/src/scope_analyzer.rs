@@ -17,9 +17,9 @@ use crate::{
         FunctionExpression, GeneratorDeclaration, GeneratorExpression,
     },
     operations::{
-        ContainsSymbol, LexicallyScopedDeclaration, VarScopedDeclaration, bound_names, contains,
+        ContainsSymbol, LexicallyScopedDeclaration, VarScopedDeclarationRef, bound_names, contains,
         lexically_declared_names, lexically_scoped_declarations, var_declared_names,
-        var_scoped_declarations,
+        var_scoped_declarations_ref,
     },
     property::PropertyName,
     scope::{FunctionScopes, IdentifierReference, Scope},
@@ -30,7 +30,7 @@ use crate::{
     visitor::{NodeRef, NodeRefMut, VisitorMut},
 };
 use boa_interner::{Interner, Sym};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::ControlFlow;
 
 /// Collect bindings and fill the scopes with them.
@@ -52,6 +52,7 @@ where
         eval,
         in_arrow: false,
         scope: scope.clone(),
+        last_escaped_scope: None,
         interner,
     };
     match visitor.visit(node) {
@@ -270,6 +271,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
         &mut self,
         node: &'ast mut FunctionDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
+        if node.body.is_lazy() {
+            return ControlFlow::Continue(());
+        }
         self.visit_function_like(
             &mut node.parameters,
             &mut node.body,
@@ -578,6 +582,7 @@ struct BindingCollectorVisitor<'interner> {
     strict: bool,
     eval: bool,
     scope: Scope,
+    last_escaped_scope: Option<Scope>,
     in_arrow: bool,
     interner: &'interner Interner,
 }
@@ -600,6 +605,28 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         &mut self,
         node: &'ast mut FunctionDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
+        if node.body.is_lazy() {
+            // A pre-scanned lazy function body may reference variables from any enclosing
+            // scope, so mark enclosing scopes escaped once per enclosing scope so their
+            // bindings stay heap-allocated when the function is compiled on first call.
+            if !self
+                .last_escaped_scope
+                .as_ref()
+                .is_some_and(|prev| prev == &self.scope)
+            {
+                let mut cur = Some(self.scope.clone());
+                while let Some(sc) = cur {
+                    if sc.is_global() {
+                        break;
+                    }
+                    sc.escape_all_bindings();
+                    cur = sc.outer().cloned();
+                }
+                self.last_escaped_scope = Some(self.scope.clone());
+            }
+            node.scopes.function_scope = self.scope.clone();
+            return ControlFlow::Continue(());
+        }
         let strict = node.body.strict();
         self.visit_function_like(
             &mut node.body,
@@ -1271,6 +1298,9 @@ impl<'ast> VisitorMut<'ast> for ScopeIndexVisitor {
         &mut self,
         node: &'ast mut FunctionDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
+        if node.body.is_lazy() {
+            return ControlFlow::Continue(());
+        }
         let contains_direct_eval = node.contains_direct_eval();
         self.visit_function_like(
             &mut node.body,
@@ -1899,6 +1929,41 @@ fn function_declaration_instantiation(
         requires_function_scope: false,
     };
 
+    // Fast path for zero-parameter functions whose top-level statements contain no
+    // `var`, lexical, or nested function declarations (avoids 4 full-AST walks and
+    // temporary Vec/HashSet allocations per function).
+    if formals.as_ref().is_empty()
+        && body.statements().iter().all(|item| {
+            matches!(
+                item,
+                StatementListItem::Statement(stmt)
+                    if matches!(
+                        stmt.as_ref(),
+                        crate::Statement::Expression(_)
+                            | crate::Statement::Return(_)
+                            | crate::Statement::Empty
+                            | crate::Statement::Throw(_)
+                    )
+            )
+        })
+    {
+        if !arrow {
+            let arguments = Sym::ARGUMENTS.to_js_string(interner);
+            if strict {
+                scopes
+                    .function_scope
+                    .create_immutable_binding(arguments, false);
+            } else {
+                drop(
+                    scopes
+                        .function_scope
+                        .create_mutable_binding(arguments, false),
+                );
+            }
+        }
+        return scopes;
+    }
+
     // 1. Let calleeContext be the running execution context.
     // 2. Let code be func.[[ECMAScriptCode]].
     // 3. Let strict be func.[[Strict]].
@@ -1917,13 +1982,14 @@ fn function_declaration_instantiation(
     let var_names = var_declared_names(body);
 
     // 10. Let varDeclarations be the VarScopedDeclarations of code.
-    let var_declarations = var_scoped_declarations(body);
+    let var_declarations = var_scoped_declarations_ref(body);
 
     // 11. Let lexicalNames be the LexicallyDeclaredNames of code.
     let lexical_names = lexically_declared_names(body);
 
     // 12. Let functionNames be a new empty List.
     let mut function_names = Vec::new();
+    let mut function_names_set = FxHashSet::default();
 
     // 13. Let functionsToInitialize be a new empty List.
     // let mut functions_to_initialize = Vec::new();
@@ -1934,15 +2000,15 @@ fn function_declaration_instantiation(
         // a.i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.
         // a.ii. Let fn be the sole element of the BoundNames of d.
         let name = match declaration {
-            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::VariableDeclaration(_) => continue,
+            VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::VariableDeclaration(_) => continue,
         };
 
         // a.iii. If functionNames does not contain fn, then
-        if !function_names.contains(&name.sym()) {
+        if function_names_set.insert(name.sym()) {
             // 1. Insert fn as the first element of functionNames.
             function_names.push(name.sym());
         }
@@ -1966,7 +2032,7 @@ fn function_declaration_instantiation(
     // 18. Else if hasParameterExpressions is false, then
     else if !has_parameter_expressions {
         //a. If functionNames contains "arguments" or lexicalNames contains "arguments", then
-        if function_names.contains(&arguments) || lexical_names.contains(&arguments) {
+        if function_names_set.contains(&arguments) || lexical_names.contains(&arguments) {
             // i. Set argumentsObjectNeeded to false.
             arguments_object_needed = false;
         }
@@ -2218,14 +2284,13 @@ fn module_instantiation(module: &Module, env: &Scope, interner: &Interner) {
         let local_name = entry.local_name().to_js_string(interner);
         env.create_immutable_binding(local_name, true);
     }
-    let var_declarations = var_scoped_declarations(module);
-    let mut declared_var_names = Vec::new();
+    let var_declarations = var_scoped_declarations_ref(module);
+    let mut declared_var_names: FxHashSet<Sym> = FxHashSet::default();
     for var in var_declarations {
-        for name in var.bound_names() {
-            let name = name.to_js_string(interner);
-            if !declared_var_names.contains(&name) {
-                drop(env.create_mutable_binding(name.clone(), false));
-                declared_var_names.push(name);
+        for sym in var.bound_names() {
+            if declared_var_names.insert(sym) {
+                let name = sym.to_js_string(interner);
+                drop(env.create_mutable_binding(name, false));
             }
         }
     }
@@ -2317,7 +2382,7 @@ pub(crate) fn eval_declaration_instantiation_scope(
     let mut result = EvalDeclarationBindings::default();
 
     // 2. Let varDeclarations be the VarScopedDeclarations of body.
-    let var_declarations = var_scoped_declarations(body);
+    let var_declarations = var_scoped_declarations_ref(body);
 
     // 3. If strict is false, then
     if !strict {
@@ -2391,7 +2456,7 @@ pub(crate) fn eval_declaration_instantiation_scope(
     let mut functions_to_initialize = Vec::new();
 
     // 9. Let declaredFunctionNames be a new empty List.
-    let mut declared_function_names = Vec::new();
+    let mut declared_function_names = FxHashSet::default();
 
     // 10. For each element d of varDeclarations, in reverse List order, do
     for declaration in var_declarations.iter().rev() {
@@ -2399,21 +2464,19 @@ pub(crate) fn eval_declaration_instantiation_scope(
         // a.i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.
         // a.ii. NOTE: If there are multiple function declarations for the same name, the last declaration is used.
         // a.iii. Let fn be the sole element of the BoundNames of d.
-        let name = match &declaration {
-            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::VariableDeclaration(_) => continue,
+        let name = match declaration {
+            VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::VariableDeclaration(_) => continue,
         };
         // a.iv. If declaredFunctionNames does not contain fn, then
-        if !declared_function_names.contains(&name.sym()) {
+        if declared_function_names.insert(name.sym()) {
             // 1. If varEnv is a Global Environment Record, then
             // 2. Append fn to declaredFunctionNames.
-            declared_function_names.push(name.sym());
-
             // 3. Insert d as the first element of functionsToInitialize.
-            functions_to_initialize.push(declaration.clone());
+            functions_to_initialize.push(*declaration);
         }
     }
 
@@ -2448,21 +2511,22 @@ pub(crate) fn eval_declaration_instantiation_scope(
 
     // 12. Let declaredVarNames be a new empty List.
     let mut declared_var_names = Vec::new();
+    let mut declared_var_names_set = FxHashSet::default();
 
     // 13. For each element d of varDeclarations, do
     for declaration in var_declarations {
         // a. If d is either a VariableDeclaration, a ForBinding, or a BindingIdentifier, then
-        let VarScopedDeclaration::VariableDeclaration(declaration) = declaration else {
+        let VarScopedDeclarationRef::VariableDeclaration(declaration) = declaration else {
             continue;
         };
 
         // a.i. For each String vn of the BoundNames of d, do
-        for name in bound_names(&declaration) {
+        for name in bound_names(declaration) {
             // 1. If declaredFunctionNames does not contain vn, then
             if !declared_function_names.contains(&name) {
                 // a. If varEnv is a Global Environment Record, then
                 // b. If declaredVarNames does not contain vn, then
-                if !declared_var_names.contains(&name) {
+                if declared_var_names_set.insert(name) {
                     // i. Append vn to declaredVarNames.
                     declared_var_names.push(name);
                 }
@@ -2512,21 +2576,19 @@ pub(crate) fn eval_declaration_instantiation_scope(
     }
 
     // 17. For each Parse Node f of functionsToInitialize, do
-    for function in functions_to_initialize {
-        // a. Let fn be the sole element of the BoundNames of f.
-        let name = match &function {
-            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::VariableDeclaration(_) => {
-                continue;
-            }
-        };
+    if !var_env.is_global() {
+        for function in functions_to_initialize {
+            // a. Let fn be the sole element of the BoundNames of f.
+            let name = match function {
+                VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::VariableDeclaration(_) => {
+                    continue;
+                }
+            };
 
-        // c. If varEnv is a Global Environment Record, then
-        // d. Else,
-        if !var_env.is_global() {
             // b. Let fo be InstantiateFunctionObject of f with arguments lexEnv and privateEnv.
             let n = name.to_js_string(interner);
 
@@ -2556,10 +2618,8 @@ pub(crate) fn eval_declaration_instantiation_scope(
     }
 
     // 18. For each String vn of declaredVarNames, do
-    for name in declared_var_names {
-        // a. If varEnv is a Global Environment Record, then
-        // b. Else,
-        if !var_env.is_global() {
+    if !var_env.is_global() {
+        for name in declared_var_names {
             let name = name.to_js_string(interner);
 
             // i. Let bindingExists be ! varEnv.HasBinding(vn).

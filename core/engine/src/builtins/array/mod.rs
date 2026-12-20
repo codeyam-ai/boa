@@ -451,21 +451,22 @@ impl Array {
     /// Returns `true` if `%Array.prototype%` and `%Object.prototype%` form a clean chain
     /// with no indexed properties (so appending at `len` cannot hit prototype setters).
     #[inline]
-    fn array_proto_chain_has_no_indices(context: &Context) -> bool {
-        let array_proto = context.intrinsics().constructors().array().prototype();
-        let object_proto = context.intrinsics().constructors().object().prototype();
+    pub(crate) fn array_proto_chain_has_no_indices(context: &Context) -> bool {
+        let array_proto = context.intrinsics().constructors().array().prototype_ref();
+        let object_proto = context.intrinsics().constructors().object().prototype_ref();
         let ap = array_proto.borrow();
         if !ap.properties().indexed_properties.is_empty() {
             return false;
         }
-        let Some(ap_proto) = ap.prototype() else {
-            return false;
-        };
-        if !JsObject::equals(&ap_proto, &object_proto) {
+        let matches_object_proto = ap
+            .shape()
+            .with_prototype(|proto| proto.is_some_and(|p| JsObject::equals(p, object_proto)));
+        if !matches_object_proto {
             return false;
         }
         let op = object_proto.borrow();
-        op.properties().indexed_properties.is_empty() && op.prototype().is_none()
+        op.properties().indexed_properties.is_empty()
+            && op.shape().with_prototype(|proto| proto.is_none())
     }
 
     /// Returns the dense element length if `o` is a standard `Array` with contiguous
@@ -678,6 +679,60 @@ impl Array {
 
             // 8. Let len be ? LengthOfArrayLike(arrayLike).
             let len = array_like.length_of_array_like(context)?;
+
+            // Fast path: default `%Array%` constructor (or non-constructor) with a simple
+            // ordinary `mapfn` and dense array-like length — reuse one inline VM `CallFrame`
+            // and build dense `IndexedProperties` directly without per-element host re-entry.
+            let is_default_array = this.as_constructor().is_none_or(|c| {
+                JsObject::equals(
+                    &c,
+                    &context.intrinsics().constructors().array().constructor(),
+                )
+            });
+            if is_default_array
+                && let Some(ref mapfn) = mapping
+                && let Ok(len_u32) = u32::try_from(len)
+                && Self::array_proto_chain_has_no_indices(context)
+                && let Some(runner) =
+                    crate::vm::OrdinaryCallbackRunner::try_new(mapfn, this_arg, 2, None, context)?
+            {
+                let mut out = IndexedProperties::DenseI32(ThinVec::with_capacity(len_u32 as usize));
+                let array_like_is_plain_empty_indexed = array_like
+                    .is::<crate::builtins::OrdinaryObject>()
+                    && array_like
+                        .borrow()
+                        .properties()
+                        .indexed_properties
+                        .is_empty()
+                    && array_like.prototype().is_some_and(|p| {
+                        JsObject::equals(
+                            &p,
+                            &context.intrinsics().constructors().object().prototype(),
+                        )
+                    });
+                let loop_res: JsResult<()> = (|| {
+                    for k in 0..len {
+                        let k_value = if array_like_is_plain_empty_indexed
+                            && array_like
+                                .borrow()
+                                .properties()
+                                .indexed_properties
+                                .is_empty()
+                        {
+                            JsValue::undefined()
+                        } else {
+                            array_like.get(k, context)?
+                        };
+                        let mapped_value = runner.call_2(k_value, k.into(), context)?;
+                        let pushed = out.push_dense(&mapped_value);
+                        debug_assert!(pushed);
+                    }
+                    Ok(())
+                })();
+                runner.finish(context);
+                loop_res?;
+                return Ok(Self::create_dense_array(out, len_u32 as usize, context).into());
+            }
 
             // 9. If IsConstructor(C) is true, then
             //     a. Let A be ? Construct(C, « 𝔽(len) »).
@@ -1097,6 +1152,30 @@ impl Array {
         // Fast path for dense arrays: read elements directly from contiguous storage,
         // falling back to `try_get` on any index where the callback shrank or sparsified `o`.
         if o.is_array() && u32::try_from(len).is_ok() {
+            if let Some(runner) = crate::vm::OrdinaryCallbackRunner::try_new(
+                &callback,
+                this_arg,
+                3,
+                Some(o_val.clone()),
+                context,
+            )? {
+                let loop_res: JsResult<()> = (|| {
+                    for k in 0..len {
+                        let dense = o.borrow().properties().get_dense_property(k as u32);
+                        let k_value = match dense {
+                            Some(v) => Some(v),
+                            None => o.try_get(k, context)?,
+                        };
+                        if let Some(k_value) = k_value {
+                            runner.call_3_const_last(k_value, k.into(), context)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                runner.finish(context);
+                loop_res?;
+                return Ok(JsValue::undefined());
+            }
             for k in 0..len {
                 let dense = o.borrow().properties().get_dense_property(k as u32);
                 let k_value = match dense {
@@ -1725,21 +1804,94 @@ impl Array {
             let mut out = IndexedProperties::DenseI32(ThinVec::with_capacity(len as usize));
             let mut bailout_index = None;
 
-            for k in 0..len {
-                let dense = o.borrow().properties().get_dense_property(k as u32);
-                let k_value = match dense {
-                    Some(v) => Some(v),
-                    None => o.try_get(k, context)?,
-                };
-                if let Some(k_value) = k_value {
-                    let mapped_value =
-                        callback.call(this_arg, &[k_value, k.into(), o_val.clone()], context)?;
-                    let pushed = out.push_dense(&mapped_value);
-                    debug_assert!(pushed);
-                } else {
-                    // Callback deleted element `k`, creating a hole in the result array.
-                    bailout_index = Some(k);
-                    break;
+            if let Some(runner) = crate::vm::OrdinaryCallbackRunner::try_new(
+                &callback,
+                this_arg,
+                3,
+                Some(o_val.clone()),
+                context,
+            )? {
+                let loop_res: JsResult<()> = (|| {
+                    let mut k = 0u64;
+                    let mut chunk = [0i32; 256];
+                    while k < len {
+                        // Batch-copy up to 256 DenseI32 elements into a stack buffer (1 borrow
+                        // per 256 elements) whenever the callback stays on the pure-leaf path.
+                        let chunk_len = if runner.is_pure_leaf() && k <= i32::MAX as u64 {
+                            let borrowed = o.borrow();
+                            if let IndexedProperties::DenseI32(ref elems) =
+                                borrowed.properties().indexed_properties
+                                && (k as usize) < elems.len()
+                            {
+                                let n = (elems.len() - k as usize)
+                                    .min((len - k) as usize)
+                                    .min(chunk.len());
+                                chunk[..n].copy_from_slice(&elems[k as usize..k as usize + n]);
+                                n
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+
+                        if chunk_len > 0 {
+                            for &elem in &chunk[..chunk_len] {
+                                let mapped_value = runner.call_3_const_last(
+                                    JsValue::new(elem),
+                                    JsValue::new(k as i32),
+                                    context,
+                                )?;
+                                let pushed = out.push_dense(&mapped_value);
+                                debug_assert!(pushed);
+                                k += 1;
+                                if !runner.is_pure_leaf() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
+                        let dense = o.borrow().properties().get_dense_property(k as u32);
+                        let k_value = match dense {
+                            Some(v) => Some(v),
+                            None => o.try_get(k, context)?,
+                        };
+                        if let Some(k_value) = k_value {
+                            let mapped_value =
+                                runner.call_3_const_last(k_value, k.into(), context)?;
+                            let pushed = out.push_dense(&mapped_value);
+                            debug_assert!(pushed);
+                        } else {
+                            bailout_index = Some(k);
+                            break;
+                        }
+                        k += 1;
+                    }
+                    Ok(())
+                })();
+                runner.finish(context);
+                loop_res?;
+            } else {
+                for k in 0..len {
+                    let dense = o.borrow().properties().get_dense_property(k as u32);
+                    let k_value = match dense {
+                        Some(v) => Some(v),
+                        None => o.try_get(k, context)?,
+                    };
+                    if let Some(k_value) = k_value {
+                        let mapped_value = callback.call(
+                            this_arg,
+                            &[k_value, k.into(), o_val.clone()],
+                            context,
+                        )?;
+                        let pushed = out.push_dense(&mapped_value);
+                        debug_assert!(pushed);
+                    } else {
+                        // Callback deleted element `k`, creating a hole in the result array.
+                        bailout_index = Some(k);
+                        break;
+                    }
                 }
             }
 
@@ -2924,24 +3076,98 @@ impl Array {
             && Self::dense_array_len(&o, context).is_some_and(|d| u64::from(d) == length)
         {
             let o_val = JsValue::new(o.clone());
-            let mut out = IndexedProperties::DenseI32(ThinVec::new());
-            for idx in 0..length {
-                let dense = o.borrow().properties().get_dense_property(idx as u32);
-                let element = match dense {
-                    Some(v) => Some(v),
-                    None => o.try_get(idx, context)?,
-                };
-                if let Some(element) = element {
-                    let selected = callback
-                        .call(
-                            this_arg,
-                            &[element.clone(), JsValue::new(idx), o_val.clone()],
-                            context,
-                        )?
-                        .to_boolean();
-                    if selected {
-                        let pushed = out.push_dense(&element);
-                        debug_assert!(pushed);
+            let mut out = IndexedProperties::DenseI32(ThinVec::with_capacity(
+                (length as usize / 2).min(65_536),
+            ));
+            if let Some(runner) = crate::vm::OrdinaryCallbackRunner::try_new(
+                &callback,
+                this_arg,
+                3,
+                Some(o_val.clone()),
+                context,
+            )? {
+                let loop_res: JsResult<()> = (|| {
+                    let mut idx = 0u64;
+                    let mut chunk = [0i32; 256];
+                    while idx < length {
+                        let chunk_len = if runner.is_pure_leaf() && idx <= i32::MAX as u64 {
+                            let borrowed = o.borrow();
+                            if let IndexedProperties::DenseI32(ref elems) =
+                                borrowed.properties().indexed_properties
+                                && (idx as usize) < elems.len()
+                            {
+                                let n = (elems.len() - idx as usize)
+                                    .min((length - idx) as usize)
+                                    .min(chunk.len());
+                                chunk[..n].copy_from_slice(&elems[idx as usize..idx as usize + n]);
+                                n
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+
+                        if chunk_len > 0 {
+                            for &elem in &chunk[..chunk_len] {
+                                let selected = runner
+                                    .call_3_const_last(
+                                        JsValue::new(elem),
+                                        JsValue::new(idx as i32),
+                                        context,
+                                    )?
+                                    .to_boolean();
+                                if selected {
+                                    let pushed = out.push_dense(&JsValue::new(elem));
+                                    debug_assert!(pushed);
+                                }
+                                idx += 1;
+                                if !runner.is_pure_leaf() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
+                        let dense = o.borrow().properties().get_dense_property(idx as u32);
+                        let element = match dense {
+                            Some(v) => Some(v),
+                            None => o.try_get(idx, context)?,
+                        };
+                        if let Some(element) = element {
+                            let selected = runner
+                                .call_3_const_last(element.clone(), JsValue::new(idx), context)?
+                                .to_boolean();
+                            if selected {
+                                let pushed = out.push_dense(&element);
+                                debug_assert!(pushed);
+                            }
+                        }
+                        idx += 1;
+                    }
+                    Ok(())
+                })();
+                runner.finish(context);
+                loop_res?;
+            } else {
+                for idx in 0..length {
+                    let dense = o.borrow().properties().get_dense_property(idx as u32);
+                    let element = match dense {
+                        Some(v) => Some(v),
+                        None => o.try_get(idx, context)?,
+                    };
+                    if let Some(element) = element {
+                        let selected = callback
+                            .call(
+                                this_arg,
+                                &[element.clone(), JsValue::new(idx), o_val.clone()],
+                                context,
+                            )?
+                            .to_boolean();
+                        if selected {
+                            let pushed = out.push_dense(&element);
+                            debug_assert!(pushed);
+                        }
                     }
                 }
             }
@@ -3291,6 +3517,66 @@ impl Array {
         // 9. Repeat, while k < len,
         let o_val = JsValue::new(o.clone());
         if o.is_array() && u32::try_from(len).is_ok() {
+            if let Some(runner) = crate::vm::OrdinaryCallbackRunner::try_new(
+                &callback,
+                &JsValue::undefined(),
+                4,
+                Some(o_val.clone()),
+                context,
+            )? {
+                let loop_res: JsResult<JsValue> = (|| {
+                    let mut acc = accumulator;
+                    let mut chunk = [0i32; 256];
+                    while k < len {
+                        let chunk_len = if runner.is_pure_leaf() && k <= i32::MAX as u64 {
+                            let borrowed = o.borrow();
+                            if let IndexedProperties::DenseI32(ref elems) =
+                                borrowed.properties().indexed_properties
+                                && (k as usize) < elems.len()
+                            {
+                                let n = (elems.len() - k as usize)
+                                    .min((len - k) as usize)
+                                    .min(chunk.len());
+                                chunk[..n].copy_from_slice(&elems[k as usize..k as usize + n]);
+                                n
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+
+                        if chunk_len > 0 {
+                            for &elem in &chunk[..chunk_len] {
+                                acc = runner.call_4_const_last(
+                                    acc,
+                                    JsValue::new(elem),
+                                    JsValue::new(k as i32),
+                                    context,
+                                )?;
+                                k += 1;
+                                if !runner.is_pure_leaf() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
+                        let dense = o.borrow().properties().get_dense_property(k as u32);
+                        let k_value = match dense {
+                            Some(v) => Some(v),
+                            None => o.try_get(k, context)?,
+                        };
+                        if let Some(k_value) = k_value {
+                            acc = runner.call_4_const_last(acc, k_value, k.into(), context)?;
+                        }
+                        k += 1;
+                    }
+                    Ok(acc)
+                })();
+                runner.finish(context);
+                return loop_res;
+            }
             while k < len {
                 let dense = o.borrow().properties().get_dense_property(k as u32);
                 let k_value = match dense {

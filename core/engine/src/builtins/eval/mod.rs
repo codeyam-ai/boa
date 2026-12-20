@@ -121,15 +121,26 @@ impl Eval {
         //     b. If script is a List of errors, throw a SyntaxError exception.
         //     c. If script Contains ScriptBody is false, return undefined.
         //     d. Let body be the ScriptBody of script.
-        let x = x.to_vec();
-        let source = Source::from_utf16(&x);
-
-        let mut parser = Parser::new(source);
-        parser.set_identifier(context.next_parser_identifier());
-        if strict {
-            parser.set_strict();
-        }
-        let (mut body, source) = parser.parse_eval(direct, context.interner_mut())?;
+        let (mut body, source) = match x.as_str().variant() {
+            boa_string::JsStrVariant::Latin1(bytes) if bytes.is_ascii() => {
+                let mut parser = Parser::new(Source::from_bytes(bytes));
+                parser.set_identifier(context.next_parser_identifier());
+                if strict {
+                    parser.set_strict();
+                }
+                parser.parse_eval(direct, context.interner_mut())?
+            }
+            _ => {
+                let x = x.to_vec();
+                let source = Source::from_utf16(&x);
+                let mut parser = Parser::new(source);
+                parser.set_identifier(context.next_parser_identifier());
+                if strict {
+                    parser.set_strict();
+                }
+                parser.parse_eval(direct, context.interner_mut())?
+            }
+        };
 
         // 6. Let inFunction be false.
         // 7. Let inMethod be false.

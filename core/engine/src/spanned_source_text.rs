@@ -101,6 +101,14 @@ impl SpannedSourceText {
             None
         }
     }
+
+    /// Gets code points for an explicit sub-span of this source text.
+    #[must_use]
+    pub(crate) fn code_points_at(&self, span: LinearSpan) -> Option<&[u16]> {
+        self.source_text
+            .inner()
+            .map(|st| st.get_code_points_from_span(span))
+    }
 }
 
 impl std::fmt::Debug for SpannedSourceText {

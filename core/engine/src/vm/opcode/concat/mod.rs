@@ -21,7 +21,12 @@ impl ConcatToString {
             let val = context.vm.get_register(value.into()).clone();
             strings.push(val.to_string(context)?);
         }
-        let s = JsString::concat_array(&strings.iter().map(JsString::as_str).collect::<Vec<_>>());
+        let s = match strings.as_slice() {
+            [] => JsString::default(),
+            [only] => only.clone(),
+            [a, b] => JsString::concat_strings(a, b),
+            _ => JsString::concat_array(&strings.iter().map(JsString::as_str).collect::<Vec<_>>()),
+        };
         context.vm.set_register(string.into(), s.into());
         Ok(())
     }

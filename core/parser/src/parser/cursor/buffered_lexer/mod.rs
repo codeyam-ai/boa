@@ -276,4 +276,44 @@ where
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.lexer.take_source()
     }
+
+    #[inline]
+    pub(super) fn try_prescan_empty_params_and_body(
+        &mut self,
+    ) -> Option<(boa_ast::LinearSpan, LinearPosition, boa_ast::Span)> {
+        if self.read_index != self.write_index {
+            return None;
+        }
+        let res = self.lexer.try_prescan_empty_params_and_body()?;
+        self.last_linear_pos = res.1;
+        self.lexer.set_goal(InputElement::RegExp);
+        Some(res)
+    }
+
+    #[inline]
+    pub(super) fn try_prescan_body(
+        &mut self,
+    ) -> Option<(boa_ast::LinearSpan, LinearPosition, boa_ast::Span)> {
+        if self.read_index != self.write_index {
+            return None;
+        }
+        let res = self.lexer.try_prescan_body()?;
+        self.last_linear_pos = res.1;
+        self.lexer.set_goal(InputElement::RegExp);
+        Some(res)
+    }
+
+    #[inline]
+    pub(super) fn try_prescan_simple_function_decl(
+        &mut self,
+        interner: &mut Interner,
+    ) -> Option<boa_ast::function::FunctionDeclaration> {
+        if self.read_index != self.write_index {
+            return None;
+        }
+        let decl = self.lexer.try_prescan_simple_function_decl(interner)?;
+        self.last_linear_pos = decl.linear_span().end();
+        self.lexer.set_goal(InputElement::RegExp);
+        Some(decl)
+    }
 }

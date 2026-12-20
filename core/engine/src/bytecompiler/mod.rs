@@ -86,7 +86,7 @@ use thin_vec::ThinVec;
 pub(crate) use declarations::{
     global_declaration_instantiation_context, prepare_eval_declaration_instantiation,
 };
-pub(crate) use function::FunctionCompiler;
+pub(crate) use function::{FunctionCompiler, LazyFunctionBody, LazyFunctionData, LazyInterner};
 pub(crate) use jump_control::JumpControlInfo;
 use jump_control::JumpControlInfoFlags;
 pub(crate) use register::*;
@@ -580,6 +580,7 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) emitted_mapped_arguments_object_opcode: bool,
 
     pub(crate) interner: &'ctx mut Interner,
+    pub(crate) lazy_interner: Option<LazyInterner>,
     spanned_source_text: SpannedSourceText,
 
     pub(crate) global_lexs: Vec<u32>,
@@ -699,6 +700,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             variable_scope,
             lexical_scope,
             interner,
+            lazy_interner: None,
             spanned_source_text,
             source_path,
 
@@ -1068,7 +1070,25 @@ impl<'ctx> ByteCompiler<'ctx> {
             unreachable!("there should be a string at index")
         };
         self.ic.push(InlineCache::new(name.clone()));
-        self.bytecode.emit_push_method_by_name(value, ic_index.into());
+        self.bytecode
+            .emit_push_method_by_name(value, ic_index.into());
+    }
+
+    fn emit_call_method_1(
+        &mut self,
+        dst: RegisterOperand,
+        object: RegisterOperand,
+        ident: Sym,
+        arg: RegisterOperand,
+    ) {
+        let ic_index = self.ic.len() as u32;
+        let name_index = self.get_or_insert_name(ident);
+        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+            unreachable!("there should be a string at index")
+        };
+        self.ic.push(InlineCache::new(name.clone()));
+        self.bytecode
+            .emit_call_method1(dst, object, ic_index.into(), arg);
     }
 
     fn emit_set_property_by_name(
@@ -1929,6 +1949,9 @@ impl<'ctx> ByteCompiler<'ctx> {
                 self.compile_update(update, &tmp, true);
                 self.register_allocator.dealloc(tmp);
             }
+            Expression::Assign(assign) => {
+                self.compile_assign_discard(assign);
+            }
             Expression::Parenthesized(parenthesized) => {
                 self.compile_expr_for_side_effects(parenthesized.expression());
             }
@@ -2619,14 +2642,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
-            .compile(
+            .lazy_interner(self.lazy_interner.clone())
+            .compile_lazy(
                 parameters,
                 body,
                 self.variable_scope.clone(),
                 self.lexical_scope.clone(),
                 scopes,
                 function.contains_direct_eval,
-                self.interner,
             );
 
         self.push_function_to_constants(code)
@@ -2700,14 +2723,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
-            .compile(
+            .lazy_interner(self.lazy_interner.clone())
+            .compile_lazy(
                 parameters,
                 body,
                 self.variable_scope.clone(),
                 self.lexical_scope.clone(),
                 scopes,
                 function.contains_direct_eval,
-                self.interner,
             );
 
         let index = self.push_function_to_constants(code);
@@ -2750,14 +2773,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(function.name_scope.cloned())
             .source_path(self.source_path.clone())
-            .compile(
+            .lazy_interner(self.lazy_interner.clone())
+            .compile_lazy(
                 parameters,
                 body,
                 self.variable_scope.clone(),
                 self.lexical_scope.clone(),
                 scopes,
                 function.contains_direct_eval,
-                self.interner,
             );
 
         let index = self.push_function_to_constants(code);
@@ -2778,6 +2801,58 @@ impl<'ctx> ByteCompiler<'ctx> {
             Callable::Call(call) => (call, CallKind::Call),
             Callable::New(new) => (new.call(), CallKind::New),
         };
+
+        // Fast register-based 1-arg method call for hot collection methods (`push`, `add`,
+        // `get`, `has`) when the argument is a side-effect-free local register or literal.
+        if kind == CallKind::Call
+            && call.args().len() == 1
+            && !matches!(call.args()[0], Expression::Spread(_))
+            && let Expression::PropertyAccess(PropertyAccess::Simple(simple)) =
+                call.function().flatten()
+            && let PropertyAccessField::Const(ident) = simple.field()
+            && self.is_pure_local_or_literal(&call.args()[0])
+            && matches!(
+                self.interner().resolve_expect(ident.sym()).utf8(),
+                Some("push" | "add" | "get" | "has")
+            )
+        {
+            let sym = ident.sym();
+            let arg_expr = &call.args()[0];
+            let target_expr = simple.target();
+            let mut compiler = self.position_guard(call);
+            match dst {
+                CallResultDest::Register(dst_reg) => {
+                    let dst_op = dst_reg.variable();
+                    compiler.compile_expr_operand(target_expr, |compiler, this_op| {
+                        compiler.compile_expr_operand(arg_expr, |compiler, arg_op| {
+                            compiler.emit_call_method_1(dst_op, this_op, sym, arg_op);
+                        });
+                    });
+                }
+                CallResultDest::Discard => {
+                    let tmp = compiler.register_allocator.alloc();
+                    let dst_op = tmp.variable();
+                    compiler.compile_expr_operand(target_expr, |compiler, this_op| {
+                        compiler.compile_expr_operand(arg_expr, |compiler, arg_op| {
+                            compiler.emit_call_method_1(dst_op, this_op, sym, arg_op);
+                        });
+                    });
+                    compiler.register_allocator.dealloc(tmp);
+                }
+                CallResultDest::Stack => {
+                    let tmp = compiler.register_allocator.alloc();
+                    let dst_op = tmp.variable();
+                    compiler.compile_expr_operand(target_expr, |compiler, this_op| {
+                        compiler.compile_expr_operand(arg_expr, |compiler, arg_op| {
+                            compiler.emit_call_method_1(dst_op, this_op, sym, arg_op);
+                        });
+                    });
+                    compiler.push_from_register(&tmp);
+                    compiler.register_allocator.dealloc(tmp);
+                }
+            }
+            return;
+        }
 
         match call.function().flatten() {
             Expression::PropertyAccess(access) if kind == CallKind::Call => {
@@ -2956,6 +3031,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             global_fns: self.global_fns.into_boxed_slice(),
             global_vars: self.global_vars.into_boxed_slice(),
             debug_id: CodeBlock::get_next_codeblock_id(),
+            lazy: std::cell::RefCell::new(None),
+            compiled: boa_gc::GcRefCell::new(None),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         }

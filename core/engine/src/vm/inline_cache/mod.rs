@@ -548,6 +548,40 @@ impl InlineCache {
         self.cleanup_pic(shape, shape_addr, epoch)
     }
 
+    /// Monomorphic fast lookup that passes a borrowed `&JsValue` to `f` without cloning the
+    /// property value (e.g. for inspecting a cached `NativeFunctionPointer` on method calls).
+    #[inline]
+    pub(crate) fn with_value_ref<R>(
+        &self,
+        object: &crate::object::Object<crate::object::ErasedObjectData>,
+        f: impl FnOnce(Slot, &crate::JsValue) -> R,
+    ) -> Option<R> {
+        let shape = object.shape();
+        let shape_addr = shape.to_addr_usize();
+        let epoch = boa_gc::collection_epoch();
+        if self.mono_shape_addr.get() == shape_addr && self.mono_epoch.get() == epoch {
+            let slot = self.mono_slot.get();
+            let proto_addr = self.mono_proto_shape_addr.get();
+            if proto_addr == 0 {
+                return Some(f(slot, &object.properties().storage[slot.index as usize]));
+            }
+            if let Some(res) = shape.with_prototype(|prototype| {
+                let prototype = prototype?.borrow();
+                if prototype.shape().to_addr_usize() != proto_addr {
+                    return None;
+                }
+                Some(f(
+                    slot,
+                    &prototype.properties().storage[slot.index as usize],
+                ))
+            }) {
+                return Some(res);
+            }
+            self.invalidate_mono();
+        }
+        None
+    }
+
     /// Fast combined lookup + value read for `GetPropertyByName`: validates and reads
     /// prototype properties in a single `prototype.borrow()` instead of borrowing twice.
     #[inline]
@@ -563,7 +597,10 @@ impl InlineCache {
             let slot = self.mono_slot.get();
             let proto_addr = self.mono_proto_shape_addr.get();
             if proto_addr == 0 {
-                return Some((slot, object.properties().storage[slot.index as usize].clone()));
+                return Some((
+                    slot,
+                    object.properties().storage[slot.index as usize].clone(),
+                ));
             }
             if let Some(val) = shape.with_prototype(|prototype| {
                 let prototype = prototype?.borrow();

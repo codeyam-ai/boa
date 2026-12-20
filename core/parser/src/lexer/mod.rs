@@ -196,6 +196,11 @@ impl<R> Lexer<R> {
             let _next = self.cursor.next_char();
         }
 
+        // Fast reject unless the first non-whitespace char is `-`.
+        if self.cursor.peek_char()? != Some(0x2D) {
+            return Ok(());
+        }
+
         // -->
         if self.cursor.peek_n(3)?[..3] == [Some(0x2D), Some(0x2D), Some(0x3E)] {
             let _next = self.cursor.next_char();
@@ -331,15 +336,19 @@ impl<R> Lexer<R> {
                 '=' | '*' | '+' | '-' | '%' | '|' | '&' | '^' | '<' | '>' | '!' | '~' | '?' => {
                     Operator::new(next_ch as u8).lex(&mut self.cursor, start, interner)
                 }
+                'a'..='z' | 'A'..='Z' | '_' | '$' => {
+                    Identifier::new(c).lex(&mut self.cursor, start, interner)
+                }
+                '0'..='9' =>
+                {
+                    #[allow(clippy::cast_possible_truncation)]
+                    NumberLiteral::new(next_ch as u8).lex(&mut self.cursor, start, interner)
+                }
                 '\\' if self.cursor.peek_char()? == Some(0x0075 /* u */) => {
                     Identifier::new(c).lex(&mut self.cursor, start, interner)
                 }
                 _ if Identifier::is_identifier_start(c as u32) => {
                     Identifier::new(c).lex(&mut self.cursor, start, interner)
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                _ if c.is_ascii_digit() => {
-                    NumberLiteral::new(next_ch as u8).lex(&mut self.cursor, start, interner)
                 }
                 _ => {
                     let details = format!("unexpected '{c}'");
@@ -396,6 +405,37 @@ impl<R> Lexer<R> {
 
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.cursor.take_source()
+    }
+
+    #[inline]
+    pub(crate) fn try_prescan_empty_params_and_body(
+        &mut self,
+    ) -> Option<(boa_ast::LinearSpan, boa_ast::LinearPosition, boa_ast::Span)>
+    where
+        R: ReadChar,
+    {
+        self.cursor.try_prescan_empty_params_and_body()
+    }
+
+    #[inline]
+    pub(crate) fn try_prescan_body(
+        &mut self,
+    ) -> Option<(boa_ast::LinearSpan, boa_ast::LinearPosition, boa_ast::Span)>
+    where
+        R: ReadChar,
+    {
+        self.cursor.try_prescan_body()
+    }
+
+    #[inline]
+    pub(crate) fn try_prescan_simple_function_decl(
+        &mut self,
+        interner: &mut Interner,
+    ) -> Option<boa_ast::function::FunctionDeclaration>
+    where
+        R: ReadChar,
+    {
+        self.cursor.try_prescan_simple_function_decl(interner)
     }
 }
 

@@ -25,8 +25,8 @@ use crate::{
     object::{
         JsData, JsFunction, JsObject, PROTOTYPE, PrivateElement, PrivateName,
         internal_methods::{
-            CallValue, InternalMethodCallContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
-            get_prototype_from_constructor,
+            CallValue, InternalMethodCallContext, InternalMethodPropertyContext,
+            InternalObjectMethods, ORDINARY_INTERNAL_METHODS, get_prototype_from_constructor,
         },
         shape::{WeakShape, slot::SlotAttributes},
     },
@@ -213,6 +213,143 @@ pub struct OrdinaryFunction {
     /// Cached initial instance `SharedShape` for constructors whose own `prototype`
     /// property is non-writable and non-configurable (all ES6 `class` constructors).
     cached_instance_shape: GcRefCell<Option<WeakShape>>,
+
+    /// When `true`, the own `"prototype"` data property has been deferred and will be
+    /// materialized on first property/keys/extensibility/construct access.
+    has_lazy_prototype: std::cell::Cell<bool>,
+}
+
+#[inline]
+fn maybe_materialize_prototype(obj: &JsObject, context: &mut Context) {
+    let needs = obj
+        .downcast_ref::<OrdinaryFunction>()
+        .is_some_and(|f| f.has_lazy_prototype.get());
+    if needs {
+        materialize_prototype_cold(obj, context);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn materialize_prototype_cold(obj: &JsObject, context: &mut Context) {
+    let realm = {
+        let Some(f) = obj.downcast_ref::<OrdinaryFunction>() else {
+            return;
+        };
+        if !f.has_lazy_prototype.replace(false) {
+            return;
+        }
+        f.realm().clone()
+    };
+    let prototype = realm
+        .intrinsics()
+        .templates()
+        .function_prototype()
+        .create(OrdinaryObject, vec![obj.clone().into()]);
+    let _ = context;
+    let mut borrowed = obj.borrow_mut();
+    borrowed.insert(
+        PropertyKey::from(PROTOTYPE),
+        PropertyDescriptor::builder()
+            .value(prototype)
+            .writable(true)
+            .enumerable(false)
+            .configurable(false)
+            .build(),
+    );
+}
+
+fn constructor_prevent_extensions(obj: &JsObject, context: &mut Context) -> JsResult<bool> {
+    maybe_materialize_prototype(obj, context);
+    crate::object::internal_methods::ordinary_prevent_extensions(obj, context)
+}
+
+fn constructor_get_own_property(
+    obj: &JsObject,
+    key: &PropertyKey,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<Option<PropertyDescriptor>> {
+    if matches!(key, PropertyKey::String(s) if *s == PROTOTYPE) {
+        maybe_materialize_prototype(obj, context);
+    }
+    crate::object::internal_methods::ordinary_get_own_property(obj, key, context)
+}
+
+fn constructor_define_own_property(
+    obj: &JsObject,
+    key: &PropertyKey,
+    desc: PropertyDescriptor,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
+    // Materialize before defining any property so `"prototype"` preserves spec key order
+    // (`length`, `name`, `prototype`, ...).
+    maybe_materialize_prototype(obj, context);
+    crate::object::internal_methods::ordinary_define_own_property(obj, key, desc, context)
+}
+
+fn constructor_has_property(
+    obj: &JsObject,
+    key: &PropertyKey,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
+    if matches!(key, PropertyKey::String(s) if *s == PROTOTYPE) {
+        maybe_materialize_prototype(obj, context);
+    }
+    crate::object::internal_methods::ordinary_has_property(obj, key, context)
+}
+
+fn constructor_get(
+    obj: &JsObject,
+    key: &PropertyKey,
+    receiver: JsValue,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<JsValue> {
+    if matches!(key, PropertyKey::String(s) if *s == PROTOTYPE) {
+        maybe_materialize_prototype(obj, context);
+    }
+    crate::object::internal_methods::ordinary_get(obj, key, receiver, context)
+}
+
+fn constructor_try_get(
+    obj: &JsObject,
+    key: &PropertyKey,
+    receiver: JsValue,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<Option<JsValue>> {
+    if matches!(key, PropertyKey::String(s) if *s == PROTOTYPE) {
+        maybe_materialize_prototype(obj, context);
+    }
+    crate::object::internal_methods::ordinary_try_get(obj, key, receiver, context)
+}
+
+fn constructor_set(
+    obj: &JsObject,
+    key: PropertyKey,
+    value: JsValue,
+    receiver: JsValue,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
+    maybe_materialize_prototype(obj, context);
+    crate::object::internal_methods::ordinary_set(obj, key, value, receiver, context)
+}
+
+fn constructor_delete(
+    obj: &JsObject,
+    key: &PropertyKey,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> JsResult<bool> {
+    if matches!(key, PropertyKey::String(s) if *s == PROTOTYPE) {
+        maybe_materialize_prototype(obj, context);
+    }
+    crate::object::internal_methods::ordinary_delete(obj, key, context)
+}
+
+fn constructor_own_property_keys(
+    obj: &JsObject,
+    context: &mut Context,
+) -> JsResult<Vec<PropertyKey>> {
+    maybe_materialize_prototype(obj, context);
+    crate::object::internal_methods::ordinary_own_property_keys(obj, context)
 }
 
 impl JsData for OrdinaryFunction {
@@ -228,7 +365,24 @@ impl JsData for OrdinaryFunction {
             ..ORDINARY_INTERNAL_METHODS
         };
 
-        if self.code.has_prototype_property() {
+        static LAZY_PROTO_CONSTRUCTOR_METHODS: InternalObjectMethods = InternalObjectMethods {
+            __prevent_extensions__: constructor_prevent_extensions,
+            __get_own_property__: constructor_get_own_property,
+            __define_own_property__: constructor_define_own_property,
+            __has_property__: constructor_has_property,
+            __get__: constructor_get,
+            __try_get__: constructor_try_get,
+            __set__: constructor_set,
+            __delete__: constructor_delete,
+            __own_property_keys__: constructor_own_property_keys,
+            __call__: function_call,
+            __construct__: function_construct,
+            ..ORDINARY_INTERNAL_METHODS
+        };
+
+        if self.has_lazy_prototype.get() {
+            &LAZY_PROTO_CONSTRUCTOR_METHODS
+        } else if self.code.has_prototype_property() {
             &CONSTRUCTOR_METHODS
         } else {
             &FUNCTION_METHODS
@@ -252,7 +406,15 @@ impl OrdinaryFunction {
             fields: ThinVec::default(),
             private_methods: ThinVec::default(),
             cached_instance_shape: GcRefCell::new(None),
+            has_lazy_prototype: std::cell::Cell::new(false),
         }
+    }
+
+    /// Marks this constructor function as having an unmaterialized lazy `prototype` property.
+    #[inline]
+    pub(crate) fn with_lazy_prototype(self) -> Self {
+        self.has_lazy_prototype.set(true);
+        self
     }
 
     /// Returns the codeblock of the function.
@@ -1041,6 +1203,16 @@ pub(crate) fn function_call(
 
     drop(function);
 
+    let code = if code.is_lazy() {
+        let compiled = code.compile_lazy(context.interner_mut());
+        if let Some(mut func_mut) = function_object.downcast_mut::<OrdinaryFunction>() {
+            func_mut.code = compiled.clone();
+        }
+        compiled
+    } else {
+        code
+    };
+
     let env_fp = environments.len() as u32;
 
     let frame = CallFrame::new(code, script_or_module, environments, realm)
@@ -1158,8 +1330,7 @@ fn function_construct(
     let code = function.code.clone();
     let environments = function.environments.clone();
     let script_or_module = function.script_or_module.clone();
-    let has_instance_elements =
-        !function.fields.is_empty() || !function.private_methods.is_empty();
+    let has_instance_elements = !function.fields.is_empty() || !function.private_methods.is_empty();
     let cached_shape = if same_new_target && !code.is_derived_constructor() {
         function
             .cached_instance_shape
@@ -1170,6 +1341,16 @@ fn function_construct(
         None
     };
     drop(function);
+
+    let code = if code.is_lazy() {
+        let compiled = code.compile_lazy(context.interner_mut());
+        if let Some(mut func_mut) = this_function_object.downcast_mut::<OrdinaryFunction>() {
+            func_mut.code = compiled.clone();
+        }
+        compiled
+    } else {
+        code
+    };
 
     let env_fp = environments.len() as u32;
 

@@ -48,7 +48,7 @@ pub use ordinary_function::{FunctionDeclaration, FunctionExpression};
 pub use parameters::{FormalParameter, FormalParameterList, FormalParameterListFlags};
 
 use crate::{
-    LinearPosition, Span, Spanned, StatementList, StatementListItem,
+    LinearPosition, LinearSpan, Span, Spanned, StatementList, StatementListItem,
     visitor::{VisitWith, Visitor, VisitorMut},
 };
 
@@ -67,6 +67,11 @@ use crate::{
 pub struct FunctionBody {
     pub(crate) statements: StatementList,
     span: Span,
+    /// When `Some`, the function body was syntax-validated by the fast pre-scanner without
+    /// constructing an AST; the inner UTF-16 source range (excluding `{` and `}`) is parsed
+    /// and scope-analyzed lazily on first invocation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    lazy_body: Option<LinearSpan>,
 }
 
 impl FunctionBody {
@@ -74,7 +79,37 @@ impl FunctionBody {
     #[inline]
     #[must_use]
     pub fn new(statements: StatementList, span: Span) -> Self {
-        Self { statements, span }
+        Self {
+            statements,
+            span,
+            lazy_body: None,
+        }
+    }
+
+    /// Creates a pre-scanned lazy `FunctionBody` backed by its inner source `body_span`
+    /// (between `{` and `}`) and ending at `linear_pos_end` (after `}`).
+    #[inline]
+    #[must_use]
+    pub fn new_lazy(body_span: LinearSpan, linear_pos_end: LinearPosition, span: Span) -> Self {
+        Self {
+            statements: StatementList::new(Vec::new(), linear_pos_end, false),
+            span,
+            lazy_body: Some(body_span),
+        }
+    }
+
+    /// Returns `true` if this body was pre-scanned lazily and must be parsed on first call.
+    #[inline]
+    #[must_use]
+    pub const fn is_lazy(&self) -> bool {
+        self.lazy_body.is_some()
+    }
+
+    /// Returns the inner body [`LinearSpan`] when this body was pre-scanned lazily.
+    #[inline]
+    #[must_use]
+    pub const fn lazy_span(&self) -> Option<LinearSpan> {
+        self.lazy_body
     }
 
     /// Gets the list of statements.

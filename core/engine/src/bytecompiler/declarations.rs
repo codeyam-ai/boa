@@ -9,15 +9,16 @@ use boa_ast::{
     declaration::Binding,
     function::{FormalParameterList, FunctionBody},
     operations::{
-        LexicallyScopedDeclaration, VarScopedDeclaration, all_private_identifiers_valid,
+        LexicallyScopedDeclaration, VarScopedDeclarationRef, all_private_identifiers_valid,
         bound_names, lexically_declared_names, lexically_scoped_declarations, var_declared_names,
-        var_scoped_declarations,
+        var_scoped_declarations_ref,
     },
     scope::{FunctionScopes, Scope},
     scope_analyzer::EvalDeclarationBindings,
     visitor::NodeRef,
 };
 use boa_interner::{JStrRef, Sym};
+use rustc_hash::FxHashSet;
 
 #[cfg(feature = "annex-b")]
 use boa_ast::operations::annex_b_function_declarations_names;
@@ -66,12 +67,12 @@ pub(crate) fn global_declaration_instantiation_context(
 
     // 5. Let varDeclarations be the VarScopedDeclarations of script.
     // Note: VarScopedDeclarations for a Script node is TopLevelVarScopedDeclarations.
-    let var_declarations = var_scoped_declarations(script);
+    let var_declarations = var_scoped_declarations_ref(script);
 
     // SKIP: 6. Let functionsToInitialize be a new empty List.
 
     // 7. Let declaredFunctionNames be a new empty List.
-    let mut declared_function_names = Vec::new();
+    let mut declared_function_names = FxHashSet::default();
 
     // 8. For each element d of varDeclarations, in reverse List order, do
     for declaration in var_declarations.iter().rev() {
@@ -80,45 +81,41 @@ pub(crate) fn global_declaration_instantiation_context(
         // a.ii. NOTE: If there are multiple function declarations for the same name, the last declaration is used.
         // a.iii. Let fn be the sole element of the BoundNames of d.
         let name = match declaration {
-            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::VariableDeclaration(_) => continue,
+            VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::VariableDeclaration(_) => continue,
         };
 
         // a.iv. If declaredFunctionNames does not contain fn, then
-        if !declared_function_names.contains(&name.sym()) {
+        if declared_function_names.insert(name.sym()) {
             // SKIP: 1. Let fnDefinable be ? env.CanDeclareGlobalFunction(fn).
             // SKIP: 2. If fnDefinable is false, throw a TypeError exception.
             // 3. Append fn to declaredFunctionNames.
-            declared_function_names.push(name.sym());
-
             // SKIP: 4. Insert d as the first element of functionsToInitialize.
         }
     }
 
     // // 9. Let declaredVarNames be a new empty List.
-    let mut declared_var_names = Vec::new();
+    let mut declared_var_names = FxHashSet::default();
 
     // 10. For each element d of varDeclarations, do
     //     a. If d is either a VariableDeclaration, a ForBinding, or a BindingIdentifier, then
     for declaration in var_declarations {
-        let VarScopedDeclaration::VariableDeclaration(declaration) = declaration else {
+        let VarScopedDeclarationRef::VariableDeclaration(declaration) = declaration else {
             continue;
         };
 
         // i. For each String vn of the BoundNames of d, do
-        for name in bound_names(&declaration) {
+        for name in bound_names(declaration) {
             // 1. If declaredFunctionNames does not contain vn, then
             if !declared_function_names.contains(&name) {
                 // SKIP: a. Let vnDefinable be ? env.CanDeclareGlobalVar(vn).
                 // SKIP: b. If vnDefinable is false, throw a TypeError exception.
                 // c. If declaredVarNames does not contain vn, then
-                if !declared_var_names.contains(&name) {
-                    // i. Append vn to declaredVarNames.
-                    declared_var_names.push(name);
-                }
+                // i. Append vn to declaredVarNames.
+                declared_var_names.insert(name);
             }
         }
     }
@@ -160,7 +157,7 @@ pub(crate) fn global_declaration_instantiation_context(
                             context.create_global_var_binding(f_string, false)?;
 
                             // ii. Append F to declaredFunctionOrVarNames.
-                            declared_function_names.push(f);
+                            declared_function_names.insert(f);
                         }
                         // iii. When the FunctionDeclaration f is evaluated, perform the following
                         //      steps in place of the FunctionDeclaration Evaluation algorithm provided in 15.2.6:
@@ -234,13 +231,13 @@ pub(crate) fn prepare_eval_declaration_instantiation(
 
     // 2. Let varDeclarations be the VarScopedDeclarations of body.
     #[cfg(feature = "annex-b")]
-    let var_declarations = var_scoped_declarations(body);
+    let var_declarations = var_scoped_declarations_ref(body);
 
     // SKIP: 8. Let functionsToInitialize be a new empty List.
 
     // 9. Let declaredFunctionNames be a new empty List.
     #[cfg(feature = "annex-b")]
-    let mut declared_function_names = Vec::new();
+    let mut declared_function_names = FxHashSet::default();
 
     // 10. For each element d of varDeclarations, in reverse List order, do
     #[cfg(feature = "annex-b")]
@@ -249,21 +246,18 @@ pub(crate) fn prepare_eval_declaration_instantiation(
         // a.i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.
         // a.ii. NOTE: If there are multiple function declarations for the same name, the last declaration is used.
         // a.iii. Let fn be the sole element of the BoundNames of d.
-        let name = match &declaration {
-            VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclaration::VariableDeclaration(_) => continue,
+        let name = match declaration {
+            VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+            VarScopedDeclarationRef::VariableDeclaration(_) => continue,
         };
 
         // a.iv. If declaredFunctionNames does not contain fn, then
-        if !declared_function_names.contains(&name.sym()) {
+        if declared_function_names.insert(name.sym()) {
             // SKIP: 1. If varEnv is a Global Environment Record, then
-
             // 2. Append fn to declaredFunctionNames.
-            declared_function_names.push(name.sym());
-
             // SKIP: 3. Insert d as the first element of functionsToInitialize.
         }
     }
@@ -399,13 +393,13 @@ impl ByteCompiler<'_> {
 
         // 5. Let varDeclarations be the VarScopedDeclarations of script.
         // Note: VarScopedDeclarations for a Script node is TopLevelVarScopedDeclarations.
-        let var_declarations = var_scoped_declarations(script);
+        let var_declarations = var_scoped_declarations_ref(script);
 
         // 6. Let functionsToInitialize be a new empty List.
         let mut functions_to_initialize = Vec::new();
 
         // 7. Let declaredFunctionNames be a new empty List.
-        let mut declared_function_names = Vec::new();
+        let mut declared_function_names = FxHashSet::default();
 
         // 8. For each element d of varDeclarations, in reverse List order, do
         for declaration in var_declarations.iter().rev() {
@@ -414,15 +408,15 @@ impl ByteCompiler<'_> {
             // a.ii. NOTE: If there are multiple function declarations for the same name, the last declaration is used.
             // a.iii. Let fn be the sole element of the BoundNames of d.
             let name = match declaration {
-                VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-                VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-                VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-                VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-                VarScopedDeclaration::VariableDeclaration(_) => continue,
+                VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::VariableDeclaration(_) => continue,
             };
 
             // a.iv. If declaredFunctionNames does not contain fn, then
-            if !declared_function_names.contains(&name.sym()) {
+            if declared_function_names.insert(name.sym()) {
                 // 1. Let fnDefinable be ? env.CanDeclareGlobalFunction(fn).
                 // 2. If fnDefinable is false, throw a TypeError exception.
                 // Done in `Context::global_declaration_instantiation`.
@@ -431,10 +425,8 @@ impl ByteCompiler<'_> {
                 // reuse `global_fns` for this check.
 
                 // 3. Append fn to declaredFunctionNames.
-                declared_function_names.push(name.sym());
-
                 // 4. Insert d as the first element of functionsToInitialize.
-                functions_to_initialize.push(declaration.clone());
+                functions_to_initialize.push(*declaration);
             }
         }
 
@@ -442,16 +434,17 @@ impl ByteCompiler<'_> {
 
         // 9. Let declaredVarNames be a new empty List.
         let mut declared_var_names = Vec::new();
+        let mut declared_var_names_set = FxHashSet::default();
 
         // 10. For each element d of varDeclarations, do
         //     a. If d is either a VariableDeclaration, a ForBinding, or a BindingIdentifier, then
         for declaration in var_declarations {
-            let VarScopedDeclaration::VariableDeclaration(declaration) = declaration else {
+            let VarScopedDeclarationRef::VariableDeclaration(declaration) = declaration else {
                 continue;
             };
 
             // i. For each String vn of the BoundNames of d, do
-            for name in bound_names(&declaration) {
+            for name in bound_names(declaration) {
                 // 1. If declaredFunctionNames does not contain vn, then
                 if !declared_function_names.contains(&name) {
                     // a. Let vnDefinable be ? env.CanDeclareGlobalVar(vn).
@@ -462,7 +455,7 @@ impl ByteCompiler<'_> {
                     // for this check.
 
                     // c. If declaredVarNames does not contain vn, then
-                    if !declared_var_names.contains(&name) {
+                    if declared_var_names_set.insert(name) {
                         // i. Append vn to declaredVarNames.
                         declared_var_names.push(name);
                     }
@@ -481,8 +474,8 @@ impl ByteCompiler<'_> {
         for function in functions_to_initialize {
             // a. Let fn be the sole element of the BoundNames of f.
             let (name, generator, r#async, parameters, body, scopes, contains_direct_eval) =
-                match &function {
-                    VarScopedDeclaration::FunctionDeclaration(f) => (
+                match function {
+                    VarScopedDeclarationRef::FunctionDeclaration(f) => (
                         f.name(),
                         false,
                         false,
@@ -491,7 +484,7 @@ impl ByteCompiler<'_> {
                         f.scopes().clone(),
                         f.contains_direct_eval(),
                     ),
-                    VarScopedDeclaration::GeneratorDeclaration(f) => (
+                    VarScopedDeclarationRef::GeneratorDeclaration(f) => (
                         f.name(),
                         true,
                         false,
@@ -500,7 +493,7 @@ impl ByteCompiler<'_> {
                         f.scopes().clone(),
                         f.contains_direct_eval(),
                     ),
-                    VarScopedDeclaration::AsyncFunctionDeclaration(f) => (
+                    VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => (
                         f.name(),
                         false,
                         true,
@@ -509,7 +502,7 @@ impl ByteCompiler<'_> {
                         f.scopes().clone(),
                         f.contains_direct_eval(),
                     ),
-                    VarScopedDeclaration::AsyncGeneratorDeclaration(f) => (
+                    VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => (
                         f.name(),
                         true,
                         true,
@@ -518,7 +511,7 @@ impl ByteCompiler<'_> {
                         f.scopes().clone(),
                         f.contains_direct_eval(),
                     ),
-                    VarScopedDeclaration::VariableDeclaration(_) => continue,
+                    VarScopedDeclarationRef::VariableDeclaration(_) => continue,
                 };
 
             let func_span = function.linear_span();
@@ -531,14 +524,14 @@ impl ByteCompiler<'_> {
                 .strict(self.strict())
                 .in_with(self.in_with)
                 .source_path(self.source_path.clone())
-                .compile(
+                .lazy_interner(self.lazy_interner.clone())
+                .compile_lazy(
                     parameters,
                     body,
                     self.variable_scope.clone(),
                     self.lexical_scope.clone(),
                     &scopes,
                     contains_direct_eval,
-                    self.interner,
                 );
 
             // Ensures global functions are printed when generating the global flowgraph.
@@ -636,7 +629,7 @@ impl ByteCompiler<'_> {
         bindings: EvalDeclarationBindings,
     ) {
         // 2. Let varDeclarations be the VarScopedDeclarations of body.
-        let var_declarations = var_scoped_declarations(body);
+        let var_declarations = var_scoped_declarations_ref(body);
 
         // SKIP: 3. If strict is false, then
         // covered by the scope analyzer.
@@ -657,7 +650,7 @@ impl ByteCompiler<'_> {
         let mut functions_to_initialize = Vec::new();
 
         // 9. Let declaredFunctionNames be a new empty List.
-        let mut declared_function_names = Vec::new();
+        let mut declared_function_names = FxHashSet::default();
 
         // 10. For each element d of varDeclarations, in reverse List order, do
         for declaration in var_declarations.iter().rev() {
@@ -665,15 +658,15 @@ impl ByteCompiler<'_> {
             // a.i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.
             // a.ii. NOTE: If there are multiple function declarations for the same name, the last declaration is used.
             // a.iii. Let fn be the sole element of the BoundNames of d.
-            let name = match &declaration {
-                VarScopedDeclaration::FunctionDeclaration(f) => f.name(),
-                VarScopedDeclaration::GeneratorDeclaration(f) => f.name(),
-                VarScopedDeclaration::AsyncFunctionDeclaration(f) => f.name(),
-                VarScopedDeclaration::AsyncGeneratorDeclaration(f) => f.name(),
-                VarScopedDeclaration::VariableDeclaration(_) => continue,
+            let name = match declaration {
+                VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
+                VarScopedDeclarationRef::VariableDeclaration(_) => continue,
             };
             // a.iv. If declaredFunctionNames does not contain fn, then
-            if !declared_function_names.contains(&name.sym()) {
+            if declared_function_names.insert(name.sym()) {
                 // 1. If varEnv is a Global Environment Record, then
                 //    a. Let fnDefinable be ? varEnv.CanDeclareGlobalFunction(fn).
                 //    b. If fnDefinable is false, throw a TypeError exception.
@@ -683,10 +676,8 @@ impl ByteCompiler<'_> {
                 //    reuse `global_fns` for this check.
 
                 // 2. Append fn to declaredFunctionNames.
-                declared_function_names.push(name.sym());
-
                 // 3. Insert d as the first element of functionsToInitialize.
-                functions_to_initialize.push(declaration.clone());
+                functions_to_initialize.push(*declaration);
             }
         }
 
@@ -718,16 +709,17 @@ impl ByteCompiler<'_> {
 
         // 12. Let declaredVarNames be a new empty List.
         let mut declared_var_names = Vec::new();
+        let mut declared_var_names_set = FxHashSet::default();
 
         // 13. For each element d of varDeclarations, do
         for declaration in var_declarations {
             // a. If d is either a VariableDeclaration, a ForBinding, or a BindingIdentifier, then
-            let VarScopedDeclaration::VariableDeclaration(declaration) = declaration else {
+            let VarScopedDeclarationRef::VariableDeclaration(declaration) = declaration else {
                 continue;
             };
 
             // a.i. For each String vn of the BoundNames of d, do
-            for name in bound_names(&declaration) {
+            for name in bound_names(declaration) {
                 // 1. If declaredFunctionNames does not contain vn, then
                 if !declared_function_names.contains(&name) {
                     // a. If varEnv is a Global Environment Record, then
@@ -739,7 +731,7 @@ impl ByteCompiler<'_> {
                     //    for this check.
 
                     // b. If declaredVarNames does not contain vn, then
-                    if !declared_var_names.contains(&name) {
+                    if declared_var_names_set.insert(name) {
                         // i. Append vn to declaredVarNames.
                         declared_var_names.push(name);
                     }
@@ -757,8 +749,8 @@ impl ByteCompiler<'_> {
         for function in functions_to_initialize {
             // a. Let fn be the sole element of the BoundNames of f.
             let (name, generator, r#async, parameters, body, scopes, contains_direct_eval) =
-                match &function {
-                    VarScopedDeclaration::FunctionDeclaration(f) => (
+                match function {
+                    VarScopedDeclarationRef::FunctionDeclaration(f) => (
                         f.name(),
                         false,
                         false,
@@ -767,7 +759,7 @@ impl ByteCompiler<'_> {
                         f.scopes().clone(),
                         f.contains_direct_eval(),
                     ),
-                    VarScopedDeclaration::GeneratorDeclaration(f) => (
+                    VarScopedDeclarationRef::GeneratorDeclaration(f) => (
                         f.name(),
                         true,
                         false,
@@ -776,7 +768,7 @@ impl ByteCompiler<'_> {
                         f.scopes().clone(),
                         f.contains_direct_eval(),
                     ),
-                    VarScopedDeclaration::AsyncFunctionDeclaration(f) => (
+                    VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => (
                         f.name(),
                         false,
                         true,
@@ -785,7 +777,7 @@ impl ByteCompiler<'_> {
                         f.scopes().clone(),
                         f.contains_direct_eval(),
                     ),
-                    VarScopedDeclaration::AsyncGeneratorDeclaration(f) => (
+                    VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => (
                         f.name(),
                         true,
                         true,
@@ -794,7 +786,7 @@ impl ByteCompiler<'_> {
                         f.scopes().clone(),
                         f.contains_direct_eval(),
                     ),
-                    VarScopedDeclaration::VariableDeclaration(_) => {
+                    VarScopedDeclarationRef::VariableDeclaration(_) => {
                         continue;
                     }
                 };
@@ -809,14 +801,14 @@ impl ByteCompiler<'_> {
                 .strict(self.strict())
                 .in_with(self.in_with)
                 .name_scope(None)
-                .compile(
+                .lazy_interner(self.lazy_interner.clone())
+                .compile_lazy(
                     parameters,
                     body,
                     self.variable_scope.clone(),
                     self.lexical_scope.clone(),
                     &scopes,
                     contains_direct_eval,
-                    self.interner,
                 );
 
             // b. Let fo be InstantiateFunctionObject of f with arguments lexEnv and privateEnv.
@@ -920,13 +912,14 @@ impl ByteCompiler<'_> {
         let var_names = var_declared_names(body);
 
         // 10. Let varDeclarations be the VarScopedDeclarations of code.
-        let var_declarations = var_scoped_declarations(body);
+        let var_declarations = var_scoped_declarations_ref(body);
 
         // 11. Let lexicalNames be the LexicallyDeclaredNames of code.
         let lexical_names = lexically_declared_names(body);
 
         // 12. Let functionNames be a new empty List.
         let mut function_names = Vec::new();
+        let mut function_names_set = FxHashSet::default();
 
         // 13. Let functionsToInitialize be a new empty List.
         let mut functions_to_initialize = Vec::new();
@@ -937,19 +930,23 @@ impl ByteCompiler<'_> {
             // a.i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.
             // a.ii. Let fn be the sole element of the BoundNames of d.
             let (name, function) = match declaration {
-                VarScopedDeclaration::FunctionDeclaration(f) => (f.name(), FunctionSpec::from(f)),
-                VarScopedDeclaration::GeneratorDeclaration(f) => (f.name(), FunctionSpec::from(f)),
-                VarScopedDeclaration::AsyncFunctionDeclaration(f) => {
-                    (f.name(), FunctionSpec::from(f))
+                VarScopedDeclarationRef::FunctionDeclaration(f) => {
+                    (f.name(), FunctionSpec::from(*f))
                 }
-                VarScopedDeclaration::AsyncGeneratorDeclaration(f) => {
-                    (f.name(), FunctionSpec::from(f))
+                VarScopedDeclarationRef::GeneratorDeclaration(f) => {
+                    (f.name(), FunctionSpec::from(*f))
                 }
-                VarScopedDeclaration::VariableDeclaration(_) => continue,
+                VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => {
+                    (f.name(), FunctionSpec::from(*f))
+                }
+                VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => {
+                    (f.name(), FunctionSpec::from(*f))
+                }
+                VarScopedDeclarationRef::VariableDeclaration(_) => continue,
             };
 
             // a.iii. If functionNames does not contain fn, then
-            if !function_names.contains(&name.sym()) {
+            if function_names_set.insert(name.sym()) {
                 // 1. Insert fn as the first element of functionNames.
                 function_names.push(name.sym());
 
@@ -978,7 +975,7 @@ impl ByteCompiler<'_> {
         // 18. Else if hasParameterExpressions is false, then
         else if !has_parameter_expressions {
             //a. If functionNames contains "arguments" or lexicalNames contains "arguments", then
-            if function_names.contains(&arguments) || lexical_names.contains(&arguments) {
+            if function_names_set.contains(&arguments) || lexical_names.contains(&arguments) {
                 // i. Set argumentsObjectNeeded to false.
                 arguments_object_needed = false;
             }
@@ -1043,6 +1040,31 @@ impl ByteCompiler<'_> {
         // 26. Else,
         //    a. Perform ? IteratorBindingInitialization of formals with arguments iteratorRecord and env.
         for (i, parameter) in formals.as_ref().iter().enumerate() {
+            // Fast path for simple local identifier parameters with no default initializer:
+            // emit `GetArgument` directly into the parameter's persistent local register,
+            // avoiding an extra temporary register and `Move` instruction on every call.
+            if !parameter.is_rest_param()
+                && parameter.variable().init().is_none()
+                && let Binding::Identifier(ident) = parameter.variable().binding()
+            {
+                let ident = ident.to_js_string(self.interner());
+                let binding = self.lexical_scope.get_identifier_reference(ident.clone());
+                if binding.local() {
+                    let local_reg = match self.local_binding_registers.get(&binding).copied() {
+                        Some(reg) => reg,
+                        None => {
+                            let reg = self.register_allocator.alloc_persistent();
+                            let idx = reg.index();
+                            self.local_binding_registers.insert(binding, idx);
+                            idx
+                        }
+                    };
+                    self.bytecode
+                        .emit_get_argument((i as u32).into(), local_reg.into());
+                    continue;
+                }
+            }
+
             let value = self.register_allocator.alloc();
             if parameter.is_rest_param() {
                 self.bytecode.emit_rest_parameter_init(value.variable());

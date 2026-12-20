@@ -102,7 +102,13 @@ impl CodeBlock {
                 | Instruction::JumpIfNotLessThanOrEqual { address, .. }
                 | Instruction::JumpIfNotGreaterThan { address, .. }
                 | Instruction::JumpIfNotGreaterThanOrEqual { address, .. }
-                | Instruction::JumpIfNotEqual { address, .. } => {
+                | Instruction::JumpIfNotEqual { address, .. }
+                | Instruction::LoopIncJumpIfLessThan { address, .. }
+                | Instruction::LoopIncJumpIfLessThanOrEqual { address, .. }
+                | Instruction::LoopDecJumpIfGreaterThan { address, .. }
+                | Instruction::LoopDecJumpIfGreaterThanOrEqual { address, .. }
+                | Instruction::LoopAddAssignLocalIncLt { address, .. }
+                | Instruction::LoopAddAssignBindingIncLt { address, .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::None);
                     graph.add_edge(
                         previous_pc,
@@ -203,6 +209,7 @@ impl CodeBlock {
                 | Instruction::GetLengthProperty { .. }
                 | Instruction::GetPropertyByName { .. }
                 | Instruction::PushMethodByName { .. }
+                | Instruction::CallMethod1 { .. }
                 | Instruction::GetPropertyByValue { .. }
                 | Instruction::GetPropertyByValuePush { .. }
                 | Instruction::SetPropertyByName { .. }
@@ -379,7 +386,7 @@ impl CodeBlock {
                     graph.add_node(previous_pc, NodeShape::None, label.into(), Color::None);
                     graph.add_edge(previous_pc, pc, None, Color::None, EdgeStyle::Line);
                 }
-                Instruction::Return => {
+                Instruction::Return | Instruction::ReturnValue { .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::Red);
                 }
                 Instruction::Reserved1

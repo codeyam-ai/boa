@@ -1,17 +1,115 @@
 use crate::{
-    bytecompiler::{Access, BindingAccessOpcode, ByteCompiler, Label, Register, ToJsString},
+    bytecompiler::{
+        Access, BindingAccessOpcode, BindingKind, ByteCompiler, Label, Register, ToJsString,
+    },
     vm::opcode::BindingOpcode,
 };
 use boa_ast::{
     Expression,
     expression::{
         access::{PropertyAccess, PropertyAccessField},
-        operator::{Assign, assign::AssignOp},
+        operator::{
+            Assign,
+            assign::AssignOp,
+            binary::{ArithmeticOp, BinaryOp},
+        },
     },
     scope::BindingLocatorError,
 };
 
 impl ByteCompiler<'_> {
+    /// Returns `true` if evaluating `expr` is guaranteed side-effect-free and cannot observe
+    /// or mutate any variable binding (literals and already-initialized local registers).
+    pub(crate) fn is_pure_local_or_literal(&self, expr: &Expression) -> bool {
+        match expr.flatten() {
+            Expression::Literal(_) => true,
+            Expression::Identifier(ident) if !self.in_with => {
+                let name = ident.to_js_string(self.interner());
+                let binding = self.lexical_scope.get_identifier_reference(name);
+                binding.local() && self.local_binding_registers.contains_key(&binding)
+            }
+            _ => false,
+        }
+    }
+
+    /// Compiles an assignment expression whose result value is discarded (statement position),
+    /// emitting fused `Add`/`Sub` on local registers or `AddAssignBinding`/`SubAssignBinding`
+    /// on mutable lexical bindings when evaluation order is provably preserved.
+    pub(crate) fn compile_assign_discard(&mut self, assign: &Assign) {
+        if !self.in_with
+            && let Ok(Access::Variable { name }) = Access::from_assign_target(assign.lhs())
+        {
+            let fused_op_and_rhs: Option<(bool, &Expression)> = match assign.op() {
+                AssignOp::Add if self.is_pure_local_or_literal(assign.rhs()) => {
+                    Some((true, assign.rhs()))
+                }
+                AssignOp::Sub if self.is_pure_local_or_literal(assign.rhs()) => {
+                    Some((false, assign.rhs()))
+                }
+                AssignOp::Assign => {
+                    if let Expression::Binary(binary) = assign.rhs().flatten()
+                        && let Expression::Identifier(lhs_ident) = binary.lhs().flatten()
+                        && lhs_ident.sym() == name.sym()
+                        && self.is_pure_local_or_literal(binary.rhs())
+                    {
+                        match binary.op() {
+                            BinaryOp::Arithmetic(ArithmeticOp::Add) => Some((true, binary.rhs())),
+                            BinaryOp::Arithmetic(ArithmeticOp::Sub) => Some((false, binary.rhs())),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((is_add, rhs_expr)) = fused_op_and_rhs {
+                let name_str = name.to_js_string(self.interner());
+                let binding = self
+                    .lexical_scope
+                    .get_identifier_reference(name_str.clone());
+                if binding.is_lexical()
+                    && let Ok(mutable_binding) = self.lexical_scope.set_mutable_binding(name_str)
+                {
+                    let mut compiler = self.position_guard(assign);
+                    match compiler.insert_binding(mutable_binding) {
+                        BindingKind::Local(Some(local_reg)) => {
+                            let local_op = local_reg.into();
+                            compiler.compile_expr_operand(rhs_expr, |compiler, rhs_op| {
+                                if is_add {
+                                    compiler.bytecode.emit_add(local_op, local_op, rhs_op);
+                                } else {
+                                    compiler.bytecode.emit_sub(local_op, local_op, rhs_op);
+                                }
+                            });
+                            return;
+                        }
+                        BindingKind::Stack(binding_index) => {
+                            compiler.compile_expr_operand(rhs_expr, |compiler, rhs_op| {
+                                if is_add {
+                                    compiler
+                                        .bytecode
+                                        .emit_add_assign_binding(binding_index.into(), rhs_op);
+                                } else {
+                                    compiler
+                                        .bytecode
+                                        .emit_sub_assign_binding(binding_index.into(), rhs_op);
+                                }
+                            });
+                            return;
+                        }
+                        BindingKind::Global(_) | BindingKind::Local(None) => {}
+                    }
+                }
+            }
+        }
+
+        let tmp = self.register_allocator.alloc();
+        self.compile_assign(assign, &tmp);
+        self.register_allocator.dealloc(tmp);
+    }
+
     pub(crate) fn compile_assign(&mut self, assign: &Assign, dst: &Register) {
         let mut compiler = self.position_guard(assign);
 

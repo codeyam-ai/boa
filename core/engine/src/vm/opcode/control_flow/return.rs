@@ -28,6 +28,35 @@ impl Operation for Return {
     const COST: u8 = 4;
 }
 
+/// `ReturnValue` fuses `SetAccumulator(src)` + `CheckReturn` (when constructing) + `Return`
+/// into a single opcode without pushing/popping the VM stack or cloning the register value.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReturnValue;
+
+impl ReturnValue {
+    #[inline(always)]
+    pub(crate) fn operation(
+        src: RegisterOperand,
+        context: &mut Context,
+    ) -> ControlFlow<CompletionRecord> {
+        let value = context.vm.take_register(src.into());
+        if context.vm.frame().construct() {
+            context.vm.set_return_value(value);
+            if let ControlFlow::Break(rec) = CheckReturn::operation((), context) {
+                return ControlFlow::Break(rec);
+            }
+            return context.handle_return();
+        }
+        context.handle_return_with_value(value)
+    }
+}
+
+impl Operation for ReturnValue {
+    const NAME: &'static str = "ReturnValue";
+    const INSTRUCTION: &'static str = "INST - ReturnValue";
+    const COST: u8 = 4;
+}
+
 /// `CheckReturn` implements the Opcode Operation for `Opcode::CheckReturn`
 ///
 /// Operation:

@@ -1,5 +1,11 @@
 use boa_ast::{
+    Expression, Statement, StatementListItem,
     declaration::Binding,
+    expression::operator::{
+        assign::{AssignOp, AssignTarget},
+        binary::{ArithmeticOp, BinaryOp, RelationalOp},
+        update::{UpdateOp, UpdateTarget},
+    },
     operations::bound_names,
     scope::BindingLocatorError,
     statement::{
@@ -10,7 +16,9 @@ use boa_ast::{
 use boa_interner::Sym;
 
 use crate::{
-    bytecompiler::{Access, BindingAccessOpcode, ByteCompiler, ToJsString},
+    bytecompiler::{
+        Access, BindingAccessOpcode, BindingKind, ByteCompiler, HoistedOperand, Label, ToJsString,
+    },
     vm::opcode::BindingOpcode,
 };
 
@@ -112,13 +120,25 @@ impl ByteCompiler<'_> {
         for_loop: &ForLoop,
         label: Option<Sym>,
         use_expr: bool,
-        let_binding_indices: Option<(Vec<crate::bytecompiler::BindingKind>, Option<u32>)>,
+        let_binding_indices: Option<(Vec<BindingKind>, Option<u32>)>,
     ) {
         self.push_empty_loop_jump_control(use_expr);
 
         // Hoist loop-invariant constants from the condition (e.g. `10` in `i < 10`)
         // so the value is loaded into a register once, not on every iteration.
         let hoisted = self.try_hoist_loop_condition(for_loop.condition());
+
+        // Fast path: invert simple local-counter loops (`for (...; i < limit; i++)`)
+        // into a single entry guard plus a fused `Loop{Inc,Dec}JumpIf*` tail superinstruction.
+        if !self.in_with
+            && !matches!(let_binding_indices, Some((_, Some(_))))
+            && self.try_compile_fused_for_loop_body(for_loop, label, use_expr, hoisted.as_ref())
+        {
+            if let Some(hoisted) = hoisted {
+                self.register_allocator.dealloc(hoisted.register);
+            }
+            return;
+        }
 
         // Per-iteration binding copy: for `for (let i = ...)`, each iteration needs
         // a fresh binding per the spec (important for closures). When the scope requires
@@ -193,6 +213,231 @@ impl ByteCompiler<'_> {
         if let Some(hoisted) = hoisted {
             self.register_allocator.dealloc(hoisted.register);
         }
+    }
+
+    /// Attempts to compile a `for` loop with a local mutable counter (`i++`/`++i`/`i--`/`--i`)
+    /// and a relational comparison against a hoisted or local limit into a bottom-tested loop
+    /// using a single fused `LoopIncJumpIf*` / `LoopDecJumpIf*` tail superinstruction.
+    fn try_compile_fused_for_loop_body(
+        &mut self,
+        for_loop: &ForLoop,
+        label: Option<Sym>,
+        use_expr: bool,
+        hoisted: Option<&HoistedOperand>,
+    ) -> bool {
+        let Some(final_expr) = for_loop.final_expr() else {
+            return false;
+        };
+        let Expression::Update(update) = final_expr.flatten() else {
+            return false;
+        };
+        let UpdateTarget::Identifier(counter_ident) = update.target() else {
+            return false;
+        };
+        let is_inc = matches!(
+            update.op(),
+            UpdateOp::IncrementPost | UpdateOp::IncrementPre
+        );
+
+        let Some(condition) = for_loop.condition() else {
+            return false;
+        };
+        let Expression::Binary(binary) = condition.flatten() else {
+            return false;
+        };
+        let BinaryOp::Relational(rel_op) = binary.op() else {
+            return false;
+        };
+        match (is_inc, rel_op) {
+            (true, RelationalOp::LessThan | RelationalOp::LessThanOrEqual)
+            | (false, RelationalOp::GreaterThan | RelationalOp::GreaterThanOrEqual) => {}
+            _ => return false,
+        }
+
+        let Expression::Identifier(lhs_ident) = binary.lhs().flatten() else {
+            return false;
+        };
+        if lhs_ident.sym() != counter_ident.sym() {
+            return false;
+        }
+
+        let counter_name = counter_ident.to_js_string(self.interner());
+        let counter_binding = self
+            .lexical_scope
+            .get_identifier_reference(counter_name.clone());
+        if !counter_binding.is_lexical()
+            || self
+                .lexical_scope
+                .set_mutable_binding(counter_name)
+                .is_err()
+        {
+            return false;
+        }
+        let BindingKind::Local(Some(counter_reg)) = self.get_binding(&counter_binding) else {
+            return false;
+        };
+        let counter_op = counter_reg.into();
+
+        let limit_ident_sym = if let Expression::Identifier(rhs_ident) = binary.rhs().flatten() {
+            Some(rhs_ident.sym())
+        } else {
+            None
+        };
+
+        let limit_op = if let Some(h) = hoisted
+            && h.is_rhs
+        {
+            h.register.variable()
+        } else if let Expression::Identifier(rhs_ident) = binary.rhs().flatten() {
+            let rhs_name = rhs_ident.to_js_string(self.interner());
+            let rhs_binding = self.lexical_scope.get_identifier_reference(rhs_name);
+            let BindingKind::Local(Some(limit_reg)) = self.get_binding(&rhs_binding) else {
+                return false;
+            };
+            limit_reg.into()
+        } else {
+            return false;
+        };
+
+        self.current_jump_control_mut()
+            .expect("jump_control must exist as it was just pushed")
+            .set_label(label);
+
+        let exit_index = self.next_opcode_location();
+        match rel_op {
+            RelationalOp::LessThan => {
+                self.bytecode
+                    .emit_jump_if_not_less_than(Self::DUMMY_ADDRESS, counter_op, limit_op)
+            }
+            RelationalOp::LessThanOrEqual => self.bytecode.emit_jump_if_not_less_than_or_equal(
+                Self::DUMMY_ADDRESS,
+                counter_op,
+                limit_op,
+            ),
+            RelationalOp::GreaterThan => self.bytecode.emit_jump_if_not_greater_than(
+                Self::DUMMY_ADDRESS,
+                counter_op,
+                limit_op,
+            ),
+            RelationalOp::GreaterThanOrEqual => self
+                .bytecode
+                .emit_jump_if_not_greater_than_or_equal(Self::DUMMY_ADDRESS, counter_op, limit_op),
+            _ => unreachable!(),
+        }
+        let exit = Label { index: exit_index };
+
+        // Detect single-statement `acc += counter` or `acc = acc + counter` body inside
+        // `for (...; counter < limit; counter++)` and fuse body + increment + branch into
+        // a single `LoopAddAssignLocalIncLt` / `LoopAddAssignBindingIncLt` superinstruction.
+        if !use_expr && !self.in_with && is_inc && rel_op == RelationalOp::LessThan {
+            let single_expr = match for_loop.body() {
+                Statement::Expression(expr) => Some(expr),
+                Statement::Block(block) => {
+                    let stmts = block.statement_list().statements();
+                    if stmts.len() == 1
+                        && let StatementListItem::Statement(stmt) = &stmts[0]
+                        && let Statement::Expression(expr) = stmt.as_ref()
+                    {
+                        Some(expr)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some(expr) = single_expr
+                && let Expression::Assign(assign) = expr.flatten()
+                && let AssignTarget::Identifier(acc_ident) = assign.lhs()
+                && acc_ident.sym() != counter_ident.sym()
+                && limit_ident_sym != Some(acc_ident.sym())
+            {
+                let matches_add_counter = match assign.op() {
+                    AssignOp::Add => matches!(
+                        assign.rhs().flatten(),
+                        Expression::Identifier(rhs_id) if rhs_id.sym() == counter_ident.sym()
+                    ),
+                    AssignOp::Assign => matches!(
+                        assign.rhs().flatten(),
+                        Expression::Binary(bin)
+                            if bin.op() == BinaryOp::Arithmetic(ArithmeticOp::Add)
+                                && matches!(bin.lhs().flatten(), Expression::Identifier(l) if l.sym() == acc_ident.sym())
+                                && matches!(bin.rhs().flatten(), Expression::Identifier(r) if r.sym() == counter_ident.sym())
+                    ),
+                    _ => false,
+                };
+
+                if matches_add_counter {
+                    let acc_name = acc_ident.to_js_string(self.interner());
+                    let acc_binding = self
+                        .lexical_scope
+                        .get_identifier_reference(acc_name.clone());
+                    if (acc_binding.is_lexical() || acc_binding.local())
+                        && let Ok(mutable_binding) =
+                            self.lexical_scope.set_mutable_binding(acc_name)
+                    {
+                        let body_start = self.next_opcode_location();
+                        match self.insert_binding(mutable_binding) {
+                            BindingKind::Local(Some(acc_reg)) => {
+                                self.bytecode.emit_loop_add_assign_local_inc_lt(
+                                    body_start,
+                                    acc_reg.into(),
+                                    counter_op,
+                                    limit_op,
+                                );
+                                self.patch_jump(exit);
+                                self.pop_loop_control_info();
+                                return true;
+                            }
+                            BindingKind::Stack(binding_index) => {
+                                self.bytecode.emit_loop_add_assign_binding_inc_lt(
+                                    body_start,
+                                    binding_index.into(),
+                                    counter_op,
+                                    limit_op,
+                                );
+                                self.patch_jump(exit);
+                                self.pop_loop_control_info();
+                                return true;
+                            }
+                            BindingKind::Global(_) | BindingKind::Local(None) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let body_start = self.next_opcode_location();
+        self.compile_stmt(for_loop.body(), use_expr, true);
+
+        let continue_target = self.next_opcode_location();
+        self.current_jump_control_mut()
+            .expect("jump_control must exist as it was just pushed")
+            .set_start_address(continue_target);
+
+        match rel_op {
+            RelationalOp::LessThan => {
+                self.bytecode
+                    .emit_loop_inc_jump_if_less_than(body_start, counter_op, limit_op);
+            }
+            RelationalOp::LessThanOrEqual => {
+                self.bytecode
+                    .emit_loop_inc_jump_if_less_than_or_equal(body_start, counter_op, limit_op);
+            }
+            RelationalOp::GreaterThan => {
+                self.bytecode
+                    .emit_loop_dec_jump_if_greater_than(body_start, counter_op, limit_op);
+            }
+            RelationalOp::GreaterThanOrEqual => {
+                self.bytecode
+                    .emit_loop_dec_jump_if_greater_than_or_equal(body_start, counter_op, limit_op);
+            }
+            _ => unreachable!(),
+        }
+
+        self.patch_jump(exit);
+        self.pop_loop_control_info();
+        true
     }
 
     pub(crate) fn compile_for_in_loop(

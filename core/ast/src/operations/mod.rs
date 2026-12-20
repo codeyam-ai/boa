@@ -1770,6 +1770,64 @@ where
             }
             ControlFlow::Continue(())
         }
+
+        // Nested function bodies are already validated by `FunctionStatementList::parse`;
+        // only inspect their parameter lists when checking an enclosing script/function.
+        fn visit_function_declaration(
+            &mut self,
+            node: &'ast FunctionDeclaration,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())
+        }
+
+        fn visit_function_expression(
+            &mut self,
+            node: &'ast FunctionExpression,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())
+        }
+
+        fn visit_generator_declaration(
+            &mut self,
+            node: &'ast GeneratorDeclaration,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())
+        }
+
+        fn visit_generator_expression(
+            &mut self,
+            node: &'ast GeneratorExpression,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())
+        }
+
+        fn visit_async_function_declaration(
+            &mut self,
+            node: &'ast AsyncFunctionDeclaration,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())
+        }
+
+        fn visit_async_function_expression(
+            &mut self,
+            node: &'ast AsyncFunctionExpression,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())
+        }
+
+        fn visit_async_generator_declaration(
+            &mut self,
+            node: &'ast AsyncGeneratorDeclaration,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())
+        }
+
+        fn visit_async_generator_expression(
+            &mut self,
+            node: &'ast AsyncGeneratorExpression,
+        ) -> ControlFlow<Self::BreakTy> {
+            self.visit_formal_parameter_list(node.parameters())
+        }
     }
 
     let mut visitor = ContainsInvalidObjectLiteral {};
@@ -2317,6 +2375,280 @@ impl<'ast> Visitor<'ast> for TopLevelVarScopedDeclarationsVisitor<'_> {
             LabelledItem::FunctionDeclaration(f) => {
                 self.0
                     .push(VarScopedDeclaration::FunctionDeclaration(f.clone()));
+                ControlFlow::Continue(())
+            }
+        }
+    }
+}
+
+/// Borrowed counterpart to [`VarScopedDeclaration`] that avoids deep-cloning function ASTs
+/// during declaration instantiation and scope analysis.
+#[derive(Debug, Clone, Copy)]
+pub enum VarScopedDeclarationRef<'a> {
+    /// A variable declaration.
+    VariableDeclaration(&'a Variable),
+    /// A function declaration.
+    FunctionDeclaration(&'a FunctionDeclaration),
+    /// A generator declaration.
+    GeneratorDeclaration(&'a GeneratorDeclaration),
+    /// An async function declaration.
+    AsyncFunctionDeclaration(&'a AsyncFunctionDeclaration),
+    /// An async generator declaration.
+    AsyncGeneratorDeclaration(&'a AsyncGeneratorDeclaration),
+}
+
+impl VarScopedDeclarationRef<'_> {
+    /// Returns the linear span of a function-like declaration, if available.
+    #[must_use]
+    pub const fn linear_span(&self) -> Option<LinearSpan> {
+        match self {
+            Self::VariableDeclaration(_) => None,
+            Self::FunctionDeclaration(f) => Some(f.linear_span()),
+            Self::GeneratorDeclaration(f) => Some(f.linear_span()),
+            Self::AsyncFunctionDeclaration(f) => Some(f.linear_span()),
+            Self::AsyncGeneratorDeclaration(f) => Some(f.linear_span()),
+        }
+    }
+
+    /// Returns the bound identifier symbols of this declaration.
+    #[must_use]
+    pub fn bound_names(&self) -> Vec<Sym> {
+        match self {
+            Self::VariableDeclaration(v) => bound_names(*v),
+            Self::FunctionDeclaration(f) => vec![f.name().sym()],
+            Self::GeneratorDeclaration(f) => vec![f.name().sym()],
+            Self::AsyncFunctionDeclaration(f) => vec![f.name().sym()],
+            Self::AsyncGeneratorDeclaration(f) => vec![f.name().sym()],
+        }
+    }
+}
+
+/// Borrowed variant of [`var_scoped_declarations`] that returns references into `node`
+/// without cloning AST nodes.
+#[must_use]
+pub fn var_scoped_declarations_ref<'a, N>(node: &'a N) -> Vec<VarScopedDeclarationRef<'a>>
+where
+    &'a N: Into<NodeRef<'a>>,
+{
+    let mut declarations = Vec::new();
+    let _ = VarScopedDeclarationsRefVisitor(&mut declarations).visit(node.into());
+    declarations
+}
+
+struct VarScopedDeclarationsRefVisitor<'a, 'ast>(&'a mut Vec<VarScopedDeclarationRef<'ast>>);
+
+impl<'ast> Visitor<'ast> for VarScopedDeclarationsRefVisitor<'_, 'ast> {
+    type BreakTy = Infallible;
+
+    fn visit_script(&mut self, node: &'ast Script) -> ControlFlow<Self::BreakTy> {
+        TopLevelVarScopedDeclarationsRefVisitor(self.0).visit_statement_list(node.statements())
+    }
+
+    fn visit_function_body(&mut self, node: &'ast FunctionBody) -> ControlFlow<Self::BreakTy> {
+        TopLevelVarScopedDeclarationsRefVisitor(self.0).visit_statement_list(node.statement_list())
+    }
+
+    fn visit_statement(&mut self, node: &'ast Statement) -> ControlFlow<Self::BreakTy> {
+        match node {
+            Statement::Block(s) => self.visit(s),
+            Statement::Var(s) => self.visit(s),
+            Statement::If(s) => self.visit(s),
+            Statement::DoWhileLoop(s) => self.visit(s),
+            Statement::WhileLoop(s) => self.visit(s),
+            Statement::ForLoop(s) => self.visit(s),
+            Statement::ForInLoop(s) => self.visit(s),
+            Statement::ForOfLoop(s) => self.visit(s),
+            Statement::Switch(s) => self.visit(s),
+            Statement::Labelled(s) => self.visit(s),
+            Statement::Try(s) => self.visit(s),
+            Statement::With(s) => self.visit(s),
+            Statement::Empty
+            | Statement::Debugger
+            | Statement::Expression(_)
+            | Statement::Continue(_)
+            | Statement::Break(_)
+            | Statement::Return(_)
+            | Statement::Throw(_) => ControlFlow::Continue(()),
+        }
+    }
+
+    fn visit_statement_list_item(
+        &mut self,
+        node: &'ast StatementListItem,
+    ) -> ControlFlow<Self::BreakTy> {
+        match node {
+            StatementListItem::Declaration(_) => ControlFlow::Continue(()),
+            StatementListItem::Statement(s) => self.visit(s.as_ref()),
+        }
+    }
+
+    fn visit_var_declaration(&mut self, node: &'ast VarDeclaration) -> ControlFlow<Self::BreakTy> {
+        for var in node.0.as_ref() {
+            self.0
+                .push(VarScopedDeclarationRef::VariableDeclaration(var));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_if(&mut self, node: &'ast crate::statement::If) -> ControlFlow<Self::BreakTy> {
+        self.visit(node.body())?;
+        if let Some(else_node) = node.else_node() {
+            self.visit(else_node)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_do_while_loop(
+        &mut self,
+        node: &'ast crate::statement::DoWhileLoop,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.visit(node.body())?;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_while_loop(
+        &mut self,
+        node: &'ast crate::statement::WhileLoop,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.visit(node.body())?;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_for_loop(
+        &mut self,
+        node: &'ast crate::statement::ForLoop,
+    ) -> ControlFlow<Self::BreakTy> {
+        if let Some(ForLoopInitializer::Var(v)) = node.init() {
+            self.visit(v)?;
+        }
+        self.visit(node.body())?;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_for_in_loop(
+        &mut self,
+        node: &'ast crate::statement::ForInLoop,
+    ) -> ControlFlow<Self::BreakTy> {
+        if let IterableLoopInitializer::Var(var) = node.initializer() {
+            self.0
+                .push(VarScopedDeclarationRef::VariableDeclaration(var));
+        }
+        self.visit(node.body())?;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_for_of_loop(
+        &mut self,
+        node: &'ast crate::statement::ForOfLoop,
+    ) -> ControlFlow<Self::BreakTy> {
+        if let IterableLoopInitializer::Var(var) = node.initializer() {
+            self.0
+                .push(VarScopedDeclarationRef::VariableDeclaration(var));
+        }
+        self.visit(node.body())?;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_with(&mut self, node: &'ast With) -> ControlFlow<Self::BreakTy> {
+        self.visit(node.statement())?;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_switch(&mut self, node: &'ast crate::statement::Switch) -> ControlFlow<Self::BreakTy> {
+        for case in node.cases() {
+            self.visit(case)?;
+        }
+        if let Some(default) = node.default() {
+            self.visit(default)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_case(&mut self, node: &'ast crate::statement::Case) -> ControlFlow<Self::BreakTy> {
+        self.visit(node.body())?;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_labelled_item(&mut self, node: &'ast LabelledItem) -> ControlFlow<Self::BreakTy> {
+        match node {
+            LabelledItem::Statement(s) => self.visit(s),
+            LabelledItem::FunctionDeclaration(_) => ControlFlow::Continue(()),
+        }
+    }
+
+    fn visit_catch(&mut self, node: &'ast crate::statement::Catch) -> ControlFlow<Self::BreakTy> {
+        self.visit(node.block())?;
+        ControlFlow::Continue(())
+    }
+
+    fn visit_module_item(&mut self, node: &'ast ModuleItem) -> ControlFlow<Self::BreakTy> {
+        match node {
+            ModuleItem::ExportDeclaration(decl) => {
+                if let ExportDeclaration::VarStatement(var) = decl.as_ref() {
+                    self.visit_var_declaration(var)?;
+                }
+            }
+            ModuleItem::StatementListItem(item) => {
+                self.visit_statement_list_item(item)?;
+            }
+            ModuleItem::ImportDeclaration(_) => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+struct TopLevelVarScopedDeclarationsRefVisitor<'a, 'ast>(
+    &'a mut Vec<VarScopedDeclarationRef<'ast>>,
+);
+
+impl<'ast> Visitor<'ast> for TopLevelVarScopedDeclarationsRefVisitor<'_, 'ast> {
+    type BreakTy = Infallible;
+
+    fn visit_statement_list_item(
+        &mut self,
+        node: &'ast StatementListItem,
+    ) -> ControlFlow<Self::BreakTy> {
+        match node {
+            StatementListItem::Declaration(d) => {
+                match d.as_ref() {
+                    Declaration::FunctionDeclaration(f) => {
+                        self.0.push(VarScopedDeclarationRef::FunctionDeclaration(f));
+                    }
+                    Declaration::GeneratorDeclaration(f) => {
+                        self.0
+                            .push(VarScopedDeclarationRef::GeneratorDeclaration(f));
+                    }
+                    Declaration::AsyncFunctionDeclaration(f) => {
+                        self.0
+                            .push(VarScopedDeclarationRef::AsyncFunctionDeclaration(f));
+                    }
+                    Declaration::AsyncGeneratorDeclaration(f) => {
+                        self.0
+                            .push(VarScopedDeclarationRef::AsyncGeneratorDeclaration(f));
+                    }
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            }
+            StatementListItem::Statement(statement) => {
+                if let Statement::Labelled(labelled) = statement.as_ref() {
+                    self.visit(labelled)
+                } else {
+                    VarScopedDeclarationsRefVisitor(self.0).visit(statement.as_ref())
+                }
+            }
+        }
+    }
+
+    fn visit_labelled_item(&mut self, node: &'ast LabelledItem) -> ControlFlow<Self::BreakTy> {
+        match node {
+            LabelledItem::Statement(Statement::Labelled(s)) => self.visit(s),
+            LabelledItem::Statement(s) => {
+                VarScopedDeclarationsRefVisitor(self.0).visit(s)?;
+                ControlFlow::Continue(())
+            }
+            LabelledItem::FunctionDeclaration(f) => {
+                self.0.push(VarScopedDeclarationRef::FunctionDeclaration(f));
                 ControlFlow::Continue(())
             }
         }

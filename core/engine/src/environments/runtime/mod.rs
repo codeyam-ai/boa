@@ -529,6 +529,16 @@ impl Context {
         }
     }
 
+    /// Updates an initialized static declarative binding in-place with a single borrow.
+    #[inline]
+    pub(crate) fn update_static_binding_fast<F>(&self, locator: &BindingLocator, f: F) -> bool
+    where
+        F: FnOnce(&JsValue) -> Option<JsValue>,
+    {
+        self.static_declarative_env(locator)
+            .is_some_and(|env| env.try_update_in_place(locator.binding_index(), f))
+    }
+
     /// Assigns a global-object binding (a top-level `var` or an implicit global) by writing
     /// straight into the global object's storage, when that is all `[[Set]]` would do: the
     /// global object has ordinary internal methods and an own, writable data property `name`.

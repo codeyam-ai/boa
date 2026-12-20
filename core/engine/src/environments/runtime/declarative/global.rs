@@ -34,6 +34,22 @@ impl GlobalEnvironment {
         self.bindings.borrow_mut()[index as usize] = Some(value);
     }
 
+    /// Updates an initialized binding in-place with a single mutable borrow.
+    #[inline]
+    pub(crate) fn try_update_in_place<F>(&self, index: u32, f: F) -> bool
+    where
+        F: FnOnce(&JsValue) -> Option<JsValue>,
+    {
+        let mut bindings = self.bindings.borrow_mut();
+        if let Some(slot) = bindings.get_mut(index as usize).and_then(Option::as_mut)
+            && let Some(new_val) = f(slot)
+        {
+            *slot = new_val;
+            return true;
+        }
+        false
+    }
+
     /// Gets the bindings of this poisonable environment.
     pub(crate) const fn bindings(&self) -> &GcRefCell<Vec<Option<JsValue>>> {
         &self.bindings

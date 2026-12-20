@@ -90,6 +90,15 @@ impl DeclarativeEnvironment {
         self.kind.set(index, value);
     }
 
+    /// Updates an initialized binding in-place with a single borrow when supported.
+    #[inline]
+    pub(crate) fn try_update_in_place<F>(&self, index: u32, f: F) -> bool
+    where
+        F: FnOnce(&JsValue) -> Option<JsValue>,
+    {
+        self.kind.try_update_in_place(index, f)
+    }
+
     #[track_caller]
     pub(crate) fn delete_binding(&self, index: u32) -> bool {
         self.kind.delete_binding(index)
@@ -220,6 +229,20 @@ impl DeclarativeEnvironmentKind {
             Self::Global(inner) => inner.set(index, value),
             Self::Function(inner) => inner.set(index, value),
             Self::Module(inner) => inner.set(index, value),
+        }
+    }
+
+    /// Updates an initialized binding in-place with a single borrow when supported.
+    #[inline]
+    pub(crate) fn try_update_in_place<F>(&self, index: u32, f: F) -> bool
+    where
+        F: FnOnce(&JsValue) -> Option<JsValue>,
+    {
+        match self {
+            Self::Lexical(inner) => inner.try_update_in_place(index, f),
+            Self::Global(inner) => inner.try_update_in_place(index, f),
+            Self::Function(inner) => inner.try_update_in_place(index, f),
+            Self::Module(_) => false,
         }
     }
 

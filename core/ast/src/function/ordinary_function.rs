@@ -6,7 +6,8 @@ use crate::{
     operations::{ContainsSymbol, contains},
     scope::{FunctionScopes, Scope},
     scope_analyzer::{
-        analyze_binding_escapes, collect_bindings, optimize_scope_indices_function_constructor,
+        analyze_binding_escapes, collect_bindings, optimize_scope_indices,
+        optimize_scope_indices_function_constructor,
     },
     visitor::{VisitWith, Visitor, VisitorMut},
 };
@@ -45,8 +46,9 @@ impl FunctionDeclaration {
         body: FunctionBody,
         linear_span: LinearSpan,
     ) -> Self {
-        let contains_direct_eval = contains(&parameters, ContainsSymbol::DirectEval)
-            || contains(&body, ContainsSymbol::DirectEval);
+        let contains_direct_eval = (!parameters.as_ref().is_empty()
+            && contains(&parameters, ContainsSymbol::DirectEval))
+            || (!body.is_lazy() && contains(&body, ContainsSymbol::DirectEval));
         Self {
             name,
             parameters,
@@ -97,6 +99,23 @@ impl FunctionDeclaration {
     #[must_use]
     pub const fn contains_direct_eval(&self) -> bool {
         self.contains_direct_eval
+    }
+
+    /// Analyzes the scope of this function declaration against an already-analyzed enclosing
+    /// `scope` (used when lazily parsing a pre-scanned function body on first invocation).
+    ///
+    /// # Errors
+    /// Any scope or binding errors that happened during the analysis.
+    pub fn analyze_scope(
+        &mut self,
+        strict: bool,
+        scope: &Scope,
+        interner: &Interner,
+    ) -> Result<(), &'static str> {
+        collect_bindings(self, strict, false, scope, interner)?;
+        analyze_binding_escapes(self, false, scope.clone(), interner)?;
+        optimize_scope_indices(self, scope);
+        Ok(())
     }
 }
 
@@ -200,8 +219,9 @@ impl FunctionExpression {
         has_binding_identifier: bool,
         span: Span,
     ) -> Self {
-        let contains_direct_eval = contains(&parameters, ContainsSymbol::DirectEval)
-            || contains(&body, ContainsSymbol::DirectEval);
+        let contains_direct_eval = (!parameters.as_ref().is_empty()
+            && contains(&parameters, ContainsSymbol::DirectEval))
+            || (!body.is_lazy() && contains(&body, ContainsSymbol::DirectEval));
         Self {
             name,
             parameters,

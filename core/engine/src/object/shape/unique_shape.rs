@@ -63,6 +63,13 @@ impl UniqueShape {
         &self.inner.property_table
     }
 
+    /// Pre-reserves capacity in the unique property table for batch insertions (e.g. globals).
+    pub(crate) fn reserve_properties(&self, additional: usize) {
+        let mut table = self.inner.property_table.borrow_mut();
+        table.map.reserve(additional);
+        table.keys.reserve(additional);
+    }
+
     /// Inserts a new property into the [`UniqueShape`].
     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
         let mut property_table = self.property_table().borrow_mut();

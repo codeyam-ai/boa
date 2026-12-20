@@ -660,7 +660,7 @@ impl String {
         for arg in args {
             // a. Let nextString be ? ToString(next).
             // b. Set R to the string-concatenation of R and nextString.
-            string = js_string!(&string, &arg.to_string(context)?);
+            string = JsString::concat_strings(&string, &arg.to_string(context)?);
         }
 
         // 5. Return R.

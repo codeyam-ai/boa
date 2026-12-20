@@ -2239,26 +2239,65 @@ generate_opcodes! {
     Reserved41 => Reserved,
     /// Reserved [`Opcode`].
     Reserved42 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved43 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved44 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved45 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved46 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved47 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved48 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved49 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved50 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved51 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved52 => Reserved,
+    /// Register-based 1-argument method call `dst = object.<ic>(arg)` for hot collection methods.
+    CallMethod1 {
+        dst: RegisterOperand,
+        object: RegisterOperand,
+        ic_index: IndexOperand,
+        arg: RegisterOperand
+    },
+    /// Fused `for (let i = ...; i < limit; i++) { local += i; }` loop superinstruction.
+    LoopAddAssignLocalIncLt {
+        address: Address,
+        acc: RegisterOperand,
+        counter: RegisterOperand,
+        limit: RegisterOperand
+    },
+    /// Fused `for (let i = ...; i < limit; i++) { binding += i; }` loop superinstruction.
+    LoopAddAssignBindingIncLt {
+        address: Address,
+        binding_index: IndexOperand,
+        counter: RegisterOperand,
+        limit: RegisterOperand
+    },
+    /// Fused `SetAccumulator(src)` + `CheckReturn` (when constructing) + `Return`.
+    ReturnValue {
+        src: RegisterOperand
+    },
+    /// Fused `IncrementLoopIteration` + `++counter` + jump to `address` if `counter < limit`.
+    LoopIncJumpIfLessThan {
+        address: Address,
+        counter: RegisterOperand,
+        limit: RegisterOperand
+    },
+    /// Fused `IncrementLoopIteration` + `++counter` + jump to `address` if `counter <= limit`.
+    LoopIncJumpIfLessThanOrEqual {
+        address: Address,
+        counter: RegisterOperand,
+        limit: RegisterOperand
+    },
+    /// Fused `IncrementLoopIteration` + `--counter` + jump to `address` if `counter > limit`.
+    LoopDecJumpIfGreaterThan {
+        address: Address,
+        counter: RegisterOperand,
+        limit: RegisterOperand
+    },
+    /// Fused `IncrementLoopIteration` + `--counter` + jump to `address` if `counter >= limit`.
+    LoopDecJumpIfGreaterThanOrEqual {
+        address: Address,
+        counter: RegisterOperand,
+        limit: RegisterOperand
+    },
+    /// Fused `binding += rhs` on a mutable static lexical binding.
+    AddAssignBinding {
+        binding_index: IndexOperand,
+        rhs: RegisterOperand
+    },
+    /// Fused `binding -= rhs` on a mutable static lexical binding.
+    SubAssignBinding {
+        binding_index: IndexOperand,
+        rhs: RegisterOperand
+    },
     /// Look up a method property by name on `value` and push `this` (`value`)
     /// followed by the property value onto the stack for a method call.
     ///

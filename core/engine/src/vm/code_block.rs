@@ -12,9 +12,13 @@ use crate::{
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_gc::{Finalize, Gc, Trace, empty_trace};
+use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
 use itertools::Itertools;
-use std::{cell::Cell, fmt::Display, fmt::Write as _};
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Display,
+    fmt::Write as _,
+};
 use thin_vec::ThinVec;
 
 use super::{
@@ -50,6 +54,9 @@ bitflags! {
 
         /// If the function requires a function scope.
         const HAS_FUNCTION_SCOPE = 0b1_0000_0000;
+
+        /// Bytecode has not been compiled yet; `CodeBlock::lazy` holds the AST + scopes.
+        const IS_LAZY = 0b10_0000_0000;
 
         /// Trace instruction execution to `stdout`.
         #[cfg(feature = "trace")]
@@ -169,6 +176,13 @@ pub struct CodeBlock {
     // Used for identifying anonymous functions in compiled output and call frames.
     pub(crate) debug_id: u64,
 
+    /// Pending AST and scope metadata for lazily compiled functions (`CodeBlockFlags::IS_LAZY`).
+    #[unsafe_ignore_trace]
+    pub(crate) lazy: RefCell<Option<Box<crate::bytecompiler::LazyFunctionData>>>,
+
+    /// Cached compiled `CodeBlock` populated on first invocation of a lazy stub.
+    pub(crate) compiled: GcRefCell<Option<Gc<CodeBlock>>>,
+
     #[cfg(feature = "trace")]
     #[unsafe_ignore_trace]
     pub(crate) traced: Cell<bool>,
@@ -202,9 +216,106 @@ impl CodeBlock {
             global_fns: Box::default(),
             global_vars: Box::default(),
             debug_id: CodeBlock::get_next_codeblock_id(),
+            lazy: RefCell::new(None),
+            compiled: GcRefCell::new(None),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         }
+    }
+
+    /// Returns `true` if this `CodeBlock` is an uncompiled lazy function stub.
+    #[inline]
+    pub(crate) fn is_lazy(&self) -> bool {
+        self.flags.get().contains(CodeBlockFlags::IS_LAZY)
+    }
+
+    /// Compiles a lazy `CodeBlock` stub on first call (or returns its cached compilation).
+    #[cold]
+    pub(crate) fn compile_lazy(&self, interner: &mut boa_interner::Interner) -> Gc<Self> {
+        if let Some(compiled) = self.compiled.borrow().as_ref() {
+            return compiled.clone();
+        }
+        let data = self
+            .lazy
+            .borrow_mut()
+            .take()
+            .expect("lazy CodeBlock must carry LazyFunctionData before first compile");
+        let compile_with_interner =
+            |data: crate::bytecompiler::LazyFunctionData, interner: &mut boa_interner::Interner| {
+                match data.body {
+                    crate::bytecompiler::LazyFunctionBody::Parsed {
+                        body,
+                        scopes,
+                        contains_direct_eval,
+                    } => data.compiler.compile(
+                        &data.parameters,
+                        &body,
+                        data.variable_environment,
+                        data.lexical_environment,
+                        &scopes,
+                        contains_direct_eval,
+                        interner,
+                    ),
+                    crate::bytecompiler::LazyFunctionBody::Prescanned {
+                        body_span,
+                        outer_scope,
+                    } => {
+                        let utf16 = data
+                            .compiler
+                            .spanned_source_text
+                            .code_points_at(body_span)
+                            .expect("pre-scanned function body must have source text");
+                        let mut parser =
+                            boa_parser::Parser::new(boa_parser::Source::from_utf16(utf16));
+                        if data.compiler.strict {
+                            parser.set_strict();
+                        }
+                        let parsed_body = parser
+                            .parse_function_body(interner, false, false)
+                            .expect("pre-scanned function body must be valid ECMAScript");
+                        let dummy_pos = boa_ast::Position::new(1, 1);
+                        let mut decl = boa_ast::function::FunctionDeclaration::new(
+                            boa_ast::expression::Identifier::new(
+                                boa_interner::Sym::EMPTY_STRING,
+                                boa_ast::Span::new(dummy_pos, dummy_pos),
+                            ),
+                            data.parameters,
+                            parsed_body,
+                            body_span,
+                        );
+                        decl.analyze_scope(data.compiler.strict, &outer_scope, interner)
+                            .expect("pre-scanned function body scope analysis must succeed");
+                        data.compiler.compile(
+                            decl.parameters(),
+                            decl.body(),
+                            data.variable_environment,
+                            data.lexical_environment,
+                            decl.scopes(),
+                            decl.contains_direct_eval(),
+                            interner,
+                        )
+                    }
+                }
+            };
+
+        let compiled = if let Some(shared_interner) = data.interner.clone() {
+            let mut guard = shared_interner.borrow_mut();
+            let script_interner = guard
+                .as_mut()
+                .expect("reusable script lazy interner must be populated after compilation");
+            compile_with_interner(*data, script_interner)
+        } else {
+            compile_with_interner(*data, interner)
+        };
+        let preserved = self.flags.get()
+            & (CodeBlockFlags::IS_CLASS_CONSTRUCTOR
+                | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
+                | CodeBlockFlags::IN_CLASS_FIELD_INITIALIZER);
+        if !preserved.is_empty() {
+            compiled.flags.set(compiled.flags.get() | preserved);
+        }
+        *self.compiled.borrow_mut() = Some(compiled.clone());
+        compiled
     }
 
     /// Retrieves the name associated with this code block.
@@ -491,6 +602,57 @@ impl CodeBlock {
             | Instruction::JumpIfNotEqual { address, lhs, rhs } => {
                 format!("lhs:{lhs}, rhs:{rhs}, address:{address}")
             }
+            Instruction::LoopIncJumpIfLessThan {
+                address,
+                counter,
+                limit,
+            }
+            | Instruction::LoopIncJumpIfLessThanOrEqual {
+                address,
+                counter,
+                limit,
+            }
+            | Instruction::LoopDecJumpIfGreaterThan {
+                address,
+                counter,
+                limit,
+            }
+            | Instruction::LoopDecJumpIfGreaterThanOrEqual {
+                address,
+                counter,
+                limit,
+            } => {
+                format!("counter:{counter}, limit:{limit}, address:{address}")
+            }
+            Instruction::AddAssignBinding { binding_index, rhs }
+            | Instruction::SubAssignBinding { binding_index, rhs } => {
+                let index = usize::from(*binding_index);
+                format!(
+                    "binding:{index:04}:'{}', rhs:{rhs}",
+                    self.bindings[index].name().to_std_string_escaped()
+                )
+            }
+            Instruction::LoopAddAssignBindingIncLt {
+                address,
+                binding_index,
+                counter,
+                limit,
+            } => {
+                let index = usize::from(*binding_index);
+                format!(
+                    "binding:{index:04}:'{}', counter:{counter}, limit:{limit}, address:{address}",
+                    self.bindings[index].name().to_std_string_escaped()
+                )
+            }
+            Instruction::LoopAddAssignLocalIncLt {
+                address,
+                acc,
+                counter,
+                limit,
+            } => {
+                format!("acc:{acc}, counter:{counter}, limit:{limit}, address:{address}")
+            }
+            Instruction::ReturnValue { src } => format!("src:{src}"),
             Instruction::Case {
                 address,
                 value,
@@ -659,6 +821,15 @@ impl CodeBlock {
             Instruction::PushMethodByName { value, ic_index } => {
                 let ic = &self.ic[u32::from(*ic_index) as usize];
                 format!("value:{value}, ic:{ic}")
+            }
+            Instruction::CallMethod1 {
+                dst,
+                object,
+                ic_index,
+                arg,
+            } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("dst:{dst}, object:{object}, ic:{ic}, arg:{arg}")
             }
             Instruction::GetPropertyByNameWithThis {
                 dst,
@@ -937,17 +1108,7 @@ impl CodeBlock {
             | Instruction::Reserved39
             | Instruction::Reserved40
             | Instruction::Reserved41
-            | Instruction::Reserved42
-            | Instruction::Reserved43
-            | Instruction::Reserved44
-            | Instruction::Reserved45
-            | Instruction::Reserved46
-            | Instruction::Reserved47
-            | Instruction::Reserved48
-            | Instruction::Reserved49
-            | Instruction::Reserved50
-            | Instruction::Reserved51
-            | Instruction::Reserved52 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved42 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }
@@ -1178,17 +1339,29 @@ pub(crate) fn create_function_object(
 /// because it constructs the function from a pre-initialized object template,
 /// with all the properties and prototype set.
 pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Context) -> JsObject {
+    let environments = context.vm.frame().environments.snapshot_for_closure();
+    let script_or_module = context.get_active_script_or_module();
+    create_function_object_fast_with_env(code, environments, script_or_module, context)
+}
+
+/// Variant of [`create_function_object_fast`] taking pre-snapshotted `environments` and
+/// `script_or_module` so batch global function instantiation avoids re-snapshotting per function.
+pub(crate) fn create_function_object_fast_with_env(
+    code: Gc<CodeBlock>,
+    environments: crate::environments::EnvironmentStack,
+    script_or_module: Option<crate::vm::ActiveRunnable>,
+    context: &mut Context,
+) -> JsObject {
     let name: JsValue = code.name().clone().into();
     let length: JsValue = code.length.into();
-
-    let script_or_module = context.get_active_script_or_module();
 
     let is_async = code.is_async();
     let is_generator = code.is_generator();
     let has_prototype_property = code.has_prototype_property();
+    let is_class_constructor = code.is_class_constructor();
     let function = OrdinaryFunction::new(
         code,
-        context.vm.frame().environments.snapshot_for_closure(),
+        environments,
         script_or_module,
         context.realm().clone(),
     );
@@ -1222,7 +1395,9 @@ pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Con
             .templates()
             .function()
             .create(function, vec![length, name])
-    } else {
+    } else if is_class_constructor {
+        // Class constructors keep eager `CONSTRUCTOR_METHODS` so `cached_instance_shape`
+        // takes the ordinary `__get__` fast path.
         let prototype = context
             .intrinsics()
             .templates()
@@ -1238,5 +1413,15 @@ pub(crate) fn create_function_object_fast(code: Gc<CodeBlock>, context: &mut Con
         prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
 
         constructor
+    } else {
+        // Defer `.prototype` object creation until the `prototype` property is actually
+        // observed or the function is constructed (`new f()`), avoiding an extra `JsObject`
+        // allocation for every uncalled function declaration.
+        let function = function.with_lazy_prototype();
+        context
+            .intrinsics()
+            .templates()
+            .function()
+            .create(function, vec![length, name])
     }
 }

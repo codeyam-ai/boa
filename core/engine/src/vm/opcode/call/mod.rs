@@ -182,154 +182,274 @@ impl Operation for CallEvalSpread {
 pub(crate) struct Call;
 
 impl Call {
-    /// Fast in-place execution for non-reentrant leaf `Map`/`Set` prototype methods.
-    /// Operates directly on the VM stack slice without allocating argument buffers,
-    /// cloning `this`/`func`, or pushing shadow-stack entries on the happy path.
-    /// Returns `Some(Ok(()))` if handled, `None` to fall through to normal `__call__`.
+    /// Combined fast path for `Opcode::Call` that inspects `stack[base + 1]` once and
+    /// dispatches either a compiled `OrdinaryFunction` directly onto the VM frame stack or
+    /// a non-reentrant leaf collection method (`Array.prototype.push`, `Map`/`Set` hot ops)
+    /// directly in place on the VM stack.
     #[inline]
-    fn try_leaf_collection_call(
-        argument_count: usize,
-        context: &mut Context,
-    ) -> Option<JsResult<()>> {
+    fn try_fast_call(argument_count: usize, context: &mut Context) -> Option<JsResult<()>> {
         use crate::{
             builtins::{
-                Map, Set, canonicalize_keyed_collection_key, map::ordered_map::OrderedMap,
+                Array, Map, Set, canonicalize_keyed_collection_key,
+                function::{OrdinaryFunction, ThisMode, function_call},
+                map::ordered_map::OrderedMap,
                 set::ordered_set::OrderedSet,
             },
             native_function::{NativeFunctionObject, native_function_call},
+            vm::{CallFrame, CallFrameFlags},
         };
 
         let stack_len = context.vm.stack.stack.len();
         let base = stack_len - argument_count - 2;
         // Stack layout: [..., this (base), func (base+1), arg0 (base+2), ...]
-        let fn_ptr = {
+        let ordinary_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> = function_call;
+        let native_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> = native_function_call;
+
+        enum FastTarget {
+            Ordinary(
+                boa_gc::Gc<crate::vm::CodeBlock>,
+                crate::environments::EnvironmentStack,
+                Option<crate::vm::ActiveRunnable>,
+                crate::realm::Realm,
+            ),
+            Native(crate::native_function::NativeFunctionPointer),
+        }
+
+        let target = {
             let func_obj = context.vm.stack.stack[base + 1].as_object_borrowed()?;
-            let native_call: fn(
-                &JsObject,
-                usize,
-                &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
-            ) -> JsResult<crate::object::internal_methods::CallValue> = native_function_call;
-            if !std::ptr::fn_addr_eq(func_obj.vtable().__call__, native_call) {
+            let vcall = func_obj.vtable().__call__;
+            if std::ptr::fn_addr_eq(vcall, ordinary_call) {
+                let function = func_obj.downcast_ref::<OrdinaryFunction>()?;
+                if function.code.is_lazy()
+                    || function.code.is_class_constructor()
+                    || function.code.has_binding_identifier()
+                    || function.code.has_function_scope()
+                {
+                    return None;
+                }
+                FastTarget::Ordinary(
+                    function.code.clone(),
+                    function.environments.clone(),
+                    function.script_or_module.clone(),
+                    function.realm().clone(),
+                )
+            } else if std::ptr::fn_addr_eq(vcall, native_call) {
+                let nf = func_obj.downcast_ref::<NativeFunctionObject>()?;
+                if nf.constructor.is_some() {
+                    return None;
+                }
+                FastTarget::Native(nf.f.as_fn_ptr()?)
+            } else {
                 return None;
             }
-            let nf = func_obj.downcast_ref::<NativeFunctionObject>()?;
-            if nf.constructor.is_some() {
-                return None;
-            }
-            nf.f.as_fn_ptr()?
         };
 
-        let map_set: crate::native_function::NativeFunctionPointer = Map::set;
-        if std::ptr::fn_addr_eq(fn_ptr, map_set) {
-            {
-                let (head, args) = context.vm.stack.stack.split_at_mut(base + 2);
-                let this_obj = head[base].as_object_borrowed()?;
-                let mut map = this_obj.downcast_mut::<OrderedMap<JsValue>>()?;
-                let key = if argument_count > 0 {
-                    let raw = std::mem::replace(&mut args[0], JsValue::undefined());
-                    if raw.as_i32().is_some() {
-                        raw
-                    } else {
-                        canonicalize_keyed_collection_key(raw)
-                    }
-                } else {
-                    JsValue::undefined()
-                };
-                let val = if argument_count > 1 {
-                    std::mem::replace(&mut args[1], JsValue::undefined())
-                } else {
-                    JsValue::undefined()
-                };
-                map.insert(key, val);
-            }
-            // Return value is `this`, which is already sitting at `stack[base]`.
-            context.vm.stack.stack.truncate(base + 1);
-            return Some(Ok(()));
-        }
-        let set_add: crate::native_function::NativeFunctionPointer = Set::add;
-        if std::ptr::fn_addr_eq(fn_ptr, set_add) {
-            {
-                let (head, args) = context.vm.stack.stack.split_at_mut(base + 2);
-                let this_obj = head[base].as_object_borrowed()?;
-                let mut set = this_obj.downcast_mut::<OrderedSet>()?;
-                let val = if argument_count > 0 {
-                    let raw = std::mem::replace(&mut args[0], JsValue::undefined());
-                    if raw.as_i32().is_some() {
-                        raw
-                    } else {
-                        canonicalize_keyed_collection_key(raw)
-                    }
-                } else {
-                    JsValue::undefined()
-                };
-                set.add(val);
-            }
-            // Return value is `this`, which is already sitting at `stack[base]`.
-            context.vm.stack.stack.truncate(base + 1);
-            return Some(Ok(()));
-        }
-        let map_get: crate::native_function::NativeFunctionPointer = Map::get;
-        if std::ptr::fn_addr_eq(fn_ptr, map_get) {
-            let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
-            let map = this_obj.downcast_ref::<OrderedMap<JsValue>>()?;
-            let result = if argument_count > 0 {
-                map.get(&context.vm.stack.stack[base + 2])
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                map.get(&JsValue::undefined()).cloned().unwrap_or_default()
-            };
-            drop(map);
-            drop(this_obj);
-            context.vm.stack.stack[base] = result;
-            context.vm.stack.stack.truncate(base + 1);
-            return Some(Ok(()));
-        }
-        let set_has: crate::native_function::NativeFunctionPointer = Set::has;
-        if std::ptr::fn_addr_eq(fn_ptr, set_has) {
-            let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
-            let set = this_obj.downcast_ref::<OrderedSet>()?;
-            let hit = if argument_count > 0 {
-                set.contains(&context.vm.stack.stack[base + 2])
-            } else {
-                set.contains(&JsValue::undefined())
-            };
-            drop(set);
-            drop(this_obj);
-            context.vm.stack.stack[base] = JsValue::from(hit);
-            context.vm.stack.stack.truncate(base + 1);
-            return Some(Ok(()));
-        }
-        let map_has: crate::native_function::NativeFunctionPointer = Map::has;
-        if std::ptr::fn_addr_eq(fn_ptr, map_has) {
-            let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
-            let map = this_obj.downcast_ref::<OrderedMap<JsValue>>()?;
-            let hit = if argument_count > 0 {
-                map.contains_key(&context.vm.stack.stack[base + 2])
-            } else {
-                map.contains_key(&JsValue::undefined())
-            };
-            drop(map);
-            drop(this_obj);
-            context.vm.stack.stack[base] = JsValue::from(hit);
-            context.vm.stack.stack.truncate(base + 1);
-            return Some(Ok(()));
-        }
+        match target {
+            FastTarget::Ordinary(code, environments, script_or_module, realm) => {
+                if let Err(err) = context.check_runtime_limits() {
+                    return Some(Err(err));
+                }
 
-        None
+                let lexical_this = code.this_mode == ThisMode::Lexical;
+                let flags = if lexical_this {
+                    CallFrameFlags::empty()
+                } else if code.strict() {
+                    CallFrameFlags::THIS_VALUE_CACHED
+                } else {
+                    let this_val = context.vm.stack.stack[base].clone();
+                    if this_val.is_null_or_undefined() {
+                        context.vm.stack.stack[base] = realm.global_this().clone().into();
+                        CallFrameFlags::THIS_VALUE_CACHED
+                    } else if this_val.is_object() {
+                        CallFrameFlags::THIS_VALUE_CACHED
+                    } else {
+                        let obj = match this_val.to_object(context) {
+                            Ok(o) => o,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        context.vm.stack.stack[base] = obj.into();
+                        CallFrameFlags::THIS_VALUE_CACHED
+                    }
+                };
+
+                let env_fp = environments.len() as u32;
+                let frame = CallFrame::new(code, script_or_module, environments, realm)
+                    .with_argument_count(argument_count as u32)
+                    .with_env_fp(env_fp)
+                    .with_flags(flags);
+
+                context.vm.push_frame(frame);
+                Some(Ok(()))
+            }
+            FastTarget::Native(fn_ptr) => {
+                let array_push: crate::native_function::NativeFunctionPointer = Array::push;
+                if std::ptr::fn_addr_eq(fn_ptr, array_push) {
+                    if Array::array_proto_chain_has_no_indices(context) {
+                        let default_array_shape = context
+                            .intrinsics()
+                            .templates()
+                            .array()
+                            .shape()
+                            .to_addr_usize();
+                        let new_len_opt = {
+                            let (head, args) = context.vm.stack.stack.split_at_mut(base + 2);
+                            let this_obj = head[base].as_object_borrowed()?;
+                            if !this_obj.is_array() {
+                                return None;
+                            }
+                            let mut borrowed = this_obj.borrow_mut();
+                            if !borrowed.extensible
+                                || borrowed.shape().to_addr_usize() != default_array_shape
+                            {
+                                return None;
+                            }
+                            let props = borrowed.properties_mut();
+                            let cur_len = props.storage[0]
+                                .as_i32()
+                                .and_then(|n| u32::try_from(n).ok())?;
+                            if props.indexed_properties.dense_len() != Some(cur_len as usize) {
+                                return None;
+                            }
+                            let new_len = cur_len.checked_add(argument_count as u32)?;
+                            let mut all_dense = true;
+                            for arg in args.iter().take(argument_count) {
+                                if !props.indexed_properties.push_dense(arg) {
+                                    all_dense = false;
+                                    break;
+                                }
+                            }
+                            if all_dense {
+                                props.storage[0] = new_len.into();
+                                Some(new_len)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(new_len) = new_len_opt {
+                            context.vm.stack.stack[base] = new_len.into();
+                            context.vm.stack.stack.truncate(base + 1);
+                            return Some(Ok(()));
+                        }
+                    }
+                    return None;
+                }
+
+                let map_set: crate::native_function::NativeFunctionPointer = Map::set;
+                if std::ptr::fn_addr_eq(fn_ptr, map_set) {
+                    {
+                        let (head, args) = context.vm.stack.stack.split_at_mut(base + 2);
+                        let this_obj = head[base].as_object_borrowed()?;
+                        let mut map = this_obj.downcast_mut::<OrderedMap<JsValue>>()?;
+                        let key = if argument_count > 0 {
+                            let raw = std::mem::replace(&mut args[0], JsValue::undefined());
+                            if raw.as_i32().is_some() {
+                                raw
+                            } else {
+                                canonicalize_keyed_collection_key(raw)
+                            }
+                        } else {
+                            JsValue::undefined()
+                        };
+                        let val = if argument_count > 1 {
+                            std::mem::replace(&mut args[1], JsValue::undefined())
+                        } else {
+                            JsValue::undefined()
+                        };
+                        map.insert(key, val);
+                    }
+                    context.vm.stack.stack.truncate(base + 1);
+                    return Some(Ok(()));
+                }
+                let set_add: crate::native_function::NativeFunctionPointer = Set::add;
+                if std::ptr::fn_addr_eq(fn_ptr, set_add) {
+                    {
+                        let (head, args) = context.vm.stack.stack.split_at_mut(base + 2);
+                        let this_obj = head[base].as_object_borrowed()?;
+                        let mut set = this_obj.downcast_mut::<OrderedSet>()?;
+                        let val = if argument_count > 0 {
+                            let raw = std::mem::replace(&mut args[0], JsValue::undefined());
+                            if raw.as_i32().is_some() {
+                                raw
+                            } else {
+                                canonicalize_keyed_collection_key(raw)
+                            }
+                        } else {
+                            JsValue::undefined()
+                        };
+                        set.add(val);
+                    }
+                    context.vm.stack.stack.truncate(base + 1);
+                    return Some(Ok(()));
+                }
+                let map_get: crate::native_function::NativeFunctionPointer = Map::get;
+                if std::ptr::fn_addr_eq(fn_ptr, map_get) {
+                    let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
+                    let map = this_obj.downcast_ref::<OrderedMap<JsValue>>()?;
+                    let result = if argument_count > 0 {
+                        map.get(&context.vm.stack.stack[base + 2])
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        map.get(&JsValue::undefined()).cloned().unwrap_or_default()
+                    };
+                    drop(map);
+                    drop(this_obj);
+                    context.vm.stack.stack[base] = result;
+                    context.vm.stack.stack.truncate(base + 1);
+                    return Some(Ok(()));
+                }
+                let set_has: crate::native_function::NativeFunctionPointer = Set::has;
+                if std::ptr::fn_addr_eq(fn_ptr, set_has) {
+                    let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
+                    let set = this_obj.downcast_ref::<OrderedSet>()?;
+                    let hit = if argument_count > 0 {
+                        set.contains(&context.vm.stack.stack[base + 2])
+                    } else {
+                        set.contains(&JsValue::undefined())
+                    };
+                    drop(set);
+                    drop(this_obj);
+                    context.vm.stack.stack[base] = JsValue::from(hit);
+                    context.vm.stack.stack.truncate(base + 1);
+                    return Some(Ok(()));
+                }
+                let map_has: crate::native_function::NativeFunctionPointer = Map::has;
+                if std::ptr::fn_addr_eq(fn_ptr, map_has) {
+                    let this_obj = context.vm.stack.stack[base].as_object_borrowed()?;
+                    let map = this_obj.downcast_ref::<OrderedMap<JsValue>>()?;
+                    let hit = if argument_count > 0 {
+                        map.contains_key(&context.vm.stack.stack[base + 2])
+                    } else {
+                        map.contains_key(&JsValue::undefined())
+                    };
+                    drop(map);
+                    drop(this_obj);
+                    context.vm.stack.stack[base] = JsValue::from(hit);
+                    context.vm.stack.stack.truncate(base + 1);
+                    return Some(Ok(()));
+                }
+
+                None
+            }
+        }
     }
 
     #[inline(always)]
     pub(super) fn operation(argument_count: IndexOperand, context: &mut Context) -> JsResult<()> {
         let arg_count: usize = argument_count.into();
-        if let Some(res) = Self::try_leaf_collection_call(arg_count, context) {
+        if let Some(res) = Self::try_fast_call(arg_count, context) {
             return res;
         }
 
-        let func = context
-            .vm
-            .stack
-            .calling_convention_get_function(arg_count);
+        let func = context.vm.stack.calling_convention_get_function(arg_count);
 
         let Some(object) = func.as_object() else {
             return Err(Self::handle_not_callable());
@@ -353,6 +473,245 @@ impl Operation for Call {
     const NAME: &'static str = "Call";
     const INSTRUCTION: &'static str = "INST - Call";
     const COST: u8 = 3;
+}
+
+/// `CallMethod1` implements a register-based 1-argument method call `dst = object.<ic>(arg)`
+/// for hot collection methods (`push`, `add`, `get`, `has`) without cloning `this`/`func`
+/// or pushing/popping the VM stack on the monomorphic native fast path.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallMethod1;
+
+impl CallMethod1 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, object, ic_index, arg): (
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+            RegisterOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        use crate::{
+            builtins::{
+                Array, Map, Set, canonicalize_keyed_collection_key, map::ordered_map::OrderedMap,
+                set::ordered_set::OrderedSet,
+            },
+            native_function::{NativeFunctionObject, native_function_call},
+        };
+
+        let rp = context.vm.frame().rp as usize;
+        let obj_idx = rp + usize::from(object);
+        let arg_idx = rp + usize::from(arg);
+        let dst_idx = rp + usize::from(dst);
+
+        let default_array_shape = context
+            .intrinsics()
+            .templates()
+            .array()
+            .shape()
+            .to_addr_usize();
+
+        enum FastOutcome {
+            ArrayPushDone(u32),
+            OtherNative(crate::native_function::NativeFunctionPointer),
+            Slow,
+        }
+
+        let outcome = {
+            let stack = &context.vm.stack.stack;
+            if let Some(obj_ref) = stack[obj_idx].as_object_borrowed() {
+                let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
+                let native_call: fn(
+                    &JsObject,
+                    usize,
+                    &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+                )
+                    -> JsResult<crate::object::internal_methods::CallValue> = native_function_call;
+                let array_push: crate::native_function::NativeFunctionPointer = Array::push;
+
+                if obj_ref.is_array() {
+                    let mut borrowed = obj_ref.borrow_mut();
+                    let fn_ptr = ic
+                        .with_value_ref(&borrowed, |slot, method_val| {
+                            if slot.attributes.has_get() {
+                                return None;
+                            }
+                            let fn_obj = method_val.as_object_borrowed()?;
+                            if !std::ptr::fn_addr_eq(fn_obj.vtable().__call__, native_call) {
+                                return None;
+                            }
+                            let nf = fn_obj.downcast_ref::<NativeFunctionObject>()?;
+                            if nf.constructor.is_some() {
+                                return None;
+                            }
+                            nf.f.as_fn_ptr()
+                        })
+                        .flatten();
+                    if let Some(fn_ptr) = fn_ptr {
+                        if std::ptr::fn_addr_eq(fn_ptr, array_push)
+                            && borrowed.extensible
+                            && borrowed.shape().to_addr_usize() == default_array_shape
+                            && Array::array_proto_chain_has_no_indices(context)
+                        {
+                            let props = borrowed.properties_mut();
+                            if let Some(cur_len) = props.storage[0]
+                                .as_i32()
+                                .and_then(|n| u32::try_from(n).ok())
+                                && props.indexed_properties.dense_len() == Some(cur_len as usize)
+                                && let Some(new_len) = cur_len.checked_add(1)
+                                && props.indexed_properties.push_dense(&stack[arg_idx])
+                            {
+                                props.storage[0] = new_len.into();
+                                FastOutcome::ArrayPushDone(new_len)
+                            } else {
+                                FastOutcome::Slow
+                            }
+                        } else {
+                            FastOutcome::OtherNative(fn_ptr)
+                        }
+                    } else {
+                        FastOutcome::Slow
+                    }
+                } else {
+                    let borrowed = obj_ref.borrow();
+                    match ic
+                        .with_value_ref(&borrowed, |slot, method_val| {
+                            if slot.attributes.has_get() {
+                                return None;
+                            }
+                            let fn_obj = method_val.as_object_borrowed()?;
+                            if !std::ptr::fn_addr_eq(fn_obj.vtable().__call__, native_call) {
+                                return None;
+                            }
+                            let nf = fn_obj.downcast_ref::<NativeFunctionObject>()?;
+                            if nf.constructor.is_some() {
+                                return None;
+                            }
+                            nf.f.as_fn_ptr()
+                        })
+                        .flatten()
+                    {
+                        Some(fn_ptr) => FastOutcome::OtherNative(fn_ptr),
+                        None => FastOutcome::Slow,
+                    }
+                }
+            } else {
+                FastOutcome::Slow
+            }
+        };
+
+        match outcome {
+            FastOutcome::ArrayPushDone(new_len) => {
+                context.vm.stack.stack[dst_idx] = new_len.into();
+                return Ok(());
+            }
+            FastOutcome::OtherNative(fn_ptr) => {
+                let set_add: crate::native_function::NativeFunctionPointer = Set::add;
+                if std::ptr::fn_addr_eq(fn_ptr, set_add) {
+                    let done = {
+                        let stack = &context.vm.stack.stack;
+                        if let Some(this_obj) = stack[obj_idx].as_object_borrowed()
+                            && let Some(mut set) = this_obj.downcast_mut::<OrderedSet>()
+                        {
+                            let raw = stack[arg_idx].clone();
+                            let val = if raw.as_i32().is_some() {
+                                raw
+                            } else {
+                                canonicalize_keyed_collection_key(raw)
+                            };
+                            set.add(val);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if done {
+                        let this_val = context.vm.stack.stack[obj_idx].clone();
+                        context.vm.stack.stack[dst_idx] = this_val;
+                        return Ok(());
+                    }
+                } else {
+                    let map_get: crate::native_function::NativeFunctionPointer = Map::get;
+                    if std::ptr::fn_addr_eq(fn_ptr, map_get) {
+                        let res_opt = {
+                            let stack = &context.vm.stack.stack;
+                            stack[obj_idx].as_object_borrowed().and_then(|this_obj| {
+                                let map = this_obj.downcast_ref::<OrderedMap<JsValue>>()?;
+                                Some(map.get(&stack[arg_idx]).cloned().unwrap_or_default())
+                            })
+                        };
+                        if let Some(result) = res_opt {
+                            context.vm.stack.stack[dst_idx] = result;
+                            return Ok(());
+                        }
+                    } else {
+                        let set_has: crate::native_function::NativeFunctionPointer = Set::has;
+                        if std::ptr::fn_addr_eq(fn_ptr, set_has) {
+                            let hit_opt = {
+                                let stack = &context.vm.stack.stack;
+                                stack[obj_idx].as_object_borrowed().and_then(|this_obj| {
+                                    let set = this_obj.downcast_ref::<OrderedSet>()?;
+                                    Some(set.contains(&stack[arg_idx]))
+                                })
+                            };
+                            if let Some(hit) = hit_opt {
+                                context.vm.stack.stack[dst_idx] = JsValue::from(hit);
+                                return Ok(());
+                            }
+                        } else {
+                            let map_has: crate::native_function::NativeFunctionPointer = Map::has;
+                            if std::ptr::fn_addr_eq(fn_ptr, map_has) {
+                                let hit_opt = {
+                                    let stack = &context.vm.stack.stack;
+                                    stack[obj_idx].as_object_borrowed().and_then(|this_obj| {
+                                        let map = this_obj.downcast_ref::<OrderedMap<JsValue>>()?;
+                                        Some(map.contains_key(&stack[arg_idx]))
+                                    })
+                                };
+                                if let Some(hit) = hit_opt {
+                                    context.vm.stack.stack[dst_idx] = JsValue::from(hit);
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            FastOutcome::Slow => {}
+        }
+
+        Self::operation_slow((dst, object, ic_index, arg), context)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn operation_slow(
+        (dst, object, ic_index, arg): (
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+            RegisterOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = context.vm.get_register(object.into()).clone();
+        let method_val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, ic_index, context)?;
+        let Some(func_obj) = method_val.as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let arg_val = context.vm.get_register(arg.into()).clone();
+        let result = func_obj.call(&this_val, &[arg_val], context)?;
+        context.vm.set_register(dst.into(), result);
+        Ok(())
+    }
+}
+
+impl Operation for CallMethod1 {
+    const NAME: &'static str = "CallMethod1";
+    const INSTRUCTION: &'static str = "INST - CallMethod1";
+    const COST: u8 = 5;
 }
 
 #[derive(Debug, Clone, Copy)]

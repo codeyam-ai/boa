@@ -37,8 +37,9 @@ impl<'bytes> Source<'static, UTF8Input<&'bytes [u8]>> {
     ///
     /// [slice]: std::slice
     pub fn from_bytes<T: AsRef<[u8]> + ?Sized>(source: &'bytes T) -> Self {
+        let bytes = source.as_ref();
         Self {
-            reader: UTF8Input::new(source.as_ref()),
+            reader: UTF8Input::with_size_hint(bytes, bytes.len()),
             path: None,
         }
     }
@@ -143,6 +144,29 @@ pub trait ReadChar {
     ///
     /// Returns an error if the next input in the input is not a valid unicode code point.
     fn next_char(&mut self) -> io::Result<Option<u32>>;
+
+    /// Optional byte/code-unit length hint used to pre-allocate `SourceText`.
+    #[inline]
+    fn size_hint(&self) -> usize {
+        0
+    }
+
+    /// Returns the currently buffered unread UTF-8 bytes, if this reader maintains a byte buffer.
+    #[inline]
+    fn buffered_slice(&self) -> &[u8] {
+        &[]
+    }
+
+    /// Advances the internal byte buffer by `n` bytes (caller must ensure `n <= buffered_slice().len()`).
+    #[inline]
+    fn advance_buffered(&mut self, _n: usize) {}
+
+    /// Ensures at least `min_bytes` (or until EOF) are contiguous in the internal byte buffer
+    /// and returns the unread slice. Returns `&[]` for readers without a byte buffer.
+    #[inline]
+    fn ensure_buffered(&mut self, _min_bytes: usize) -> io::Result<&[u8]> {
+        Ok(&[])
+    }
 }
 
 #[cfg(test)]

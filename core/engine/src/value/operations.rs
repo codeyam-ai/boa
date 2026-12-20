@@ -1,11 +1,10 @@
 use crate::{
-    Context, JsBigInt, JsResult, JsValue, JsVariant,
+    Context, JsBigInt, JsResult, JsString, JsValue, JsVariant,
     builtins::{
         Number,
         number::{f64_to_int32, f64_to_uint32},
     },
     error::JsNativeError,
-    js_string,
     value::{JsSymbol, Numeric, PreferredType},
 };
 
@@ -23,16 +22,22 @@ impl JsValue {
             (JsVariant::Float64(x), JsVariant::Integer32(y)) => Self::new(x + f64::from(y)),
             (JsVariant::BigInt(x), JsVariant::BigInt(y)) => Self::new(JsBigInt::add(&x, &y)),
 
-            // String concat
-            (JsVariant::String(x), JsVariant::String(y)) => Self::from(js_string!(&x, &y)),
+            // String concat (lazy rope above inline threshold)
+            (JsVariant::String(x), JsVariant::String(y)) => {
+                Self::from(JsString::concat_strings(&x, &y))
+            }
 
             // Slow path:
             (_, _) => {
                 let x = self.to_primitive(context, PreferredType::Default)?;
                 let y = other.to_primitive(context, PreferredType::Default)?;
                 match (x.variant(), y.variant()) {
-                    (JsVariant::String(x), _) => Self::from(js_string!(&x, &y.to_string(context)?)),
-                    (_, JsVariant::String(y)) => Self::from(js_string!(&x.to_string(context)?, &y)),
+                    (JsVariant::String(x), _) => {
+                        Self::from(JsString::concat_strings(&x, &y.to_string(context)?))
+                    }
+                    (_, JsVariant::String(y)) => {
+                        Self::from(JsString::concat_strings(&x.to_string(context)?, &y))
+                    }
                     (_, _) => {
                         match (x.to_numeric(context)?, y.to_numeric(context)?) {
                             (Numeric::Number(x), Numeric::Number(y)) => Self::new(x + y),
@@ -679,7 +684,7 @@ impl JsValue {
     /// Converts the value to a number if possible, using fast bit operations. This is
     /// used for the fast operations to allow mixed i32/f64 values.
     #[inline]
-    fn as_number_cheap(&self) -> Option<f64> {
+    pub(crate) fn as_number_cheap(&self) -> Option<f64> {
         if let Some(i) = self.0.as_integer32() {
             Some(f64::from(i))
         } else {
@@ -687,7 +692,7 @@ impl JsValue {
         }
     }
 
-    /// Fast path for the binary `+` operator (numeric only).
+    /// Fast path for the binary `+` operator (numeric and string/i32 concatenation).
     #[inline]
     #[allow(clippy::float_cmp)]
     pub(crate) fn add_fast(&self, other: &Self) -> Option<Self> {
@@ -697,9 +702,24 @@ impl JsValue {
                     .map_or_else(|| Self::new(f64::from(x) + f64::from(y)), Self::new),
             );
         }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(Self::new(x + y))
+        if let (Some(x), Some(y)) = (self.as_number_cheap(), other.as_number_cheap()) {
+            return Some(Self::new(x + y));
+        }
+        if let Some(x) = self.0.as_string() {
+            if let Some(y) = other.0.as_string() {
+                return Some(Self::from(JsString::concat_strings(&x, &y)));
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(Self::from(JsString::concat_strings(&x, &JsString::from(y))));
+            }
+            return None;
+        }
+        if let Some(y) = other.0.as_string()
+            && let Some(x) = self.0.as_integer32()
+        {
+            return Some(Self::from(JsString::concat_strings(&JsString::from(x), &y)));
+        }
+        None
     }
 
     /// Fast path for the binary `-` operator.

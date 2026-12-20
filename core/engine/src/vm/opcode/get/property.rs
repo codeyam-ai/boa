@@ -7,7 +7,7 @@ use crate::{
     vm::opcode::{IndexOperand, Operation, RegisterOperand},
 };
 
-fn get_by_name_value<const LENGTH: bool>(
+pub(crate) fn get_by_name_value<const LENGTH: bool>(
     object: &JsValue,
     receiver: &JsValue,
     index: IndexOperand,
@@ -35,11 +35,11 @@ fn get_by_name_value<const LENGTH: bool>(
         {
             drop(object_borrowed);
             if slot.attributes.has_get() && result.is_object() {
-                result =
-                    result
-                        .as_object()
-                        .expect("should contain getter")
-                        .call(receiver, &[], context)?;
+                result = result.as_object().expect("should contain getter").call(
+                    receiver,
+                    &[],
+                    context,
+                )?;
             }
             return Ok(result);
         }

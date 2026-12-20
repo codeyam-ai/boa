@@ -163,11 +163,115 @@ fn verify_initialized(locator: &BindingLocator, context: &mut Context) -> JsResu
     if context.is_immutable_global_lexical(locator) {
         return Err(JsNativeError::typ()
             .with_message(format!(
-                "cannot assign to constant binding `{}`",
+                "cannot assign to constant binding '{}'",
                 locator.name().to_std_string_escaped()
             ))
             .into());
     }
 
     Ok(())
+}
+
+/// Fused `binding += rhs` (or `binding = binding + rhs`) on a mutable lexical binding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AddAssignBinding;
+
+impl AddAssignBinding {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (binding_index, rhs): (IndexOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let rhs_val = context.vm.get_register(rhs.into());
+        let locator = &context.vm.frame().code_block().bindings[usize::from(binding_index)];
+        if context.update_static_binding_fast(locator, |lhs| lhs.add_fast(rhs_val)) {
+            return Ok(());
+        }
+        Self::slow_path(binding_index, rhs, context)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_path(
+        binding_index: IndexOperand,
+        rhs: RegisterOperand,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let rhs_val = context.vm.get_register(rhs.into()).clone();
+        let code_block = context.vm.frame().code_block();
+        let mut binding_locator = code_block.bindings[usize::from(binding_index)].clone();
+        let strict = code_block.strict();
+
+        context.find_runtime_binding(&mut binding_locator)?;
+        let lhs = context.get_binding(&binding_locator)?.ok_or_else(|| {
+            let name = binding_locator.name().to_std_string_escaped();
+            JsNativeError::reference().with_message(format!("{name} is not defined"))
+        })?;
+        let value = lhs.add(&rhs_val, context)?;
+
+        let Err(value) = context.set_global_object_binding_fast(&binding_locator, value) else {
+            return Ok(());
+        };
+        verify_initialized(&binding_locator, context)?;
+        context.set_binding(&binding_locator, value, strict)?;
+        Ok(())
+    }
+}
+
+impl Operation for AddAssignBinding {
+    const NAME: &'static str = "AddAssignBinding";
+    const INSTRUCTION: &'static str = "INST - AddAssignBinding";
+    const COST: u8 = 4;
+}
+
+/// Fused `binding -= rhs` (or `binding = binding - rhs`) on a mutable lexical binding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SubAssignBinding;
+
+impl SubAssignBinding {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (binding_index, rhs): (IndexOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let rhs_val = context.vm.get_register(rhs.into());
+        let locator = &context.vm.frame().code_block().bindings[usize::from(binding_index)];
+        if context.update_static_binding_fast(locator, |lhs| lhs.sub_fast(rhs_val)) {
+            return Ok(());
+        }
+        Self::slow_path(binding_index, rhs, context)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn slow_path(
+        binding_index: IndexOperand,
+        rhs: RegisterOperand,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let rhs_val = context.vm.get_register(rhs.into()).clone();
+        let code_block = context.vm.frame().code_block();
+        let mut binding_locator = code_block.bindings[usize::from(binding_index)].clone();
+        let strict = code_block.strict();
+
+        context.find_runtime_binding(&mut binding_locator)?;
+        let lhs = context.get_binding(&binding_locator)?.ok_or_else(|| {
+            let name = binding_locator.name().to_std_string_escaped();
+            JsNativeError::reference().with_message(format!("{name} is not defined"))
+        })?;
+        let value = lhs.sub(&rhs_val, context)?;
+
+        let Err(value) = context.set_global_object_binding_fast(&binding_locator, value) else {
+            return Ok(());
+        };
+        verify_initialized(&binding_locator, context)?;
+        context.set_binding(&binding_locator, value, strict)?;
+        Ok(())
+    }
+}
+
+impl Operation for SubAssignBinding {
+    const NAME: &'static str = "SubAssignBinding";
+    const INSTRUCTION: &'static str = "INST - SubAssignBinding";
+    const COST: u8 = 4;
 }

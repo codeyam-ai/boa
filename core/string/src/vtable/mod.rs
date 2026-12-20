@@ -3,6 +3,9 @@ use crate::iter::CodePointsIter;
 use crate::{JsStr, JsString, JsStringKind};
 use std::ptr::NonNull;
 
+pub(crate) mod rope;
+pub(crate) use rope::RopeString;
+
 mod sequence;
 pub(crate) use sequence::SequenceString;
 

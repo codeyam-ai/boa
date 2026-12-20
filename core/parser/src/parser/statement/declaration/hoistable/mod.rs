@@ -173,6 +173,25 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
             .parse(cursor, interner)?,
     };
 
+    // Fast path for non-strict, plain (non-async, non-generator) FunctionDeclarations:
+    // validate `() { <simple_body> }` directly on the buffered UTF-8 slice without
+    // allocating tokens, AST nodes, or running redundant early-error walks.
+    let can_prescan_body = !cursor.strict()
+        && !c.body_allow_yield()
+        && !c.body_allow_await()
+        && !c.parameters_yield_is_early_error()
+        && !c.parameters_await_is_early_error();
+
+    if can_prescan_body
+        && let Some((body_span, close_end, span)) = cursor.try_prescan_empty_params_and_body()
+    {
+        return Ok((
+            name,
+            FormalParameterList::default(),
+            ast::function::FunctionBody::new_lazy(body_span, close_end, span),
+        ));
+    }
+
     let params_start_position = cursor
         .expect(Punctuator::OpenParen, c.error_context(), interner)?
         .span()
@@ -182,6 +201,17 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
         .parse(cursor, interner)?;
 
     cursor.expect(Punctuator::CloseParen, c.error_context(), interner)?;
+
+    if can_prescan_body
+        && params.is_simple()
+        && let Some((body_span, close_end, span)) = cursor.try_prescan_body()
+    {
+        return Ok((
+            name,
+            params,
+            ast::function::FunctionBody::new_lazy(body_span, close_end, span),
+        ));
+    }
 
     let body = FunctionBody::new(
         c.body_allow_yield(),
@@ -219,7 +249,8 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
 
     // Early Error for BindingIdentifier, because the strictness of the functions body is also
     // relevant for the function parameters.
-    if body.strict() && contains(&params, ContainsSymbol::EvalOrArguments) {
+    let has_params = !params.as_ref().is_empty();
+    if has_params && body.strict() && contains(&params, ContainsSymbol::EvalOrArguments) {
         return Err(Error::lex(LexError::Syntax(
             "unexpected identifier 'eval' or 'arguments' in strict mode".into(),
             params_start_position,
@@ -228,25 +259,29 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
 
     // It is a Syntax Error if any element of the BoundNames of FormalParameters
     // also occurs in the LexicallyDeclaredNames of FunctionBody.
-    name_in_lexically_declared_names(
-        &bound_names(&params),
-        &lexically_declared_names(&body),
-        params_start_position,
-        interner,
-    )?;
+    if has_params {
+        name_in_lexically_declared_names(
+            &bound_names(&params),
+            &lexically_declared_names(&body),
+            params_start_position,
+            interner,
+        )?;
+    }
 
     // It is a Syntax Error if FormalParameters Contains SuperProperty is true.
     // It is a Syntax Error if FunctionBody Contains SuperProperty is true.
     // It is a Syntax Error if FormalParameters Contains SuperCall is true.
     // It is a Syntax Error if FunctionBody Contains SuperCall is true.
-    if contains(&body, ContainsSymbol::Super) || contains(&params, ContainsSymbol::Super) {
+    if contains(&body, ContainsSymbol::Super)
+        || (has_params && contains(&params, ContainsSymbol::Super))
+    {
         return Err(Error::lex(LexError::Syntax(
             "invalid super usage".into(),
             params_start_position,
         )));
     }
 
-    if c.parameters_yield_is_early_error() {
+    if has_params && c.parameters_yield_is_early_error() {
         // It is a Syntax Error if FormalParameters Contains YieldExpression is true.
         if contains(&params, ContainsSymbol::YieldExpression) {
             return Err(Error::lex(LexError::Syntax(
@@ -256,7 +291,7 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
         }
     }
 
-    if c.parameters_await_is_early_error() {
+    if has_params && c.parameters_await_is_early_error() {
         // It is a Syntax Error if FormalParameters Contains AwaitExpression is true.
         if contains(&params, ContainsSymbol::AwaitExpression) {
             return Err(Error::lex(LexError::Syntax(

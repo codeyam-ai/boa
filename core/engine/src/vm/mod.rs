@@ -41,7 +41,7 @@ pub use {
     source_info::{NativeSourceInfo, SourcePath},
 };
 
-pub(crate) use code_block::GlobalFunctionBinding;
+pub(crate) use code_block::{GlobalFunctionBinding, create_function_object_fast_with_env};
 
 mod call_frame;
 mod code_block;
@@ -446,7 +446,7 @@ impl ActiveRunnable {
 impl Vm {
     /// Creates a new virtual machine.
     pub(crate) fn new(realm: Realm) -> Self {
-        let mut frames = Vec::with_capacity(16);
+        let mut frames = Vec::with_capacity(64);
         frames.push(CallFrame::new(
             Gc::new(CodeBlock::new(JsString::default(), 0, true)),
             None,
@@ -455,7 +455,7 @@ impl Vm {
         ));
         Self {
             frames,
-            stack: Stack::new(1024),
+            stack: Stack::new(2048),
             return_value: JsValue::undefined(),
             pending_exception: None,
             runtime_limits: RuntimeLimits::default(),
@@ -903,17 +903,38 @@ impl Context {
         self.handle_throw()
     }
 
+    #[inline]
     fn handle_return(&mut self) -> ControlFlow<CompletionRecord> {
-        let exit_early = self.vm.frame().exit_early();
-        let frame = self.vm.frames.last().expect("frame must exist");
-        self.vm.stack.truncate_to_frame(frame);
-
         let result = self.vm.take_return_value();
-        if exit_early {
+        self.handle_return_with_value(result)
+    }
+
+    #[inline]
+    pub(crate) fn handle_return_with_value(
+        &mut self,
+        result: JsValue,
+    ) -> ControlFlow<CompletionRecord> {
+        let frame = self.vm.frames.last().expect("frame must exist");
+        let flags = frame.flags;
+        let fp = frame.fp as usize;
+
+        if flags.contains(CallFrameFlags::REUSE_ON_RETURN) {
+            let keep_len = frame.rp as usize + frame.code_block.register_count as usize;
+            if self.vm.stack.stack.len() > keep_len {
+                self.vm.stack.stack.truncate(keep_len);
+            }
             return ControlFlow::Break(CompletionRecord::Return(result));
         }
 
-        self.vm.stack.push(result);
+        if flags.contains(CallFrameFlags::EXIT_EARLY) {
+            self.vm.stack.stack.truncate(fp);
+            return ControlFlow::Break(CompletionRecord::Return(result));
+        }
+
+        // Write return value directly into the callee's `this` slot and truncate above it,
+        // avoiding a separate truncate + push capacity check on every JS return.
+        self.vm.stack.stack[fp] = result;
+        self.vm.stack.stack.truncate(fp + 1);
         self.vm.pop_frame().expect("frame must exist");
         ControlFlow::Continue(())
     }
@@ -1029,14 +1050,16 @@ impl Context {
 
     pub(crate) fn run(&mut self) -> CompletionRecord {
         let mut loop_count = 0u32;
-        while let Some(byte) = self
-            .vm
-            .frame()
-            .code_block
-            .bytecode
-            .bytes
-            .get(self.vm.frame().pc as usize)
-        {
+        loop {
+            let (byte, pc) = {
+                let frame = self.vm.frame();
+                let pc = frame.pc as usize;
+                let Some(&byte) = frame.code_block.bytecode.bytes.get(pc) else {
+                    break;
+                };
+                (byte, pc)
+            };
+
             loop_count = loop_count.wrapping_add(1);
             if loop_count.is_multiple_of(1024)
                 && let Some(hook) = &self.interrupt_hook
@@ -1047,23 +1070,390 @@ impl Context {
                 );
             }
 
-            let opcode = Opcode::decode(*byte);
+            #[cfg(any(feature = "trace", feature = "fuzz"))]
+            let flow = {
+                let opcode = Opcode::decode(byte);
+                self.execute_one(
+                    |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc),
+                    opcode,
+                )
+            };
 
-            match self.execute_one(
-                |context, opcode| {
-                    let frame = context.vm.frame();
-                    let pc = frame.pc as usize;
+            #[cfg(not(any(feature = "trace", feature = "fuzz")))]
+            let flow = OPCODE_HANDLERS[byte as usize](self, pc);
 
-                    OPCODE_HANDLERS[opcode as usize](context, pc)
-                },
-                opcode,
-            ) {
-                ControlFlow::Continue(()) => {}
-                ControlFlow::Break(value) => return value,
+            if let ControlFlow::Break(value) = flow {
+                return value;
             }
         }
 
         CompletionRecord::Throw(JsError::from_native(JsNativeError::error()))
+    }
+
+    /// Tight inner dispatch loop taking pre-cached frame metadata from [`OrdinaryCallbackRunner`]
+    /// so repeated invocations of leaf callbacks avoid reloading `CallFrame` metadata on every
+    /// element. Sets `*dirty = true` if any non-leaf opcode executes via `OPCODE_HANDLERS`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_inline_cached(
+        &mut self,
+        mut fp: usize,
+        mut rp: usize,
+        mut arg_count: usize,
+        mut keep_len: usize,
+        mut fast_return: bool,
+        mut bytes_ptr: *const u8,
+        mut bytes_len: usize,
+        mut pc: usize,
+        dirty: &mut bool,
+    ) -> CompletionRecord {
+        #[cfg(any(feature = "trace", feature = "fuzz"))]
+        {
+            *dirty = true;
+            return self.run();
+        }
+
+        #[cfg(not(any(feature = "trace", feature = "fuzz")))]
+        {
+            if self.interrupt_hook.is_some() {
+                *dirty = true;
+                return self.run();
+            }
+
+            loop {
+                loop {
+                    if pc >= bytes_len {
+                        *dirty = true;
+                        return CompletionRecord::Throw(JsError::from_native(
+                            JsNativeError::error(),
+                        ));
+                    }
+                    // SAFETY: `pc < bytes_len`, and `code_block.bytecode.bytes` is immutable
+                    // behind `Gc<CodeBlock>` until a fallback handler pushes/pops a frame.
+                    let byte = unsafe { *bytes_ptr.add(pc) };
+                    let stack = &mut self.vm.stack.stack;
+
+                    match byte {
+                        b if b == Opcode::GetArgument as u8 => {
+                            // SAFETY: bytecode emitter guarantees valid 8-byte operands and in-bounds register.
+                            let (idx, dst) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            let val = if idx < arg_count {
+                                // SAFETY: `fp + 2 + idx` is within the frame's argument slice.
+                                unsafe { stack.get_unchecked(fp + 2 + idx).clone() }
+                            } else {
+                                JsValue::undefined()
+                            };
+                            // SAFETY: `rp + dst` is within the frame's register window.
+                            unsafe {
+                                *stack.get_unchecked_mut(rp + dst) = val;
+                            }
+                            pc += 9;
+                            continue;
+                        }
+                        b if b == Opcode::Move as u8 => {
+                            // SAFETY: bytecode emitter guarantees valid 8-byte register operands.
+                            let (dst, src) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            // SAFETY: `rp + src` and `rp + dst` are within the frame's register window.
+                            let val = unsafe { stack.get_unchecked(rp + src).clone() };
+                            unsafe {
+                                *stack.get_unchecked_mut(rp + dst) = val;
+                            }
+                            pc += 9;
+                            continue;
+                        }
+                        b if b == Opcode::StoreZero as u8 => {
+                            // SAFETY: valid 4-byte register operand emitted by bytecode compiler.
+                            let dst = unsafe {
+                                bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize
+                            };
+                            // SAFETY: `rp + dst` is within the frame's register window.
+                            unsafe {
+                                *stack.get_unchecked_mut(rp + dst) = JsValue::new(0i32);
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        b if b == Opcode::StoreOne as u8 => {
+                            // SAFETY: valid 4-byte register operand emitted by bytecode compiler.
+                            let dst = unsafe {
+                                bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize
+                            };
+                            // SAFETY: `rp + dst` is within the frame's register window.
+                            unsafe {
+                                *stack.get_unchecked_mut(rp + dst) = JsValue::new(1i32);
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        b if b == Opcode::StoreInt8 as u8 => {
+                            // SAFETY: valid 5-byte operands emitted by bytecode compiler.
+                            let (dst, val) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<i8>().read_unaligned(),
+                                )
+                            };
+                            // SAFETY: `rp + dst` is within the frame's register window.
+                            unsafe {
+                                *stack.get_unchecked_mut(rp + dst) = JsValue::new(i32::from(val));
+                            }
+                            pc += 6;
+                            continue;
+                        }
+                        b if b == Opcode::Add as u8 => {
+                            // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
+                            let (dst, lhs_r, rhs_r) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 9).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            // SAFETY: register indices are within the frame's register window.
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let (Some(a), Some(b)) = (lhs.as_i32(), rhs.as_i32()) {
+                                let res = a.checked_add(b).map_or_else(
+                                    || JsValue::new(f64::from(a) + f64::from(b)),
+                                    JsValue::new,
+                                );
+                                // SAFETY: `rp + dst` is within the frame's register window.
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = res;
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                            if let (Some(a), Some(b)) =
+                                (lhs.as_number_cheap(), rhs.as_number_cheap())
+                            {
+                                // SAFETY: `rp + dst` is within the frame's register window.
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = JsValue::new(a + b);
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        b if b == Opcode::Sub as u8 => {
+                            // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
+                            let (dst, lhs_r, rhs_r) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 9).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            // SAFETY: register indices are within the frame's register window.
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let (Some(a), Some(b)) = (lhs.as_i32(), rhs.as_i32()) {
+                                let res = a.checked_sub(b).map_or_else(
+                                    || JsValue::new(f64::from(a) - f64::from(b)),
+                                    JsValue::new,
+                                );
+                                // SAFETY: `rp + dst` is within the frame's register window.
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = res;
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                            if let (Some(a), Some(b)) =
+                                (lhs.as_number_cheap(), rhs.as_number_cheap())
+                            {
+                                // SAFETY: `rp + dst` is within the frame's register window.
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = JsValue::new(a - b);
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        b if b == Opcode::Mul as u8 => {
+                            // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
+                            let (dst, lhs_r, rhs_r) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 9).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            // SAFETY: register indices are within the frame's register window.
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let (Some(a), Some(b)) = (lhs.as_i32(), rhs.as_i32()) {
+                                let res = match a.checked_mul(b) {
+                                    Some(p) if p != 0 || (a >= 0 && b >= 0) => JsValue::new(p),
+                                    _ => JsValue::new(f64::from(a) * f64::from(b)),
+                                };
+                                // SAFETY: `rp + dst` is within the frame's register window.
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = res;
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                            if let (Some(a), Some(b)) =
+                                (lhs.as_number_cheap(), rhs.as_number_cheap())
+                            {
+                                // SAFETY: `rp + dst` is within the frame's register window.
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = JsValue::new(a * b);
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        b if b == Opcode::Mod as u8 => {
+                            // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
+                            let (dst, lhs_r, rhs_r) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 9).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            // SAFETY: register indices are within the frame's register window.
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let (Some(a), Some(b)) = (lhs.as_i32(), rhs.as_i32()) {
+                                let res = if b != 0 && !(a == i32::MIN && b == -1) {
+                                    let r = a % b;
+                                    if r != 0 || a >= 0 {
+                                        JsValue::new(r)
+                                    } else {
+                                        JsValue::new(f64::from(a) % f64::from(b))
+                                    }
+                                } else {
+                                    JsValue::new(f64::from(a) % f64::from(b))
+                                };
+                                // SAFETY: `rp + dst` is within the frame's register window.
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = res;
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                            if let (Some(a), Some(b)) =
+                                (lhs.as_number_cheap(), rhs.as_number_cheap())
+                            {
+                                // SAFETY: `rp + dst` is within the frame's register window.
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = JsValue::new(a % b);
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        b if b == Opcode::StrictEq as u8 => {
+                            // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
+                            let (dst, lhs_r, rhs_r) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 9).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            // SAFETY: register indices are within the frame's register window.
+                            let eq = unsafe {
+                                stack
+                                    .get_unchecked(rp + lhs_r)
+                                    .strict_equals(stack.get_unchecked(rp + rhs_r))
+                            };
+                            // SAFETY: `rp + dst` is within the frame's register window.
+                            unsafe {
+                                *stack.get_unchecked_mut(rp + dst) = JsValue::new(eq);
+                            }
+                            pc += 13;
+                            continue;
+                        }
+                        b if b == Opcode::StrictNotEq as u8 => {
+                            // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
+                            let (dst, lhs_r, rhs_r) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 9).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            // SAFETY: register indices are within the frame's register window.
+                            let ne = !unsafe {
+                                stack
+                                    .get_unchecked(rp + lhs_r)
+                                    .strict_equals(stack.get_unchecked(rp + rhs_r))
+                            };
+                            // SAFETY: `rp + dst` is within the frame's register window.
+                            unsafe {
+                                *stack.get_unchecked_mut(rp + dst) = JsValue::new(ne);
+                            }
+                            pc += 13;
+                            continue;
+                        }
+                        b if b == Opcode::ReturnValue as u8 && fast_return => {
+                            // SAFETY: valid 4-byte register operand emitted by bytecode compiler.
+                            let src = unsafe {
+                                bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize
+                            };
+                            // SAFETY: `rp + src` is within the frame's register window.
+                            let result =
+                                std::mem::take(unsafe { stack.get_unchecked_mut(rp + src) });
+                            if stack.len() > keep_len {
+                                stack.truncate(keep_len);
+                            }
+                            return CompletionRecord::Return(result);
+                        }
+                        _ => {}
+                    }
+
+                    *dirty = true;
+                    self.vm.frame_mut().pc = pc as u32;
+                    let flow = OPCODE_HANDLERS[byte as usize](self, pc);
+                    if let ControlFlow::Break(value) = flow {
+                        return value;
+                    }
+                    break;
+                }
+
+                let frame = self.vm.frame();
+                let bytes = &frame.code_block.bytecode.bytes;
+                fp = frame.fp as usize;
+                rp = frame.rp as usize;
+                arg_count = frame.argument_count as usize;
+                keep_len = rp + frame.code_block.register_count as usize;
+                fast_return = frame.flags.contains(CallFrameFlags::REUSE_ON_RETURN)
+                    && !frame.flags.contains(CallFrameFlags::CONSTRUCT);
+                bytes_ptr = bytes.as_ptr();
+                bytes_len = bytes.len();
+                pc = frame.pc as usize;
+            }
+        }
     }
 
     /// Checks if we haven't exceeded the defined runtime limits.
@@ -1083,6 +1473,302 @@ impl Context {
         }
 
         Ok(())
+    }
+}
+
+/// Reusable inline VM frame runner for calling an ordinary JS callback repeatedly
+/// (e.g. `Array.prototype.map`, `filter`, `forEach`, `reduce`, `Array.from`) without
+/// pushing/popping a `CallFrame`, cloning environments/realms, or resizing the VM stack
+/// on every element.
+pub(crate) struct OrdinaryCallbackRunner {
+    fp: usize,
+    rp: usize,
+    arg_count: usize,
+    keep_len: usize,
+    env_fp: usize,
+    bytes_ptr: *const u8,
+    bytes_len: usize,
+    resolved_this: JsValue,
+    callback_val: JsValue,
+    const_last_arg: Option<JsValue>,
+    dirty: std::cell::Cell<bool>,
+    finished: bool,
+}
+
+impl OrdinaryCallbackRunner {
+    /// Sets up a single reusable `CallFrame` on `context.vm` when `callback` is an ordinary
+    /// JS function with no per-call function scope or binding identifier (covers arrow functions
+    /// and local-only regular functions). Returns `Ok(None)` when the caller should fall back
+    /// to standard `callback.call(...)`.
+    pub(crate) fn try_new(
+        callback: &JsObject,
+        this_arg: &JsValue,
+        arg_count: usize,
+        const_last_arg: Option<JsValue>,
+        context: &mut Context,
+    ) -> JsResult<Option<Self>> {
+        use crate::builtins::function::{OrdinaryFunction, ThisMode, function_call};
+
+        let ordinary_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> = function_call;
+        if !std::ptr::fn_addr_eq(callback.vtable().__call__, ordinary_call) {
+            return Ok(None);
+        }
+
+        let (code, environments, script_or_module, realm) = {
+            let Some(function) = callback.downcast_ref::<OrdinaryFunction>() else {
+                return Ok(None);
+            };
+            if function.code.is_class_constructor()
+                || !function.code.is_ordinary()
+                || function.code.has_binding_identifier()
+                || function.code.has_function_scope()
+            {
+                return Ok(None);
+            }
+            (
+                function.code.clone(),
+                function.environments.clone(),
+                function.script_or_module.clone(),
+                function.realm().clone(),
+            )
+        };
+
+        // Ensure lazy functions are compiled once before entering the element loop.
+        let code = if code.is_lazy() {
+            let compiled = code.compile_lazy(context.interner_mut());
+            if let Some(mut func_mut) = callback.downcast_mut::<OrdinaryFunction>() {
+                func_mut.code = compiled.clone();
+            }
+            if compiled.has_binding_identifier() || compiled.has_function_scope() {
+                return Ok(None);
+            }
+            compiled
+        } else {
+            code
+        };
+
+        let lexical_this = code.this_mode == ThisMode::Lexical;
+        let resolved_this = if lexical_this || code.strict() {
+            this_arg.clone()
+        } else if this_arg.is_null_or_undefined() {
+            realm.global_this().clone().into()
+        } else if this_arg.is_object() {
+            this_arg.clone()
+        } else {
+            // Sloppy non-arrow callbacks box a primitive `thisArg` into a fresh wrapper
+            // object on every invocation per spec; fall back to standard `callback.call`.
+            return Ok(None);
+        };
+
+        context.check_runtime_limits()?;
+
+        let callback_val = JsValue::new(callback.clone());
+        let env_fp = environments.len();
+        let register_count = code.register_count as usize;
+        let bytes_ptr = code.bytecode.bytes.as_ptr();
+        let bytes_len = code.bytecode.bytes.len();
+        let fp = context.vm.stack.stack.len();
+
+        context
+            .vm
+            .stack
+            .stack
+            .reserve(2 + arg_count + register_count);
+        context.vm.stack.stack.push(resolved_this.clone());
+        context.vm.stack.stack.push(callback_val.clone());
+        context
+            .vm
+            .stack
+            .stack
+            .resize(fp + 2 + arg_count + register_count, JsValue::undefined());
+        if let Some(ref last) = const_last_arg {
+            debug_assert!(arg_count > 0);
+            context.vm.stack.stack[fp + 2 + arg_count - 1] = last.clone();
+        }
+
+        let rp = fp + 2 + arg_count;
+        let keep_len = rp + register_count;
+        let mut flags = CallFrameFlags::EXIT_EARLY
+            | CallFrameFlags::REGISTERS_ALREADY_PUSHED
+            | CallFrameFlags::REUSE_ON_RETURN;
+        if !lexical_this {
+            flags |= CallFrameFlags::THIS_VALUE_CACHED;
+        }
+
+        let mut frame = CallFrame::new(code, script_or_module, environments, realm)
+            .with_argument_count(arg_count as u32)
+            .with_env_fp(env_fp as u32)
+            .with_flags(flags);
+        frame.fp = fp as u32;
+        frame.rp = rp as u32;
+
+        context.vm.push_frame(frame);
+        context.vm.host_call_depth += 1;
+
+        Ok(Some(Self {
+            fp,
+            rp,
+            arg_count,
+            keep_len,
+            env_fp,
+            bytes_ptr,
+            bytes_len,
+            resolved_this,
+            callback_val,
+            const_last_arg,
+            dirty: std::cell::Cell::new(false),
+            finished: false,
+        }))
+    }
+
+    /// Prepares the reused frame's stack window and registers for the next invocation.
+    #[inline]
+    fn prepare_invocation(&self, context: &mut Context) {
+        let stack = &mut context.vm.stack.stack;
+        if self.dirty.get() || stack.len() != self.keep_len {
+            self.prepare_invocation_slow(context);
+            return;
+        }
+        // Reset frame registers (skipping persistent r0 = undefined) so uninitialized
+        // locals are clean on every element.
+        let start = self.rp + 1;
+        if start < self.keep_len {
+            for slot in &mut stack[start..self.keep_len] {
+                *slot = JsValue::undefined();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_invocation_slow(&self, context: &mut Context) {
+        let stack = &mut context.vm.stack.stack;
+        if stack.len() != self.keep_len {
+            stack.truncate(self.fp);
+            stack.push(self.resolved_this.clone());
+            stack.push(self.callback_val.clone());
+            stack.resize(self.keep_len, JsValue::undefined());
+            if let Some(ref last) = self.const_last_arg {
+                stack[self.fp + 2 + self.arg_count - 1] = last.clone();
+            }
+        } else {
+            let start = self.rp + 1;
+            if start < self.keep_len {
+                for slot in &mut stack[start..self.keep_len] {
+                    *slot = JsValue::undefined();
+                }
+            }
+        }
+        context.vm.return_value = JsValue::undefined();
+        let frame = context.vm.frame_mut();
+        frame.pc = 0;
+        frame.loop_iteration_count = 0;
+        if frame.environments.len() != self.env_fp {
+            frame.environments.truncate(self.env_fp);
+        }
+        frame.argument_count = self.arg_count as u32;
+        self.dirty.set(false);
+    }
+
+    #[inline]
+    fn invoke(&self, context: &mut Context) -> JsResult<JsValue> {
+        let mut dirty = false;
+        let rec = context.run_inline_cached(
+            self.fp,
+            self.rp,
+            self.arg_count,
+            self.keep_len,
+            true,
+            self.bytes_ptr,
+            self.bytes_len,
+            0,
+            &mut dirty,
+        );
+        if dirty {
+            self.dirty.set(true);
+        }
+        rec.consume()
+    }
+
+    /// Returns `true` if the last callback invocation stayed on the pure-leaf inline path
+    /// (zero side effects, zero property mutations, zero nested calls).
+    #[inline]
+    pub(crate) fn is_pure_leaf(&self) -> bool {
+        !self.dirty.get()
+    }
+
+    /// Invokes the callback with 2 arguments `(arg0, arg1)`.
+    #[inline]
+    pub(crate) fn call_2(
+        &self,
+        arg0: JsValue,
+        arg1: JsValue,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        debug_assert_eq!(self.arg_count, 2);
+        self.prepare_invocation(context);
+        context.vm.stack.stack[self.fp + 2] = arg0;
+        context.vm.stack.stack[self.fp + 3] = arg1;
+        self.invoke(context)
+    }
+
+    /// Invokes the callback with 3 arguments `(arg0, arg1, const_last_arg)`.
+    #[inline]
+    pub(crate) fn call_3_const_last(
+        &self,
+        arg0: JsValue,
+        arg1: JsValue,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        debug_assert_eq!(self.arg_count, 3);
+        debug_assert!(self.const_last_arg.is_some());
+        self.prepare_invocation(context);
+        context.vm.stack.stack[self.fp + 2] = arg0;
+        context.vm.stack.stack[self.fp + 3] = arg1;
+        self.invoke(context)
+    }
+
+    /// Invokes the callback with 4 arguments `(arg0, arg1, arg2, const_last_arg)`.
+    #[inline]
+    pub(crate) fn call_4_const_last(
+        &self,
+        arg0: JsValue,
+        arg1: JsValue,
+        arg2: JsValue,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        debug_assert_eq!(self.arg_count, 4);
+        debug_assert!(self.const_last_arg.is_some());
+        self.prepare_invocation(context);
+        context.vm.stack.stack[self.fp + 2] = arg0;
+        context.vm.stack.stack[self.fp + 3] = arg1;
+        context.vm.stack.stack[self.fp + 4] = arg2;
+        self.invoke(context)
+    }
+
+    /// Pops the reused `CallFrame`, truncates the stack window, and restores `host_call_depth`.
+    /// Must be called on both normal exit and error propagation.
+    #[inline]
+    pub(crate) fn finish(mut self, context: &mut Context) {
+        self.finished = true;
+        context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+        context.vm.pop_frame();
+        if context.vm.stack.stack.len() > self.fp {
+            context.vm.stack.stack.truncate(self.fp);
+        }
+    }
+}
+
+impl Drop for OrdinaryCallbackRunner {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.finished,
+            "OrdinaryCallbackRunner must be explicitly finished before drop"
+        );
     }
 }
 

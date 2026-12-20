@@ -33,6 +33,11 @@ bitflags::bitflags! {
 
         /// If the `this` value has been cached.
         const THIS_VALUE_CACHED = 0b0000_1000;
+
+        /// Keep the frame's prologue, arguments, and register window intact on normal return
+        /// so inline built-in callback loops (e.g. `Array.prototype.map/filter/forEach/reduce`)
+        /// can reuse the exact same `CallFrame` and stack window across elements.
+        const REUSE_ON_RETURN = 0b0001_0000;
     }
 }
 

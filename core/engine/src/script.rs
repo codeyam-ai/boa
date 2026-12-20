@@ -8,7 +8,11 @@
 //! [spec]: https://tc39.es/ecma262/#sec-scripts
 //! [script]: https://tc39.es/ecma262/#sec-script-records
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use rustc_hash::FxHashMap;
 
@@ -25,7 +29,7 @@ use std::ops::ControlFlow;
 
 use crate::{
     Context, HostDefined, JsNativeError, JsResult, JsString, JsValue, Module, SpannedSourceText,
-    bytecompiler::{ByteCompiler, global_declaration_instantiation_context},
+    bytecompiler::{ByteCompiler, LazyInterner, global_declaration_instantiation_context},
     environments::EnvironmentStack,
     js_string,
     realm::Realm,
@@ -139,6 +143,7 @@ impl Script {
                 self.inner.realm.scope(),
                 self.get_source(),
                 self.path(),
+                None,
                 context,
             )?
             .0
@@ -171,29 +176,48 @@ impl Script {
         let realm = context.realm().clone();
         let before = realm.scope().layout();
         let mut reusable = true;
-        // A private copy of the global scope: the compiled code then refers
-        // only to bindings that exist in every realm with the same layout,
-        // and later declarations in this realm never leak into its scopes.
-        // Direct eval resolves names through those scopes at run time, so a
-        // script containing one is analyzed against the live scope instead.
-        let (mut code, source, scope) = parser.parse_script_with_source_and_chosen_scope(
-            |ast| {
-                if contains_direct_eval(ast) {
-                    reusable = false;
-                    realm.scope().clone()
-                } else {
-                    Scope::new_global_from_layout(&before)
-                }
-            },
-            context.interner_mut(),
-        )?;
-        if !context.optimizer_options().is_empty() {
-            context.optimize_statement_list(code.statements_mut());
-        }
+        // Use a dedicated self-contained `Interner` for reusable scripts so lazy inner
+        // functions can compile cleanly when this `CompiledScript` is instantiated in any
+        // later `Context` or `Realm`.
+        let lazy_interner: LazyInterner = Rc::new(RefCell::new(None));
+        let mut script_interner = boa_interner::Interner::default();
+        std::mem::swap(context.interner_mut(), &mut script_interner);
+        let compiled_result = (|| -> JsResult<_> {
+            // A private copy of the global scope: the compiled code then refers
+            // only to bindings that exist in every realm with the same layout,
+            // and later declarations in this realm never leak into its scopes.
+            // Direct eval resolves names through those scopes at run time, so a
+            // script containing one is analyzed against the live scope instead.
+            let (mut code, source, scope) = parser.parse_script_with_source_and_chosen_scope(
+                |ast| {
+                    if contains_direct_eval(ast) {
+                        reusable = false;
+                        realm.scope().clone()
+                    } else {
+                        Scope::new_global_from_layout(&before)
+                    }
+                },
+                context.interner_mut(),
+            )?;
+            if !context.optimizer_options().is_empty() {
+                context.optimize_statement_list(code.statements_mut());
+            }
 
-        let source_text = SourceText::new(source);
-        let (codeblock, annex_b_hoisting) =
-            compile_script(&code, &scope, source_text.clone(), path.as_deref(), context)?;
+            let source_text = SourceText::new(source);
+            let (codeblock, annex_b_hoisting) = compile_script(
+                &code,
+                &scope,
+                source_text.clone(),
+                path.as_deref(),
+                Some(lazy_interner.clone()),
+                context,
+            )?;
+            Ok((codeblock, annex_b_hoisting, source_text, scope))
+        })();
+        std::mem::swap(context.interner_mut(), &mut script_interner);
+        *lazy_interner.borrow_mut() = Some(script_interner);
+
+        let (codeblock, annex_b_hoisting, source_text, scope) = compiled_result?;
         reusable &= !annex_b_hoisting;
 
         if !reusable && scope == *realm.scope() {
@@ -388,6 +412,7 @@ fn compile_script(
     scope: &Scope,
     source_text: SourceText,
     path: Option<&Path>,
+    lazy_interner: Option<LazyInterner>,
     context: &mut Context,
 ) -> JsResult<(Gc<CodeBlock>, bool)> {
     let mut annex_b_function_names = Vec::new();
@@ -410,6 +435,7 @@ fn compile_script(
         spanned_source_text,
         path.map(Path::to_owned).into(),
     );
+    compiler.lazy_interner = lazy_interner;
 
     #[cfg(feature = "annex-b")]
     {

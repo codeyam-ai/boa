@@ -87,6 +87,22 @@ impl FunctionEnvironment {
         self.bindings.borrow_mut()[index as usize] = Some(value);
     }
 
+    /// Updates an initialized binding in-place with a single mutable borrow.
+    #[inline]
+    pub(crate) fn try_update_in_place<F>(&self, index: u32, f: F) -> bool
+    where
+        F: FnOnce(&JsValue) -> Option<JsValue>,
+    {
+        let mut bindings = self.bindings.borrow_mut();
+        if let Some(slot) = bindings.get_mut(index as usize).and_then(Option::as_mut)
+            && let Some(new_val) = f(slot)
+        {
+            *slot = new_val;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn extend_from_compile(&self) {
         let compile_bindings_len = self.scope.num_bindings() as usize;
         let mut bindings = self.bindings.borrow_mut();

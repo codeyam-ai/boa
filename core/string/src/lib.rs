@@ -29,7 +29,7 @@ use crate::display::{JsStrDisplayEscaped, JsStrDisplayLossy, JsStringDebugInfo};
 use crate::iter::CodePointsIter;
 use crate::r#type::{Latin1, Utf16};
 pub use crate::vtable::StaticString;
-use crate::vtable::{SequenceString, SliceString};
+use crate::vtable::{RopeString, SequenceString, SliceString};
 #[doc(inline)]
 pub use crate::{
     builder::{CommonJsStringBuilder, Latin1JsStringBuilder, Utf16JsStringBuilder},
@@ -114,6 +114,9 @@ pub(crate) enum JsStringKind {
 
     /// A static string that is valid for `'static` lifetime.
     Static = 3,
+
+    /// A lazy binary concatenation rope. See [`RopeString`].
+    Rope = 4,
 }
 
 /// A Latin1 or UTF-16–encoded, reference counted, immutable string.
@@ -629,6 +632,15 @@ impl JsString {
         Self::concat_array(&[x, y])
     }
 
+    /// Creates a new [`JsString`] from the concatenation of two [`JsString`]s,
+    /// building a lazy balanced rope above the inline length threshold so repeated
+    /// `s += chunk` loops run in O(N) instead of O(N²).
+    #[inline]
+    #[must_use]
+    pub fn concat_strings(x: &Self, y: &Self) -> Self {
+        RopeString::concat_strings(x, y)
+    }
+
     /// Creates a new [`JsString`] from the concatenation of every element of
     /// `strings`.
     #[inline]
@@ -906,6 +918,12 @@ impl Ord for JsString {
 impl PartialEq for JsString {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
+        if self.ptr == other.ptr {
+            return true;
+        }
+        if self.len() != other.len() {
+            return false;
+        }
         self.as_str() == other.as_str()
     }
 }

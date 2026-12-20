@@ -1,32 +1,113 @@
 use super::ReadChar;
-use std::io::{self, Bytes, Read};
+use std::io::{self, Read};
+
+const UTF8_BUF_SIZE: usize = 16384;
 
 /// Input for UTF-8 encoded sources.
 #[derive(Debug)]
 pub struct UTF8Input<R> {
-    input: Bytes<R>,
+    reader: R,
+    buf: [u8; UTF8_BUF_SIZE],
+    pos: usize,
+    len: usize,
+    size_hint: usize,
 }
 
 impl<R: Read> UTF8Input<R> {
     /// Creates a new `UTF8Input` from a UTF-8 encoded source.
-    pub(crate) fn new(iter: R) -> Self {
+    pub(crate) fn new(reader: R) -> Self {
+        Self::with_size_hint(reader, 0)
+    }
+
+    /// Creates a new `UTF8Input` with a known source byte-length hint.
+    pub(crate) fn with_size_hint(reader: R, size_hint: usize) -> Self {
         Self {
-            #[allow(clippy::unbuffered_bytes)]
-            input: iter.bytes(),
+            reader,
+            buf: [0u8; UTF8_BUF_SIZE],
+            pos: 0,
+            len: 0,
+            size_hint,
         }
     }
-}
 
-impl<R: Read> UTF8Input<R> {
-    /// Retrieves the next byte
+    #[cold]
+    fn refill(&mut self) -> io::Result<Option<u8>> {
+        loop {
+            match self.reader.read(&mut self.buf) {
+                Ok(0) => return Ok(None),
+                Ok(n) => {
+                    self.len = n;
+                    self.pos = 1;
+                    return Ok(Some(self.buf[0]));
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Retrieves the next byte.
+    #[inline(always)]
     fn next_byte(&mut self) -> io::Result<Option<u8>> {
-        self.input.next().transpose()
+        if self.pos < self.len {
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            return Ok(Some(b));
+        }
+        self.refill()
     }
 }
 
 impl<R: Read> ReadChar for UTF8Input<R> {
+    #[inline]
+    fn size_hint(&self) -> usize {
+        self.size_hint
+    }
+
+    #[inline]
+    fn buffered_slice(&self) -> &[u8] {
+        &self.buf[self.pos..self.len]
+    }
+
+    #[inline]
+    fn advance_buffered(&mut self, n: usize) {
+        debug_assert!(self.pos + n <= self.len);
+        self.pos += n;
+    }
+
+    #[inline]
+    fn ensure_buffered(&mut self, min_bytes: usize) -> io::Result<&[u8]> {
+        let avail = self.len - self.pos;
+        if avail < min_bytes {
+            if avail > 0 && self.pos > 0 {
+                self.buf.copy_within(self.pos..self.len, 0);
+            }
+            self.pos = 0;
+            self.len = avail;
+            while self.len < min_bytes && self.len < UTF8_BUF_SIZE {
+                match self.reader.read(&mut self.buf[self.len..]) {
+                    Ok(0) => break,
+                    Ok(n) => self.len += n,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(&self.buf[self.pos..self.len])
+    }
+
     /// Retrieves the next unchecked char in u32 code point.
+    #[inline]
     fn next_char(&mut self) -> io::Result<Option<u32>> {
+        // Ultra-fast ASCII path directly from the in-memory chunk buffer.
+        if self.pos < self.len {
+            let b = self.buf[self.pos];
+            if b < 128 {
+                self.pos += 1;
+                return Ok(Some(u32::from(b)));
+            }
+        }
+
         // Decode UTF-8
         let x = match self.next_byte()? {
             Some(b) if b >= 128 => b,         // UTF-8 codepoint

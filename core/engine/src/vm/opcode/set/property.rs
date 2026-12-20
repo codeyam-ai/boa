@@ -52,9 +52,8 @@ fn set_by_name(
                 }
             } else if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
                 object_borrowed.shape().with_prototype(|prototype| {
-                    let mut prototype = prototype
-                        .expect("prototype should have value")
-                        .borrow_mut();
+                    let mut prototype =
+                        prototype.expect("prototype should have value").borrow_mut();
                     prototype.properties_mut().storage[slot_index] = value;
                 });
             } else {
@@ -169,9 +168,8 @@ impl SetPropertyByName {
                     let slot_index = slot.index as usize;
                     if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
                         object_borrowed.shape().with_prototype(|prototype| {
-                            let mut prototype = prototype
-                                .expect("prototype should have value")
-                                .borrow_mut();
+                            let mut prototype =
+                                prototype.expect("prototype should have value").borrow_mut();
                             prototype.properties_mut().storage[slot_index] = val;
                         });
                     } else {

@@ -3,14 +3,52 @@ use crate::{
     builtins::function::ThisMode,
     bytecompiler::ByteCompiler,
     js_string,
-    vm::{CodeBlock, CodeBlockFlags, source_info::SourcePath},
+    vm::{
+        CodeBlock, CodeBlockFlags,
+        source_info::{SourceInfo, SourceMap, SourcePath},
+    },
 };
 use boa_ast::{
     function::{FormalParameterList, FunctionBody},
     scope::{FunctionScopes, Scope},
 };
-use boa_gc::Gc;
+use boa_gc::{Gc, GcRefCell};
 use boa_interner::Interner;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use thin_vec::ThinVec;
+
+/// Shared optional [`Interner`] slot attached to lazily compiled functions from reusable
+/// [`CompiledScript`](crate::script::CompiledScript)s so they compile validly in any `Context`.
+pub(crate) type LazyInterner = Rc<RefCell<Option<Interner>>>;
+
+/// Source payload for a lazily compiled function: either a parsed & scope-analyzed AST or a
+/// pre-scanned body source span that is parsed and scope-analyzed on first invocation.
+#[derive(Debug, Clone)]
+pub(crate) enum LazyFunctionBody {
+    Parsed {
+        body: FunctionBody,
+        scopes: FunctionScopes,
+        contains_direct_eval: bool,
+    },
+    Prescanned {
+        body_span: boa_ast::LinearSpan,
+        outer_scope: Scope,
+    },
+}
+
+/// Captured AST and scope metadata used to lazily compile a function on first invocation.
+#[derive(Debug, Clone)]
+pub(crate) struct LazyFunctionData {
+    pub(crate) compiler: FunctionCompiler,
+    pub(crate) parameters: FormalParameterList,
+    pub(crate) body: LazyFunctionBody,
+    pub(crate) variable_environment: Scope,
+    pub(crate) lexical_environment: Scope,
+    pub(crate) interner: Option<LazyInterner>,
+}
 
 /// `FunctionCompiler` is used to compile AST functions to bytecode.
 #[derive(Debug, Clone)]
@@ -19,14 +57,15 @@ pub(crate) struct FunctionCompiler {
     name: JsString,
     generator: bool,
     r#async: bool,
-    strict: bool,
+    pub(crate) strict: bool,
     arrow: bool,
     method: bool,
     in_with: bool,
     force_function_scope: bool,
     name_scope: Option<Scope>,
-    spanned_source_text: SpannedSourceText,
+    pub(crate) spanned_source_text: SpannedSourceText,
     source_path: SourcePath,
+    lazy_interner: Option<LazyInterner>,
 }
 
 impl FunctionCompiler {
@@ -44,7 +83,14 @@ impl FunctionCompiler {
             name_scope: None,
             spanned_source_text,
             source_path: SourcePath::None,
+            lazy_interner: None,
         }
+    }
+
+    /// Attach a shared self-contained interner for reusable cross-context lazy compilation.
+    pub(crate) fn lazy_interner(mut self, lazy_interner: Option<LazyInterner>) -> Self {
+        self.lazy_interner = lazy_interner;
+        self
     }
 
     /// Set the name of the function.
@@ -111,6 +157,109 @@ impl FunctionCompiler {
         self
     }
 
+    /// Creates a lightweight lazy [`CodeBlock`] stub carrying the function's metadata
+    /// (`name`, `length`, `flags`, `this_mode`, `source_info`) and deferred AST/scopes so
+    /// [`ByteCompiler`] only runs on the first call to this function.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compile_lazy(
+        mut self,
+        parameters: &FormalParameterList,
+        body: &FunctionBody,
+        variable_environment: Scope,
+        lexical_environment: Scope,
+        scopes: &FunctionScopes,
+        contains_direct_eval: bool,
+    ) -> Gc<CodeBlock> {
+        self.strict = self.strict || body.strict();
+
+        let mut flags = CodeBlockFlags::IS_LAZY;
+        flags.set(CodeBlockFlags::STRICT, self.strict);
+        flags.set(CodeBlockFlags::IS_ASYNC, self.r#async);
+        flags.set(CodeBlockFlags::IS_GENERATOR, self.generator);
+        flags.set(
+            CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,
+            !self.arrow && !self.method && !self.r#async && !self.generator,
+        );
+        if self
+            .name_scope
+            .as_ref()
+            .is_some_and(|s| !s.all_bindings_local())
+        {
+            flags |= CodeBlockFlags::HAS_BINDING_IDENTIFIER;
+        }
+        if !body.is_lazy() {
+            if contains_direct_eval || !scopes.function_scope().all_bindings_local() {
+                flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+            } else if !self.arrow {
+                flags.set(
+                    CodeBlockFlags::HAS_FUNCTION_SCOPE,
+                    self.force_function_scope || scopes.requires_function_scope(),
+                );
+            }
+        }
+
+        let this_mode = if self.arrow {
+            ThisMode::Lexical
+        } else if self.strict {
+            ThisMode::Strict
+        } else {
+            ThisMode::Global
+        };
+
+        let length = parameters.length();
+        let parameter_length = parameters.as_ref().len() as u32;
+        let source_info = SourceInfo::new(
+            SourceMap::new(Box::default(), self.source_path.clone()),
+            self.name.clone(),
+            self.spanned_source_text.clone(),
+        );
+
+        let interner = self.lazy_interner.clone();
+        let lazy_body = if let Some(body_span) = body.lazy_span() {
+            LazyFunctionBody::Prescanned {
+                body_span,
+                outer_scope: scopes.function_scope().clone(),
+            }
+        } else {
+            LazyFunctionBody::Parsed {
+                body: body.clone(),
+                scopes: scopes.clone(),
+                contains_direct_eval,
+            }
+        };
+        let lazy_data = Box::new(LazyFunctionData {
+            compiler: self,
+            parameters: parameters.clone(),
+            body: lazy_body,
+            variable_environment,
+            lexical_environment,
+            interner,
+        });
+
+        Gc::new(CodeBlock {
+            flags: Cell::new(flags),
+            length,
+            parameter_length,
+            register_count: 0,
+            this_mode,
+            mapped_arguments_binding_indices: ThinVec::new(),
+            bytecode: crate::vm::opcode::Bytecode::default(),
+            constants: ThinVec::default(),
+            bindings: Box::default(),
+            handlers: ThinVec::default(),
+            ic: Box::default(),
+            source_info,
+            global_lexs: Box::default(),
+            global_fns: Box::default(),
+            global_vars: Box::default(),
+            debug_id: CodeBlock::get_next_codeblock_id(),
+            lazy: RefCell::new(Some(lazy_data)),
+            compiled: GcRefCell::new(None),
+            #[cfg(feature = "trace")]
+            traced: Cell::new(false),
+        })
+    }
+
     /// Compile a function statement list and it's parameters into bytecode.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile(
@@ -141,6 +290,7 @@ impl FunctionCompiler {
             self.source_path,
         );
 
+        compiler.lazy_interner = self.lazy_interner;
         compiler.length = length;
         compiler.code_block_flags.set(
             CodeBlockFlags::HAS_PROTOTYPE_PROPERTY,

@@ -312,4 +312,27 @@ where
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.buffered_lexer.take_source()
     }
+
+    #[inline]
+    pub(super) fn try_prescan_empty_params_and_body(
+        &mut self,
+    ) -> Option<(boa_ast::LinearSpan, LinearPosition, boa_ast::Span)> {
+        self.buffered_lexer.try_prescan_empty_params_and_body()
+    }
+
+    #[inline]
+    pub(super) fn try_prescan_body(
+        &mut self,
+    ) -> Option<(boa_ast::LinearSpan, LinearPosition, boa_ast::Span)> {
+        self.buffered_lexer.try_prescan_body()
+    }
+
+    #[inline]
+    pub(super) fn try_prescan_simple_function_decl(
+        &mut self,
+        interner: &mut Interner,
+    ) -> Option<boa_ast::function::FunctionDeclaration> {
+        self.buffered_lexer
+            .try_prescan_simple_function_decl(interner)
+    }
 }
