@@ -1264,6 +1264,11 @@ impl Array {
                                     JsVariant::Integer32(n) => {
                                         out.extend_from_slice(itoa_buf.format(n).as_bytes());
                                     }
+                                    JsVariant::Float64(f) => {
+                                        // `all_simple` verified `elem.as_i32().is_some()`, so `f` is an
+                                        // exact non-negative-zero `i32` stored as `Float64`.
+                                        out.extend_from_slice(itoa_buf.format(f as i32).as_bytes());
+                                    }
                                     JsVariant::Boolean(true) => out.extend_from_slice(b"true"),
                                     JsVariant::Boolean(false) => out.extend_from_slice(b"false"),
                                     _ => unreachable!(),
@@ -1281,6 +1286,11 @@ impl Array {
                                 JsVariant::String(s) => out16.extend(s.iter()),
                                 JsVariant::Integer32(n) => {
                                     out16.extend(itoa_buf.format(n).bytes().map(u16::from));
+                                }
+                                JsVariant::Float64(f) => {
+                                    // `all_simple` verified `elem.as_i32().is_some()`, so `f` is an
+                                    // exact non-negative-zero `i32` stored as `Float64`.
+                                    out16.extend(itoa_buf.format(f as i32).bytes().map(u16::from));
                                 }
                                 JsVariant::Boolean(true) => {
                                     out16.extend(b"true".iter().map(|&b| u16::from(b)));

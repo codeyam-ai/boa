@@ -79,6 +79,14 @@ fn join() {
         TestAction::assert_eq("['a'].join('.')", js_str!("a")),
         TestAction::assert_eq("['a', 'b', 'c'].join('.')", js_str!("a.b.c")),
         TestAction::assert_eq("let a=[];a[0]=a;a[1]=a;a[2]=a;a.join()", js_str!(",,")),
+        TestAction::assert_eq(
+            "['t', 0.5 * 2, 128 / 2.0, true, null, undefined].join(',')",
+            js_str!("t,1,64,true,,"),
+        ),
+        TestAction::assert_eq(
+            "['t', 0.5 * 2, 128 / 2.0, false].join('\\u2014')",
+            js_str!("t\u{2014}1\u{2014}64\u{2014}false"),
+        ),
     ]);
 }
 
