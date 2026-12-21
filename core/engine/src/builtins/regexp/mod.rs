@@ -32,6 +32,7 @@ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
 mod prefilter;
 mod regexp_string_iterator;
+mod unicode_sets;
 pub(crate) use regexp_string_iterator::RegExpStringIterator;
 #[cfg(test)]
 mod tests;
@@ -366,11 +367,23 @@ impl RegExp {
         let matcher = if full_unicode {
             // Unicode mode (u/v flag) OR pattern has named groups:
             // compile as full Unicode codepoints.
-            Regex::from_unicode(p.code_points().map(CodePoint::as_u32), Flags::from(flags))
-                .map_err(|error| {
+            if flags.contains(RegExpFlags::UNICODE_SETS) {
+                let raw_cps: Vec<u32> = p.code_points().map(CodePoint::as_u32).collect();
+                let rewritten = unicode_sets::rewrite_unicode_sets_icase(
+                    &raw_cps,
+                    flags.contains(RegExpFlags::IGNORE_CASE),
+                );
+                Regex::from_unicode(rewritten.into_iter(), Flags::from(flags)).map_err(|error| {
                     JsNativeError::syntax()
                         .with_message(format!("failed to create matcher: {}", error.text))
                 })?
+            } else {
+                Regex::from_unicode(p.code_points().map(CodePoint::as_u32), Flags::from(flags))
+                    .map_err(|error| {
+                        JsNativeError::syntax()
+                            .with_message(format!("failed to create matcher: {}", error.text))
+                    })?
+            }
         } else {
             // Non-Unicode mode with no named groups:
             // compile as raw UTF-16 code units so that surrogate pairs

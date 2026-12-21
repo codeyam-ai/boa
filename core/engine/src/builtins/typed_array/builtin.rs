@@ -2647,13 +2647,11 @@ impl BuiltinTypedArray {
                 // b. If k is actualIndex, let fromValue be numericValue.
                 numeric_value.clone()
             } else {
-                // c. Else, let fromValue be ! Get(O, Pk).
-                ta.get(k, context).js_expect("cannot fail per the spec")?
+                // c. Else, let fromValue be ? Get(O, Pk).
+                ta.get(k, context)?
             };
-            // d. Perform ! Set(A, Pk, fromValue, true).
-            new_array
-                .set(k, value, true, context)
-                .js_expect("cannot fail per the spec")?;
+            // d. Perform ? Set(A, Pk, fromValue, true).
+            new_array.set(k, value, true, context)?;
 
             // e. Set k to k + 1.
         }

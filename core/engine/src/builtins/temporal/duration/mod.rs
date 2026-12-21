@@ -1193,10 +1193,9 @@ pub(crate) fn to_temporal_duration_record(
         };
 
         // b. Return ? ParseTemporalDurationString(temporalDurationLike).
-        return duration_string
-            .to_std_string_escaped()
-            .parse::<InnerDuration>()
-            .map_err(Into::into);
+        let duration_str = duration_string.to_std_string_escaped();
+        super::validation::validate_duration_string(&duration_str)?;
+        return duration_str.parse::<InnerDuration>().map_err(Into::into);
     };
 
     // 2. If temporalDurationLike has an [[InitializedTemporalDuration]] internal slot, then

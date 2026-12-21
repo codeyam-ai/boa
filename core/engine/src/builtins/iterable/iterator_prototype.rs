@@ -235,7 +235,12 @@ impl Iterator {
         let iterated = get_iterator_direct(iterated.iterator(), context)?;
 
         // 6-8 are deferred to `IteratorHelper::create` and `Map::new`.
-        let result = IteratorHelper::create(iterator_helper::Map::new(iterated, mapper), context);
+        let underlying = iterated.clone();
+        let result = IteratorHelper::create(
+            iterator_helper::Map::new(iterated, mapper),
+            Some(underlying),
+            context,
+        );
 
         // 9. Return result.
         Ok(result.into())
@@ -274,8 +279,12 @@ impl Iterator {
         let iterated = get_iterator_direct(iterated.iterator(), context)?;
 
         // 6-8 are deferred to `IteratorHelper::create` and `Filter::new`.
-        let result =
-            IteratorHelper::create(iterator_helper::Filter::new(iterated, predicate), context);
+        let underlying = iterated.clone();
+        let result = IteratorHelper::create(
+            iterator_helper::Filter::new(iterated, predicate),
+            Some(underlying),
+            context,
+        );
 
         // 9. Return result.
         Ok(result.into())
@@ -312,10 +321,22 @@ impl Iterator {
             );
         }
 
-        // 7. Let integerLimit be ! ToIntegerOrInfinity(numLimit).
+        // 7. If numLimit is finite and numLimit > 𝔽(2**53 - 1), then
+        //    a. Let error be ThrowCompletion(a newly created RangeError object).
+        //    b. Return ? IteratorClose(iterated, error).
+        if num_limit.is_finite() && num_limit > 9_007_199_254_740_991.0 {
+            return iterated.close(
+                Err(js_error!(
+                    RangeError: "Iterator.prototype.take: limit exceeds maximum safe integer"
+                )),
+                context,
+            );
+        }
+
+        // 8. Let integerLimit be ! ToIntegerOrInfinity(numLimit).
         let integer_limit = IntegerOrInfinity::from(num_limit);
 
-        // 8. If integerLimit < 0, then
+        // 9. If integerLimit < 0, then
         let integer_limit = match integer_limit {
             IntegerOrInfinity::Integer(n) if n >= 0 => Some(n as u64),
             IntegerOrInfinity::PositiveInfinity => None,
@@ -331,12 +352,16 @@ impl Iterator {
             }
         };
 
-        // 9. Set iterated to ? GetIteratorDirect(O).
+        // 10. Set iterated to ? GetIteratorDirect(O).
         let iterated = get_iterator_direct(iterated.iterator(), context)?;
 
-        // 10-12 are deferred to `IteratorHelper::create` and `Take::new`.
-        let result =
-            IteratorHelper::create(iterator_helper::Take::new(iterated, integer_limit), context);
+        // 11-13 are deferred to `IteratorHelper::create` and `Take::new`.
+        let underlying = iterated.clone();
+        let result = IteratorHelper::create(
+            iterator_helper::Take::new(iterated, integer_limit),
+            Some(underlying),
+            context,
+        );
 
         // 13. Return result.
         Ok(result.into())
@@ -373,10 +398,22 @@ impl Iterator {
             );
         }
 
-        // 7. Let integerLimit be ! ToIntegerOrInfinity(numLimit).
+        // 7. If numLimit is finite and numLimit > 𝔽(2**53 - 1), then
+        //    a. Let error be ThrowCompletion(a newly created RangeError object).
+        //    b. Return ? IteratorClose(iterated, error).
+        if num_limit.is_finite() && num_limit > 9_007_199_254_740_991.0 {
+            return iterated.close(
+                Err(js_error!(
+                    RangeError: "Iterator.prototype.drop: limit exceeds maximum safe integer"
+                )),
+                context,
+            );
+        }
+
+        // 8. Let integerLimit be ! ToIntegerOrInfinity(numLimit).
         let integer_limit = IntegerOrInfinity::from(num_limit);
 
-        // 8. If integerLimit < 0, then
+        // 9. If integerLimit < 0, then
         let integer_limit = match integer_limit {
             IntegerOrInfinity::Integer(n) if n >= 0 => Some(n as u64),
             IntegerOrInfinity::PositiveInfinity => None,
@@ -391,12 +428,16 @@ impl Iterator {
                 );
             }
         };
-        // 9. Set iterated to ? GetIteratorDirect(O).
+        // 10. Set iterated to ? GetIteratorDirect(O).
         let iterated = get_iterator_direct(iterated.iterator(), context)?;
 
-        // 10-12 are deferred to `IteratorHelper::create` and `Drop::new`.
-        let result =
-            IteratorHelper::create(iterator_helper::Drop::new(iterated, integer_limit), context);
+        // 11-13 are deferred to `IteratorHelper::create` and `Drop::new`.
+        let underlying = iterated.clone();
+        let result = IteratorHelper::create(
+            iterator_helper::Drop::new(iterated, integer_limit),
+            Some(underlying),
+            context,
+        );
 
         // 13. Return result.
         Ok(result.into())
@@ -435,8 +476,12 @@ impl Iterator {
         let iterated = get_iterator_direct(iterated.iterator(), context)?;
 
         // 6-8 are deferred to `IteratorHelper::create` and `FlatMap::new`.
-        let helper =
-            IteratorHelper::create(iterator_helper::FlatMap::new(iterated, mapper), context);
+        let underlying = iterated.clone();
+        let helper = IteratorHelper::create(
+            iterator_helper::FlatMap::new(iterated, mapper),
+            Some(underlying),
+            context,
+        );
 
         // 9. Return result.
         Ok(helper.into())

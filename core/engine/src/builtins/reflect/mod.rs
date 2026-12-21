@@ -19,7 +19,7 @@ use crate::{
     error::JsNativeError,
     js_string,
     object::{JsObject, internal_methods::InternalMethodPropertyContext},
-    property::Attribute,
+    property::{Attribute, PropertyKey},
     realm::Realm,
     string::StaticJsStrings,
     symbol::JsSymbol,
@@ -212,6 +212,22 @@ impl Reflect {
             .ok_or_else(|| JsNativeError::typ().with_message("target must be an object"))?;
         // 2. Let key be ? ToPropertyKey(propertyKey).
         let key = args.get_or_undefined(1).to_property_key(context)?;
+        // Fast path: ordinary target with an own data property (string/symbol key).
+        // Data properties ignore `receiver`, so we can read storage directly.
+        if matches!(key, PropertyKey::String(_) | PropertyKey::Symbol(_))
+            && std::ptr::fn_addr_eq(
+                target.vtable().__get__,
+                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get__,
+            )
+        {
+            let borrowed = target.borrow();
+            if let Some(slot) = borrowed.shape().lookup(&key)
+                && !slot.attributes.is_accessor_descriptor()
+            {
+                return Ok(borrowed.properties().storage[slot.index as usize].clone());
+            }
+        }
+
         // 3. If receiver is not present, then
         // 3.a. Set receiver to target.
         let receiver = args
@@ -391,6 +407,73 @@ impl Reflect {
             .get(3)
             .cloned()
             .unwrap_or_else(|| target.clone().into());
+
+        // Fast path: ordinary target with an own writable data property where receiver is
+        // either target itself or an un-trapped Proxy around target (the Vue/Solid reactive
+        // `Reflect.set(target, key, value, receiver)` pattern).
+        if matches!(key, PropertyKey::String(_) | PropertyKey::Symbol(_))
+            && std::ptr::fn_addr_eq(
+                target.vtable().__set__,
+                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__set__,
+            )
+            && std::ptr::fn_addr_eq(
+                target.vtable().__get_own_property__,
+                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get_own_property__,
+            )
+            && std::ptr::fn_addr_eq(
+                target.vtable().__define_own_property__,
+                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__define_own_property__,
+            )
+        {
+            let slot_idx = {
+                let borrowed = target.borrow();
+                borrowed.shape().lookup(&key).and_then(|slot| {
+                    if !slot.attributes.is_accessor_descriptor()
+                        && slot
+                            .attributes
+                            .contains(crate::object::shape::slot::SlotAttributes::WRITABLE)
+                    {
+                        Some(slot.index as usize)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(idx) = slot_idx {
+                let can_direct_write = if let Some(recv_obj) = receiver.as_object_borrowed() {
+                    if JsObject::equals(&recv_obj, &target) {
+                        true
+                    } else if let Some(proxy) = recv_obj.downcast_ref::<builtins::Proxy>() {
+                        if let Ok((proxy_target, handler)) = proxy.try_data()
+                            && JsObject::equals(&proxy_target, &target)
+                        {
+                            builtins::proxy::fast_get_handler_trap(
+                                &handler,
+                                &PropertyKey::String(js_string!("getOwnPropertyDescriptor")),
+                                context,
+                            )?
+                            .is_none()
+                                && builtins::proxy::fast_get_handler_trap(
+                                    &handler,
+                                    &PropertyKey::String(js_string!("defineProperty")),
+                                    context,
+                                )?
+                                .is_none()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if can_direct_write {
+                    target.borrow_mut().properties_mut().storage[idx] = value.clone();
+                    return Ok(true.into());
+                }
+            }
+        }
 
         Ok(target
             .__set__(

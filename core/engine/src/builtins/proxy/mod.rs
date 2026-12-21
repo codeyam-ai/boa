@@ -481,7 +481,12 @@ pub(crate) fn proxy_exotic_get_own_property(
         .try_data()?;
 
     // 5. Let trap be ? GetMethod(handler, "getOwnPropertyDescriptor").
-    let Some(trap) = handler.get_method(js_string!("getOwnPropertyDescriptor"), context)? else {
+    let Some(trap) = fast_get_handler_trap(
+        &handler,
+        &PropertyKey::String(js_string!("getOwnPropertyDescriptor")),
+        context,
+    )?
+    else {
         // 6. If trap is undefined, then
         // a. Return ? target.[[GetOwnProperty]](P).
         return target.__get_own_property__(key, context);
@@ -606,7 +611,12 @@ pub(crate) fn proxy_exotic_define_own_property(
         .try_data()?;
 
     // 5. Let trap be ? GetMethod(handler, "defineProperty").
-    let Some(trap) = handler.get_method(js_string!("defineProperty"), context)? else {
+    let Some(trap) = fast_get_handler_trap(
+        &handler,
+        &PropertyKey::String(js_string!("defineProperty")),
+        context,
+    )?
+    else {
         // 6. If trap is undefined, then
         // a. Return ? target.[[DefineOwnProperty]](P, Desc).
         return target.__define_own_property__(key, desc, context);
@@ -718,7 +728,9 @@ pub(crate) fn proxy_exotic_has_property(
         .try_data()?;
 
     // 5. Let trap be ? GetMethod(handler, "has").
-    let Some(trap) = handler.get_method(js_string!("has"), context)? else {
+    let Some(trap) =
+        fast_get_handler_trap(&handler, &PropertyKey::String(js_string!("has")), context)?
+    else {
         // 6. If trap is undefined, then
         // a. Return ? target.[[HasProperty]](P).
         return target.has_property(key.clone(), context);
@@ -785,6 +797,98 @@ pub(crate) fn proxy_exotic_try_get(
     }
 }
 
+/// Fast-path `GetMethod(handler, trap_key)` for ordinary handler objects.
+///
+/// Avoids virtual `[[Get]]` dispatch and `InternalMethodPropertyContext` overhead when the
+/// proxy handler (and its prototype chain up to the trap or `null`) consists of ordinary
+/// objects with data properties.
+#[inline]
+pub(crate) fn fast_get_handler_trap(
+    handler: &JsObject,
+    trap_key: &PropertyKey,
+    context: &mut Context,
+) -> JsResult<Option<JsObject>> {
+    if std::ptr::fn_addr_eq(handler.vtable().__get__, ORDINARY_INTERNAL_METHODS.__get__) {
+        let borrowed = handler.borrow();
+        if let Some(slot) = borrowed.shape().lookup(trap_key) {
+            if !slot.attributes.is_accessor_descriptor() {
+                let val = borrowed.properties().storage[slot.index as usize].clone();
+                drop(borrowed);
+                return match val.variant() {
+                    JsVariant::Undefined | JsVariant::Null => Ok(None),
+                    JsVariant::Object(obj) if obj.is_callable() => Ok(Some(obj.clone())),
+                    _ => Err(JsNativeError::typ()
+                        .with_message("value returned for property of object is not a function")
+                        .into()),
+                };
+            }
+            drop(borrowed);
+            return handler.get_method(trap_key.clone(), context);
+        }
+
+        // Not an own property: walk ordinary prototypes quickly.
+        let mut proto = borrowed.prototype().clone();
+        drop(borrowed);
+        while let Some(p) = proto {
+            if !std::ptr::fn_addr_eq(p.vtable().__get__, ORDINARY_INTERNAL_METHODS.__get__) {
+                return handler.get_method(trap_key.clone(), context);
+            }
+            let pb = p.borrow();
+            if let Some(slot) = pb.shape().lookup(trap_key) {
+                if slot.attributes.is_accessor_descriptor() {
+                    drop(pb);
+                    return handler.get_method(trap_key.clone(), context);
+                }
+                let val = pb.properties().storage[slot.index as usize].clone();
+                drop(pb);
+                return match val.variant() {
+                    JsVariant::Undefined | JsVariant::Null => Ok(None),
+                    JsVariant::Object(obj) if obj.is_callable() => Ok(Some(obj.clone())),
+                    _ => Err(JsNativeError::typ()
+                        .with_message("value returned for property of object is not a function")
+                        .into()),
+                };
+            }
+            proto = pb.prototype().clone();
+        }
+        return Ok(None);
+    }
+
+    handler.get_method(trap_key.clone(), context)
+}
+
+/// Returns `true` if `target` is an ordinary object whose own property `key` is either absent or
+/// configurable — meaning the ES `[[Get]]`/`[[Set]]` proxy invariant holds trivially without
+/// constructing a `PropertyDescriptor` or cloning the property value.
+#[inline]
+fn target_own_property_is_absent_or_configurable(target: &JsObject, key: &PropertyKey) -> bool {
+    if !std::ptr::fn_addr_eq(
+        target.vtable().__get_own_property__,
+        ORDINARY_INTERNAL_METHODS.__get_own_property__,
+    ) {
+        return false;
+    }
+    let borrowed = target.borrow();
+    match key {
+        PropertyKey::String(_) | PropertyKey::Symbol(_) => match borrowed.shape().lookup(key) {
+            None => true,
+            Some(slot) => slot.attributes.contains(SlotAttributes::CONFIGURABLE),
+        },
+        PropertyKey::Index(idx) => {
+            use crate::object::IndexedProperties;
+            match &borrowed.properties().indexed_properties {
+                IndexedProperties::DenseI32(_)
+                | IndexedProperties::DenseF64(_)
+                | IndexedProperties::DenseElement(_)
+                | IndexedProperties::SparseElement(_) => true,
+                IndexedProperties::SparseProperty(map) => map
+                    .get(&idx.get())
+                    .is_none_or(|desc| desc.configurable().unwrap_or(false)),
+            }
+        }
+    }
+}
+
 /// `10.5.8 [[Get]] ( P, Receiver )`
 ///
 /// More information:
@@ -810,7 +914,9 @@ pub(crate) fn proxy_exotic_get(
         .try_data()?;
 
     // 5. Let trap be ? GetMethod(handler, "get").
-    let Some(trap) = handler.get_method(js_string!("get"), context)? else {
+    let Some(trap) =
+        fast_get_handler_trap(&handler, &PropertyKey::String(js_string!("get")), context)?
+    else {
         // 6. If trap is undefined, then
         // a. Return ? target.[[Get]](P, Receiver).
         return target.__get__(key, receiver, context);
@@ -822,6 +928,12 @@ pub(crate) fn proxy_exotic_get(
         &[target.clone().into(), key.clone().into(), receiver],
         context,
     )?;
+
+    // Fast path: ordinary target with absent or configurable own property cannot violate
+    // step 9 invariants; skip constructing a PropertyDescriptor and cloning the value.
+    if target_own_property_is_absent_or_configurable(&target, key) {
+        return Ok(trap_result);
+    }
 
     // 8. Let targetDesc be ? target.[[GetOwnProperty]](P).
     let target_desc = target.__get_own_property__(key, context)?;
@@ -880,7 +992,9 @@ pub(crate) fn proxy_exotic_set(
         .try_data()?;
 
     // 5. Let trap be ? GetMethod(handler, "set").
-    let Some(trap) = handler.get_method(js_string!("set"), context)? else {
+    let Some(trap) =
+        fast_get_handler_trap(&handler, &PropertyKey::String(js_string!("set")), context)?
+    else {
         // 6. If trap is undefined, then
         // a. Return ? target.[[Set]](P, V, Receiver).
         return target.__set__(key, value, receiver, context);
@@ -902,6 +1016,12 @@ pub(crate) fn proxy_exotic_set(
         .to_boolean()
     {
         return Ok(false);
+    }
+
+    // Fast path: ordinary target with absent or configurable own property cannot violate
+    // step 10 invariants; skip constructing a PropertyDescriptor and cloning the value.
+    if target_own_property_is_absent_or_configurable(&target, &key) {
+        return Ok(true);
     }
 
     // 9. Let targetDesc be ? target.[[GetOwnProperty]](P).
@@ -960,7 +1080,12 @@ pub(crate) fn proxy_exotic_delete(
         .try_data()?;
 
     // 5. Let trap be ? GetMethod(handler, "deleteProperty").
-    let Some(trap) = handler.get_method(js_string!("deleteProperty"), context)? else {
+    let Some(trap) = fast_get_handler_trap(
+        &handler,
+        &PropertyKey::String(js_string!("deleteProperty")),
+        context,
+    )?
+    else {
         // 6. If trap is undefined, then
         // a. Return ? target.[[Delete]](P).
         return target.__delete__(key, context);

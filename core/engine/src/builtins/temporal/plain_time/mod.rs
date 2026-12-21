@@ -928,7 +928,9 @@ pub(crate) fn to_temporal_time(
         JsVariant::String(str) => {
             // b. Let result be ? ParseTemporalTimeString(item).
             // c. Assert: IsValidTime(result.[[Hour]], result.[[Minute]], result.[[Second]], result.[[Millisecond]], result.[[Microsecond]], result.[[Nanosecond]]) is true.
-            let result = str.to_std_string_escaped().parse::<PlainTimeInner>()?;
+            let time_str = str.to_std_string_escaped();
+            let normalized = super::validation::normalize_plain_time_string(&time_str)?;
+            let result = normalized.parse::<PlainTimeInner>()?;
 
             let options = get_options_object(options)?;
             let _overflow = get_option::<Overflow>(&options, js_string!("overflow"), context)?;

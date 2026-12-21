@@ -14,7 +14,10 @@ use std::ops::ControlFlow;
 
 use crate::{
     Context, JsData, JsResult, JsValue,
-    builtins::{BuiltInBuilder, IntrinsicObject, iterable::create_iter_result_object},
+    builtins::{
+        BuiltInBuilder, IntrinsicObject,
+        iterable::{IteratorRecord, create_iter_result_object},
+    },
     context::intrinsics::Intrinsics,
     error::PanicError,
     js_error, js_string,
@@ -63,6 +66,18 @@ pub(crate) use flat_map::FlatMap;
 pub(crate) use map::Map;
 pub(crate) use take::Take;
 
+#[derive(Debug, Finalize, Trace)]
+#[boa_gc(unsafe_no_drop)]
+enum IteratorHelperState {
+    SuspendedStart {
+        coroutine: NativeCoroutine,
+        underlying: Option<IteratorRecord>,
+    },
+    SuspendedYield(NativeCoroutine),
+    Executing,
+    Completed,
+}
+
 /// The internal representation of an `Iterator Helper` object.
 ///
 /// More information:
@@ -71,7 +86,7 @@ pub(crate) use take::Take;
 /// [spec]: https://tc39.es/ecma262/#sec-iterator-helper-objects
 #[derive(Debug, Finalize, Trace, JsData)]
 pub(crate) struct IteratorHelper {
-    pub(crate) coroutine: Option<NativeCoroutine>,
+    state: IteratorHelperState,
 }
 
 impl IntrinsicObject for IteratorHelper {
@@ -123,46 +138,48 @@ impl IteratorHelper {
         // 5. Let state be generator.[[GeneratorState]].
         // 6. If state is executing, throw a TypeError exception.
         // 7. Return state.
-        let coroutine = helper
-            .borrow_mut()
-            .data_mut()
-            .coroutine
-            .take()
-            .ok_or_else(|| {
-                js_error!(
-                    TypeError: "Iterator Helper is already executing"
-                )
-            })?;
+        let state = std::mem::replace(
+            &mut helper.borrow_mut().data_mut().state,
+            IteratorHelperState::Executing,
+        );
 
-        // 3. Assert: state is either suspended-start or suspended-yield.
-        // 4. Let genContext be generator.[[GeneratorContext]].
-        // 5. Let methodContext be the running execution context.
-        // 6. Suspend methodContext.
-        // 7. Set generator.[[GeneratorState]] to executing.
-        // 8. Push genContext onto the execution context stack; genContext is now
-        //    the running execution context.
-        // 9. Resume the suspended evaluation of genContext using NormalCompletion(value)
-        //    as the result of the operation that suspended it. Let result be the
-        //    value returned by the resumed computation.
-        // 10. Assert: When we return here, genContext has already been removed
-        //     from the execution context stack and methodContext is the currently
-        //     running execution context.
-        //
-        // All these steps don't map directly to the spec, but we can consider
-        // the code below as "suspending" the underlying generator or returning
-        // if the result is available.
-        let result = match coroutine.call(CompletionRecord::Normal(JsValue::undefined()), context) {
-            ControlFlow::Continue(value) => Ok(create_iter_result_object(value, false, context)),
-            // 2. If state is completed, return CreateIteratorResultObject(undefined, true).
-            ControlFlow::Break(Ok(())) => Ok(create_iter_result_object(
-                JsValue::undefined(),
-                true,
-                context,
-            )),
-            ControlFlow::Break(Err(err)) => Err(err),
+        let coroutine = match state {
+            IteratorHelperState::Executing => {
+                return Err(js_error!(
+                    TypeError: "Iterator Helper is already executing"
+                ));
+            }
+            IteratorHelperState::Completed => {
+                helper.borrow_mut().data_mut().state = IteratorHelperState::Completed;
+                return Ok(create_iter_result_object(
+                    JsValue::undefined(),
+                    true,
+                    context,
+                ));
+            }
+            IteratorHelperState::SuspendedStart { coroutine, .. }
+            | IteratorHelperState::SuspendedYield(coroutine) => coroutine,
         };
 
-        helper.borrow_mut().data_mut().coroutine = Some(coroutine);
+        let (next_state, result) =
+            match coroutine.call(CompletionRecord::Normal(JsValue::undefined()), context) {
+                ControlFlow::Continue(value) => (
+                    IteratorHelperState::SuspendedYield(coroutine),
+                    Ok(create_iter_result_object(value, false, context)),
+                ),
+                // 2. If state is completed, return CreateIteratorResultObject(undefined, true).
+                ControlFlow::Break(Ok(())) => (
+                    IteratorHelperState::Completed,
+                    Ok(create_iter_result_object(
+                        JsValue::undefined(),
+                        true,
+                        context,
+                    )),
+                ),
+                ControlFlow::Break(Err(err)) => (IteratorHelperState::Completed, Err(err)),
+            };
+
+        helper.borrow_mut().data_mut().state = next_state;
 
         // 11. Return ? result.
         result
@@ -206,43 +223,43 @@ impl IteratorHelper {
         // 5. Let state be generator.[[GeneratorState]].
         // 6. If state is executing, throw a TypeError exception.
         // 7. Return state.
-        let coroutine = helper
-            .borrow_mut()
-            .data_mut()
-            .coroutine
-            .take()
-            .ok_or_else(|| {
-                js_error!(
-                    TypeError: "Iterator Helper is already executing"
-                )
-            })?;
+        let state = std::mem::replace(
+            &mut helper.borrow_mut().data_mut().state,
+            IteratorHelperState::Executing,
+        );
 
-        // 2. If state is suspended-start, then
-        //    a. Set generator.[[GeneratorState]] to completed.
-        //    b. NOTE: Once a generator enters the completed state it never leaves
-        //       it and its associated execution context is never resumed. Any
-        //       execution state associated with generator can be discarded at this point.
-        //    c. Set state to completed.
-        // 3. If state is completed, then
-        //    a. If abruptCompletion is a return completion, then
-        //       i. Return CreateIteratorResultObject(abruptCompletion.[[Value]], true).
-        //    b. Return ? abruptCompletion.
-        // 4. Assert: state is suspended-yield.
-        // 5. Let genContext be generator.[[GeneratorContext]].
-        // 6. Let methodContext be the running execution context.
-        // 7. Suspend methodContext.
-        // 8. Set generator.[[GeneratorState]] to executing.
-        // 9. Push genContext onto the execution context stack; genContext is now
-        //    the running execution context.
-        // 10. Resume the suspended evaluation of genContext using
-        //     abruptCompletion as the result of the operation that suspended it.
-        //     Let result be the Completion Record returned by the resumed
-        //     computation.
-        // 11. Assert: When we return here, genContext has already been removed
-        //     from the execution context stack and methodContext is the currently
-        //     running execution context.
-        //
-        // ... Delegate status tracking to each transformer.
+        let coroutine = match state {
+            IteratorHelperState::Executing => {
+                return Err(js_error!(
+                    TypeError: "Iterator Helper is already executing"
+                ));
+            }
+            IteratorHelperState::Completed => {
+                helper.borrow_mut().data_mut().state = IteratorHelperState::Completed;
+                return Ok(create_iter_result_object(
+                    JsValue::undefined(),
+                    true,
+                    context,
+                ));
+            }
+            IteratorHelperState::SuspendedStart { underlying, .. } => {
+                // 4. If O.[[GeneratorState]] is suspended-start, then
+                //    a. Set O.[[GeneratorState]] to completed.
+                helper.borrow_mut().data_mut().state = IteratorHelperState::Completed;
+                //    c. Perform ? IteratorCloseAll(O.[[UnderlyingIterators]], NormalCompletion(unused)).
+                if let Some(iterated) = underlying {
+                    iterated.close(Ok(JsValue::undefined()), context)?;
+                }
+                //    d. Return CreateIteratorResultObject(undefined, true).
+                return Ok(create_iter_result_object(
+                    JsValue::undefined(),
+                    true,
+                    context,
+                ));
+            }
+            IteratorHelperState::SuspendedYield(coroutine) => coroutine,
+        };
+
         let result = match coroutine.call(CompletionRecord::Return(JsValue::undefined()), context) {
             // We technically would need to follow step 3.b here and return
             // the yielded value, but our transformers shouldn't keep executing
@@ -261,7 +278,7 @@ impl IteratorHelper {
             ControlFlow::Break(Err(err)) => Err(err),
         };
 
-        helper.borrow_mut().data_mut().coroutine = Some(coroutine);
+        helper.borrow_mut().data_mut().state = IteratorHelperState::Completed;
 
         // 12. Return ? result.
         result
@@ -287,7 +304,11 @@ impl IteratorHelper {
     }
 
     /// Creates a new `IteratorHelper` object.
-    pub(crate) fn create(op: NativeCoroutine, context: &mut Context) -> JsObject {
+    pub(crate) fn create(
+        op: NativeCoroutine,
+        underlying: Option<IteratorRecord>,
+        context: &mut Context,
+    ) -> JsObject {
         // All eager iterators follow the following steps:
         //
         // i. Let result be CreateIteratorFromClosure(
@@ -303,7 +324,10 @@ impl IteratorHelper {
                 .iterator_prototypes()
                 .iterator_helper(),
             Self {
-                coroutine: Some(op),
+                state: IteratorHelperState::SuspendedStart {
+                    coroutine: op,
+                    underlying,
+                },
             },
         )
         .upcast()
