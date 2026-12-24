@@ -30,9 +30,13 @@ use std::{rc::Rc, str::FromStr};
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
+#[cfg(feature = "annex-b")]
+mod legacy;
 mod prefilter;
 mod regexp_string_iterator;
 mod unicode_sets;
+#[cfg(feature = "annex-b")]
+pub(crate) use legacy::LegacyRegExpState;
 pub(crate) use regexp_string_iterator::RegExpStringIterator;
 #[cfg(test)]
 mod tests;
@@ -50,10 +54,14 @@ struct RegExpInner {
 
 /// The internal representation of a `RegExp` object.
 #[derive(Debug, Clone, Trace, Finalize, JsData)]
-// Safety: `RegExp` does not contain any objects which needs to be traced, so this is safe.
-#[boa_gc(unsafe_empty_trace)]
 pub struct RegExp {
+    // Safety: `RegExpInner` holds only `Regex`, `Prefilter`, `RegExpFlags`, and `JsString` (no GC pointers).
+    #[unsafe_ignore_trace]
     inner: Rc<RegExpInner>,
+    /// Owning realm when `[[LegacyFeaturesEnabled]]` is `true`
+    /// (`None` for subclass instances where `newTarget !== %RegExp%`).
+    #[cfg(feature = "annex-b")]
+    legacy_realm: Option<Realm>,
 }
 
 impl RegExp {
@@ -180,7 +188,10 @@ impl IntrinsicObject for RegExp {
             );
 
         #[cfg(feature = "annex-b")]
-        let regexp = regexp.method(Self::compile, js_string!("compile"), 2);
+        let regexp = legacy::register_legacy_accessors(
+            realm,
+            regexp.method(Self::compile, js_string!("compile"), 2),
+        );
 
         regexp.build();
     }
@@ -197,6 +208,9 @@ impl BuiltInObject for RegExp {
 impl BuiltInConstructor for RegExp {
     const CONSTRUCTOR_ARGUMENTS: usize = 2;
     const PROTOTYPE_STORAGE_SLOTS: usize = 30;
+    #[cfg(feature = "annex-b")]
+    const CONSTRUCTOR_STORAGE_SLOTS: usize = 41;
+    #[cfg(not(feature = "annex-b"))]
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 3;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
@@ -283,8 +297,22 @@ impl BuiltInConstructor for RegExp {
         let proto =
             get_prototype_from_constructor(new_target, StandardConstructors::regexp, context)?;
 
-        // 8.Return ? RegExpInitialize(O, P, F).
-        Self::initialize(Some(proto), &p, &f, context)
+        #[cfg(feature = "annex-b")]
+        let legacy_features_enabled = new_target.is_undefined()
+            || JsValue::same_value(
+                new_target,
+                &JsValue::new(context.intrinsics().constructors().regexp().constructor()),
+            );
+
+        // 8. Return ? RegExpInitialize(O, P, F).
+        #[cfg(feature = "annex-b")]
+        {
+            Self::initialize_with_legacy(Some(proto), &p, &f, legacy_features_enabled, context)
+        }
+        #[cfg(not(feature = "annex-b"))]
+        {
+            Self::initialize(Some(proto), &p, &f, context)
+        }
     }
 }
 
@@ -331,6 +359,7 @@ impl RegExp {
     fn compile_native_regexp(
         pattern: &JsValue,
         flags: &JsValue,
+        #[cfg(feature = "annex-b")] legacy_realm: Option<Realm>,
         context: &mut Context,
     ) -> JsResult<RegExp> {
         // 1. If pattern is undefined, let P be the empty String.
@@ -423,6 +452,8 @@ impl RegExp {
                 original_source: p,
                 original_flags: f,
             }),
+            #[cfg(feature = "annex-b")]
+            legacy_realm,
         })
     }
 
@@ -440,8 +471,46 @@ impl RegExp {
         flags: &JsValue,
         context: &mut Context,
     ) -> JsResult<JsValue> {
-        // Has the steps  of `RegExpInitialize`.
-        let regexp = Self::compile_native_regexp(pattern, flags, context)?;
+        #[cfg(feature = "annex-b")]
+        {
+            Self::initialize_with_legacy(prototype, pattern, flags, true, context)
+        }
+        #[cfg(not(feature = "annex-b"))]
+        {
+            let regexp = Self::compile_native_regexp(pattern, flags, context)?;
+
+            // 22. Perform ? Set(obj, "lastIndex", +0𝔽, true).
+            let obj = if let Some(prototype) = prototype {
+                let mut template = context
+                    .intrinsics()
+                    .templates()
+                    .regexp_without_proto()
+                    .clone();
+                template.set_prototype(prototype);
+                template.create(regexp, vec![0.into()])
+            } else {
+                context
+                    .intrinsics()
+                    .templates()
+                    .regexp()
+                    .create(regexp, vec![0.into()])
+            };
+
+            // 23. Return obj.
+            Ok(obj.into())
+        }
+    }
+
+    #[cfg(feature = "annex-b")]
+    fn initialize_with_legacy(
+        prototype: Option<JsObject>,
+        pattern: &JsValue,
+        flags: &JsValue,
+        legacy_features_enabled: bool,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let legacy_realm = legacy_features_enabled.then(|| context.realm().clone());
+        let regexp = Self::compile_native_regexp(pattern, flags, legacy_realm, context)?;
 
         // 22. Perform ? Set(obj, "lastIndex", +0𝔽, true).
         let obj = if let Some(prototype) = prototype {
@@ -1034,7 +1103,9 @@ impl RegExp {
             if let Some(exec_obj) = exec.as_object()
                 && exec_obj
                     .downcast_ref::<crate::native_function::NativeFunctionObject>()
-                    .is_some_and(|nf| nf.f.is_fn_ptr(Self::exec))
+                    .is_some_and(|nf| {
+                        nf.f.is_fn_ptr(Self::exec) && nf.realm.as_ref() == Some(context.realm())
+                    })
             {
                 let matched = Self::abstract_builtin_test(re_obj, &arg_str, context)?;
                 return Ok(JsValue::new(matched));
@@ -1066,6 +1137,8 @@ impl RegExp {
         context: &mut Context,
     ) -> JsResult<bool> {
         let rx = Rc::clone(&this.borrow().data().inner);
+        #[cfg(feature = "annex-b")]
+        let legacy_realm = this.borrow().data().legacy_realm.clone();
         let this = this.upcast();
 
         let length = input.len() as u64;
@@ -1103,9 +1176,9 @@ impl RegExp {
             return Ok(false);
         };
 
-        let (start, end) = match found {
-            prefilter::MatchResult::Exact { start, end } => (start, end),
-            prefilter::MatchResult::Regress(m) => (m.start(), m.end()),
+        let (start, end, regress_match) = match found {
+            prefilter::MatchResult::Exact { start, end } => (start, end, None),
+            prefilter::MatchResult::Regress(m) => (m.start(), m.end(), Some(m)),
         };
 
         if sticky && start != last_index as usize {
@@ -1116,6 +1189,16 @@ impl RegExp {
         if global || sticky {
             this.set(js_string!("lastIndex"), end, true, context)?;
         }
+
+        #[cfg(feature = "annex-b")]
+        if legacy_realm.as_ref() == Some(context.realm()) {
+            context
+                .realm()
+                .legacy_regexp_mut()
+                .update(input, start..end, regress_match.as_ref());
+        }
+        #[cfg(not(feature = "annex-b"))]
+        drop(regress_match);
 
         Ok(true)
     }
@@ -1210,6 +1293,8 @@ impl RegExp {
         context: &mut Context,
     ) -> JsResult<Option<JsObject>> {
         let rx = Rc::clone(&this.borrow().data().inner);
+        #[cfg(feature = "annex-b")]
+        let legacy_realm = this.borrow().data().legacy_realm.clone();
         let this = this.upcast();
 
         // 1. Let length be the length of S.
@@ -1315,6 +1400,15 @@ impl RegExp {
             } else {
                 this.set(js_string!("lastIndex"), e, true, context)?;
             }
+        }
+
+        #[cfg(feature = "annex-b")]
+        if legacy_realm.as_ref() == Some(context.realm()) {
+            context.realm().legacy_regexp_mut().update(
+                input,
+                match_start..e,
+                regress_match.as_ref(),
+            );
         }
 
         // Fast path for zero-capture exact literal matches without `hasIndices`.
@@ -2148,6 +2242,20 @@ impl RegExp {
                 JsNativeError::typ()
                     .with_message("`RegExp.prototype.compile` cannot be called for a non-object")
             })?;
+        // Proposal: throw TypeError for subclass or cross-realm RegExp instances.
+        let is_legitimate = this
+            .downcast_ref::<RegExp>()
+            .expect("already checked that the object was a RegExp")
+            .legacy_realm
+            .as_ref()
+            == Some(context.realm());
+        if !is_legitimate {
+            return Err(JsNativeError::typ()
+                .with_message(
+                    "`RegExp.prototype.compile` cannot be called on a RegExp subclass or cross-realm instance",
+                )
+                .into());
+        }
         let pattern = args.get_or_undefined(0);
         let flags = args.get_or_undefined(1);
         // 3. If pattern is an Object and pattern has a [[RegExpMatcher]] internal slot, then
@@ -2178,7 +2286,8 @@ impl RegExp {
             (pattern.clone(), flags.clone())
         };
 
-        let regexp = Self::compile_native_regexp(&pattern, &flags, context)?;
+        let regexp =
+            Self::compile_native_regexp(&pattern, &flags, Some(context.realm().clone()), context)?;
 
         // 5. Return ? RegExpInitialize(O, P, F).
         {

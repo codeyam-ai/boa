@@ -77,6 +77,12 @@ struct Inner {
     // Safety: holds only strings and integers, nothing to trace.
     #[unsafe_ignore_trace]
     lexical_index: std::cell::RefCell<GlobalLexicalIndex>,
+
+    /// Legacy `RegExp` static property slots (`[[RegExpInput]]`, `[[RegExpLastMatch]]`, ...).
+    // Safety: holds only `JsString` and `Range<usize>`, no GC pointers.
+    #[cfg(feature = "annex-b")]
+    #[unsafe_ignore_trace]
+    legacy_regexp: std::cell::RefCell<crate::builtins::regexp::LegacyRegExpState>,
 }
 
 /// The realm's global `let`/`const`/`class` bindings by name, rebuilt when
@@ -115,6 +121,8 @@ impl Realm {
                 loaded_modules: GcRefCell::default(),
                 host_classes: GcRefCell::default(),
                 lexical_index: std::cell::RefCell::default(),
+                #[cfg(feature = "annex-b")]
+                legacy_regexp: std::cell::RefCell::default(),
                 host_defined: GcRefCell::default(),
             }),
         };
@@ -303,5 +311,19 @@ impl Realm {
     pub(crate) fn addr(&self) -> *const () {
         let ptr: *const _ = &raw const *self.inner;
         ptr.cast()
+    }
+
+    #[cfg(feature = "annex-b")]
+    pub(crate) fn legacy_regexp(
+        &self,
+    ) -> std::cell::Ref<'_, crate::builtins::regexp::LegacyRegExpState> {
+        self.inner.legacy_regexp.borrow()
+    }
+
+    #[cfg(feature = "annex-b")]
+    pub(crate) fn legacy_regexp_mut(
+        &self,
+    ) -> std::cell::RefMut<'_, crate::builtins::regexp::LegacyRegExpState> {
+        self.inner.legacy_regexp.borrow_mut()
     }
 }
