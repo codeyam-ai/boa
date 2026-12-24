@@ -76,6 +76,17 @@ impl SourceText {
         self.push(cu2);
     }
 
+    /// Shrinks the backing code-unit buffer to fit its actual length.
+    pub fn shrink_to_fit(&mut self) {
+        self.source_text.shrink_to_fit();
+    }
+
+    /// Approximate heap bytes occupied by this source text's backing buffer.
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.source_text.capacity().saturating_mul(size_of::<u16>())
+    }
+
     #[inline]
     fn push(&mut self, cp: u16) {
         self.source_text.push(cp);

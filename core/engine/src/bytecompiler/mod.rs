@@ -3010,18 +3010,30 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         let source_map_entries = self.source_map_builder.build(final_bytecode_len.as_u32());
 
+        let bytecode = self.bytecode.into_bytecode();
+        let bindings = self.bindings.into_boxed_slice();
+        let ic = self.ic.into_boxed_slice();
+        let ext_bytes = CodeBlock::estimate_external_bytes(
+            bytecode.bytes.len(),
+            self.constants.len(),
+            bindings.len(),
+            self.handlers.len(),
+            ic.len(),
+            false,
+        );
+
         CodeBlock {
             length: self.length,
             register_count,
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
             mapped_arguments_binding_indices,
-            bytecode: self.bytecode.into_bytecode(),
+            bytecode,
             constants: self.constants,
-            bindings: self.bindings.into_boxed_slice(),
+            bindings,
             handlers: self.handlers,
             flags: Cell::new(self.code_block_flags),
-            ic: self.ic.into_boxed_slice(),
+            ic,
             source_info: SourceInfo::new(
                 SourceMap::new(source_map_entries, self.source_path),
                 self.function_name,
@@ -3033,6 +3045,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             debug_id: CodeBlock::get_next_codeblock_id(),
             lazy: std::cell::RefCell::new(None),
             compiled: boa_gc::GcRefCell::new(None),
+            external_bytes: std::cell::RefCell::new(boa_gc::ExternalBytes::new(ext_bytes)),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         }

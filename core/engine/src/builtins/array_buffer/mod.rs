@@ -34,7 +34,7 @@ use crate::{
     string::StaticJsStrings,
     symbol::JsSymbol,
 };
-use boa_gc::{Finalize, GcRef, GcRefMut, Trace};
+use boa_gc::{ExternalBytes, Finalize, GcRef, GcRefMut, Trace};
 
 use self::utils::{SliceRef, SliceRefMut};
 
@@ -211,6 +211,10 @@ pub struct ArrayBuffer {
     #[unsafe_ignore_trace]
     data: Option<AlignedVec<u8>>,
 
+    /// GC external-memory accounting for `data`.
+    #[unsafe_ignore_trace]
+    external_bytes: ExternalBytes,
+
     /// The `[[ArrayBufferMaxByteLength]]` internal slot.
     max_byte_len: Option<u64>,
 
@@ -223,8 +227,10 @@ pub struct ArrayBuffer {
 
 impl ArrayBuffer {
     pub(crate) fn from_data(data: AlignedVec<u8>, detach_key: JsValue) -> Self {
+        let cap = data.capacity();
         Self {
             data: Some(data),
+            external_bytes: ExternalBytes::new(cap),
             max_byte_len: None,
             detach_key,
             immutable: false,
@@ -293,6 +299,8 @@ impl ArrayBuffer {
         }
 
         buf.resize(new_byte_length as usize, 0);
+        let new_cap = buf.capacity();
+        self.external_bytes.set(new_cap);
         Ok(())
     }
 
@@ -314,6 +322,7 @@ impl ArrayBuffer {
                 .into());
         }
 
+        self.external_bytes.set(0);
         Ok(self.data.take())
     }
 
@@ -906,6 +915,9 @@ impl ArrayBuffer {
             bytes.shrink_to_fit();
         }
 
+        let new_cap = bytes.capacity();
+        buf.borrow_mut().data_mut().external_bytes.set(0);
+
         let prototype = context
             .intrinsics()
             .constructors()
@@ -917,6 +929,7 @@ impl ArrayBuffer {
             prototype,
             ArrayBuffer {
                 data: Some(bytes),
+                external_bytes: ExternalBytes::new(new_cap),
                 max_byte_len: new_max_len,
                 detach_key: JsValue::undefined(),
                 immutable: TO_IMMUTABLE,
@@ -958,11 +971,12 @@ impl ArrayBuffer {
         )?;
 
         // 5. Let block be ? CreateByteDataBlock(byteLength).
-        // Preemptively allocate for `max_byte_len` if possible.
-        //     a. If it is not possible to create a Data Block block consisting of maxByteLength bytes, throw a RangeError exception.
-        //     b. NOTE: Resizable ArrayBuffers are designed to be implementable with in-place growth. Implementations may
-        //        throw if, for example, virtual memory cannot be reserved up front.
+        // Account for the backing store before allocating so unreachable buffers
+        // are reclaimed before the OS commits new pages.
+        let planned_bytes = max_byte_len.unwrap_or(byte_len).min(usize::MAX as u64) as usize;
+        let mut external_bytes = ExternalBytes::new(planned_bytes);
         let block = create_byte_data_block(byte_len, max_byte_len, context)?;
+        external_bytes.set(block.capacity());
 
         let obj = JsObject::new(
             context.root_shape(),
@@ -971,6 +985,7 @@ impl ArrayBuffer {
                 // 6. Set obj.[[ArrayBufferData]] to block.
                 // 7. Set obj.[[ArrayBufferByteLength]] to byteLength.
                 data: Some(block),
+                external_bytes,
                 // 8. If allocatingResizableBuffer is true, then
                 //    c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
                 max_byte_len,

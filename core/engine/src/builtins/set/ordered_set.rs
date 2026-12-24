@@ -1,7 +1,7 @@
 //! Implements a set type that preserves insertion order.
 
 use crate::{JsData, JsValue, builtins::map::ordered_map::hash_js_value, object::JsObject};
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_gc::{ExternalBytes, Finalize, Trace, custom_trace};
 use hashbrown::{HashTable, hash_table::Entry};
 use std::fmt::Debug;
 
@@ -29,6 +29,7 @@ pub struct OrderedSet {
     order_indices: Option<HashTable<(u64, usize)>>,
     lock: u32,
     empty_count: usize,
+    external_bytes: ExternalBytes,
 }
 
 impl Default for OrderedSet {
@@ -39,14 +40,17 @@ impl Default for OrderedSet {
 
 impl Clone for OrderedSet {
     fn clone(&self) -> Self {
-        Self {
+        let mut cloned = Self {
             table: self.table.clone(),
             order: self.order.clone(),
             deleted: self.deleted.clone(),
             order_indices: None,
             lock: 0,
             empty_count: self.empty_count,
-        }
+            external_bytes: ExternalBytes::default(),
+        };
+        cloned.sync_external_bytes();
+        cloned
     }
 }
 
@@ -101,20 +105,36 @@ impl OrderedSet {
             order_indices: None,
             lock: 0,
             empty_count: 0,
+            external_bytes: ExternalBytes::default(),
         }
     }
 
     /// Creates a new empty `OrderedSet` with the specified capacity.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
-        Self {
+        let mut set = Self {
             table: HashTable::with_capacity(capacity),
             order: Vec::with_capacity(capacity),
             deleted: Vec::new(),
             order_indices: None,
             lock: 0,
             empty_count: 0,
-        }
+            external_bytes: ExternalBytes::default(),
+        };
+        set.sync_external_bytes();
+        set
+    }
+
+    #[cold]
+    fn sync_external_bytes(&mut self) {
+        let bytes = self.table.allocation_size()
+            + self.order.capacity() * size_of::<JsValue>()
+            + self.deleted.capacity() * size_of::<u64>()
+            + self
+                .order_indices
+                .as_ref()
+                .map_or(0, HashTable::allocation_size);
+        self.external_bytes.set(bytes);
     }
 
     #[inline]
@@ -234,7 +254,9 @@ impl OrderedSet {
     #[inline]
     pub fn add(&mut self, value: JsValue) -> bool {
         let hash = hash_js_value(&value);
-        match self.table.entry(hash, |e| *e == value, hash_js_value) {
+        let old_order_cap = self.order.capacity();
+        let old_table_cap = self.table.capacity();
+        let inserted = match self.table.entry(hash, |e| *e == value, hash_js_value) {
             Entry::Occupied(_) => false,
             Entry::Vacant(vac) => {
                 let order_idx = self.order.len();
@@ -245,7 +267,11 @@ impl OrderedSet {
                 vac.insert(value);
                 true
             }
+        };
+        if self.order.capacity() != old_order_cap || self.table.capacity() != old_table_cap {
+            self.sync_external_bytes();
         }
+        inserted
     }
 
     /// Delete the `value` from the set and return true if successful.
@@ -284,6 +310,7 @@ impl OrderedSet {
         self.deleted.shrink_to_fit();
         self.order_indices = None;
         self.empty_count = 0;
+        self.sync_external_bytes();
     }
 
     /// Checks if a given value is present in the set.

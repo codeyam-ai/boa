@@ -12,7 +12,7 @@ use crate::{
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
+use boa_gc::{ExternalBytes, Finalize, Gc, GcRefCell, Trace, empty_trace};
 use itertools::Itertools;
 use std::{
     cell::{Cell, RefCell},
@@ -183,6 +183,10 @@ pub struct CodeBlock {
     /// Cached compiled `CodeBlock` populated on first invocation of a lazy stub.
     pub(crate) compiled: GcRefCell<Option<Gc<CodeBlock>>>,
 
+    /// GC external-memory accounting for bytecode, constants, inline caches, and lazy AST payloads.
+    #[unsafe_ignore_trace]
+    pub(crate) external_bytes: RefCell<ExternalBytes>,
+
     #[cfg(feature = "trace")]
     #[unsafe_ignore_trace]
     pub(crate) traced: Cell<bool>,
@@ -190,6 +194,23 @@ pub struct CodeBlock {
 
 /// ---- `CodeBlock` public API ----
 impl CodeBlock {
+    /// Estimates the external heap bytes owned directly by this `CodeBlock`'s buffers.
+    pub(crate) fn estimate_external_bytes(
+        bytecode_len: usize,
+        constants_len: usize,
+        bindings_len: usize,
+        handlers_len: usize,
+        ic_len: usize,
+        has_lazy: bool,
+    ) -> usize {
+        bytecode_len
+            + constants_len * size_of::<Constant>()
+            + bindings_len * size_of::<BindingLocator>()
+            + handlers_len * size_of::<Handler>()
+            + ic_len * size_of::<InlineCache>()
+            + if has_lazy { 2048 } else { 0 }
+    }
+
     /// Creates a new `CodeBlock`.
     #[must_use]
     pub fn new(name: JsString, length: u32, strict: bool) -> Self {
@@ -218,6 +239,7 @@ impl CodeBlock {
             debug_id: CodeBlock::get_next_codeblock_id(),
             lazy: RefCell::new(None),
             compiled: GcRefCell::new(None),
+            external_bytes: RefCell::new(ExternalBytes::default()),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         }
@@ -240,6 +262,7 @@ impl CodeBlock {
             .borrow_mut()
             .take()
             .expect("lazy CodeBlock must carry LazyFunctionData before first compile");
+        self.external_bytes.borrow_mut().set(0);
         let compile_with_interner =
             |data: crate::bytecompiler::LazyFunctionData, interner: &mut boa_interner::Interner| {
                 match data.body {

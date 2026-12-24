@@ -92,6 +92,16 @@ impl Default for IndexedProperties {
     }
 }
 
+#[inline]
+fn push_tracked<T>(vec: &mut ThinVec<T>, val: T) {
+    let old_cap = vec.capacity();
+    vec.push(val);
+    let new_cap = vec.capacity();
+    if new_cap > old_cap && new_cap >= 256 {
+        boa_gc::note_external_allocation((new_cap - old_cap) * size_of::<T>());
+    }
+}
+
 impl IndexedProperties {
     /// Returns `true` if there are no indexed properties stored.
     #[inline]
@@ -119,6 +129,9 @@ impl IndexedProperties {
     pub(crate) fn from_dense_js_value(elements: ThinVec<JsValue>) -> Self {
         if elements.is_empty() {
             return Self::default();
+        }
+        if elements.capacity() >= 256 {
+            boa_gc::note_external_allocation(elements.capacity() * size_of::<JsValue>());
         }
         Self::DenseElement(elements)
     }
@@ -235,7 +248,7 @@ impl IndexedProperties {
                     //
                     // Since the previous key is the current key - 1. Meaning that the elements are continuous.
                     if key == len {
-                        vec.push(val);
+                        push_tracked(vec, val);
                         return false;
                     }
 
@@ -290,7 +303,7 @@ impl IndexedProperties {
                     //
                     // Since the previous key is the current key - 1. Meaning that the elements are continuous.
                     if key == len {
-                        vec.push(num);
+                        push_tracked(vec, num);
                         return false;
                     }
 
@@ -326,7 +339,7 @@ impl IndexedProperties {
                 //
                 // Since the previous key is the current key - 1. Meaning that the elements are continuous.
                 if key == len {
-                    vec.push(value.clone());
+                    push_tracked(vec, value.clone());
                     return false;
                 }
 
@@ -432,32 +445,32 @@ impl IndexedProperties {
         match self {
             Self::DenseI32(vec) => {
                 if let Some(i) = value.as_i32() {
-                    vec.push(i);
+                    push_tracked(vec, i);
                 } else if let Some(n) = value.as_number() {
                     let mut new_vec: ThinVec<f64> = vec.iter().copied().map(f64::from).collect();
-                    new_vec.push(n);
+                    push_tracked(&mut new_vec, n);
                     *self = Self::DenseF64(new_vec);
                 } else {
                     let mut new_vec: ThinVec<JsValue> =
                         vec.iter().copied().map(JsValue::from).collect();
-                    new_vec.push(value.clone());
+                    push_tracked(&mut new_vec, value.clone());
                     *self = Self::DenseElement(new_vec);
                 }
                 true
             }
             Self::DenseF64(vec) => {
                 if let Some(n) = value.as_number() {
-                    vec.push(n);
+                    push_tracked(vec, n);
                 } else {
                     let mut new_vec: ThinVec<JsValue> =
                         vec.iter().copied().map(JsValue::from).collect();
-                    new_vec.push(value.clone());
+                    push_tracked(&mut new_vec, value.clone());
                     *self = Self::DenseElement(new_vec);
                 }
                 true
             }
             Self::DenseElement(vec) => {
-                vec.push(value.clone());
+                push_tracked(vec, value.clone());
                 true
             }
             Self::SparseElement(_) | Self::SparseProperty(_) => false,

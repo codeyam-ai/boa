@@ -1,14 +1,20 @@
 use std::rc::Rc;
 
 use boa_ast::LinearSpan;
-use boa_gc::{Finalize, Trace};
+use boa_gc::{ExternalBytes, Finalize, Trace};
 
 struct Inner {
     source_text: boa_ast::SourceText,
+    _external_bytes: ExternalBytes,
 }
 impl Inner {
-    fn new(source_text: boa_ast::SourceText) -> Self {
-        Self { source_text }
+    fn new(mut source_text: boa_ast::SourceText) -> Self {
+        source_text.shrink_to_fit();
+        let bytes = source_text.byte_len();
+        Self {
+            source_text,
+            _external_bytes: ExternalBytes::new(bytes),
+        }
     }
 }
 

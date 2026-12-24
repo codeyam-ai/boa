@@ -43,61 +43,112 @@ type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
 type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
 type ErasedWeakMapBoxPointer = NonNull<dyn ErasedWeakMapBox>;
 
-/// Size and alignment of each bump-allocated nursery arena chunk (64 KB).
+/// Size and alignment of each slab arena chunk (32 KiB).
 /// Aligning chunks to their own size lets any arena pointer recover its
 /// `ChunkHeader` in one bitwise AND instruction.
-const NURSERY_CHUNK_SIZE: usize = 64 * 1024;
-const NURSERY_CHUNK_ALIGN: usize = NURSERY_CHUNK_SIZE;
-const NURSERY_DATA_OFFSET: usize = 16;
-const NURSERY_MAX_OBJ_SIZE: usize = 4096;
-const NURSERY_MAX_OBJ_ALIGN: usize = 16;
+const SLAB_CHUNK_SIZE: usize = 32 * 1024;
+const SLAB_CHUNK_ALIGN: usize = SLAB_CHUNK_SIZE;
+const SLAB_DATA_OFFSET: usize = 32;
+const SLAB_MAX_OBJ_SIZE: usize = 512;
+const SLAB_MAX_OBJ_ALIGN: usize = 16;
+const NUM_SIZE_CLASSES: usize = 20;
 const MIN_NURSERY_THRESHOLD: usize = 2 * 1_048_576;
-const MAX_NURSERY_THRESHOLD: usize = 16 * 1_048_576;
-const MIN_FREE_CHUNKS: usize = 32;
-const MAX_FREE_CHUNKS: usize = 256;
+const MAX_NURSERY_THRESHOLD: usize = 8 * 1_048_576;
+const MIN_MAJOR_THRESHOLD: usize = 8 * 1_048_576;
+const MIN_FREE_CHUNKS: usize = 16;
+const MAX_FREE_CHUNKS: usize = 64;
 const FAST_NURSERY_BUF_CAP: usize = 2048;
 
-/// Header stored at offset 0 of every 64 KB-aligned nursery arena chunk.
+/// Maps `(size, align)` to `(class_idx, slot_size)` for slab-eligible allocations.
+/// Every returned `slot_size` is a multiple of 16 bytes (`>= 16`), guaranteeing
+/// alignment for all types with `align <= SLAB_MAX_OBJ_ALIGN` and room for an
+/// intrusive free-list pointer when dead.
+#[inline]
+const fn size_class_of(size: usize, align: usize) -> Option<(usize, usize)> {
+    if size == 0 || size > SLAB_MAX_OBJ_SIZE || align > SLAB_MAX_OBJ_ALIGN {
+        return None;
+    }
+    if size <= 256 {
+        let idx = (size - 1) >> 4;
+        Some((idx, (idx + 1) << 4))
+    } else {
+        let sub = (size - 257) >> 6;
+        let idx = 16 + sub;
+        Some((idx, 256 + ((sub + 1) << 6)))
+    }
+}
+
+/// Header stored at offset 0 of every 16 KiB-aligned slab arena chunk.
 #[repr(C)]
 struct ChunkHeader {
     live_objects: Cell<usize>,
     offset: Cell<usize>,
+    free_head: Cell<*mut u8>,
+    class_idx: Cell<u8>,
+    in_partial: Cell<bool>,
 }
 
-const _: () = assert!(size_of::<ChunkHeader>() <= NURSERY_DATA_OFFSET);
+const _: () = assert!(size_of::<ChunkHeader>() <= SLAB_DATA_OFFSET);
 
-/// Bump-allocated contiguous arena for short-lived young `GcBox<T>` values.
+/// Per-size-class chunk lists.
+///
+/// Ownership invariant: every live chunk is owned by at most one of
+/// `SlabClass::active`, `SlabClass::chunks`, or `SlabArena::free`.
+/// `partial` is a non-owning index of entries in `chunks` that have a
+/// non-null `free_head`.
 #[derive(Debug)]
-struct NurseryArena {
+struct SlabClass {
     active: Option<NonNull<ChunkHeader>>,
-    nursery_full: Vec<NonNull<ChunkHeader>>,
-    tenured: Vec<NonNull<ChunkHeader>>,
-    free: Vec<NonNull<ChunkHeader>>,
+    chunks: Vec<NonNull<ChunkHeader>>,
+    partial: Vec<NonNull<ChunkHeader>>,
 }
 
-impl NurseryArena {
+impl SlabClass {
     const fn new() -> Self {
         Self {
             active: None,
-            nursery_full: Vec::new(),
-            tenured: Vec::new(),
+            chunks: Vec::new(),
+            partial: Vec::new(),
+        }
+    }
+}
+
+/// Size-classed bump + intrusive free-list arena for `GcBox<T>` values.
+///
+/// Fresh chunks bump-allocate at O(1) speed; dead slots inside partially-live
+/// tenured chunks are linked onto each chunk's intrusive free list and reused
+/// by subsequent allocations of the same size class so sparse survivors cannot
+/// pin gigabytes of dead chunk space.
+#[derive(Debug)]
+struct SlabArena {
+    classes: [SlabClass; NUM_SIZE_CLASSES],
+    free: Vec<NonNull<ChunkHeader>>,
+}
+
+impl SlabArena {
+    const fn new() -> Self {
+        Self {
+            classes: [const { SlabClass::new() }; NUM_SIZE_CLASSES],
             free: Vec::new(),
         }
     }
 
     #[inline]
     fn chunk_layout() -> Layout {
-        // SAFETY: `NURSERY_CHUNK_SIZE` and `NURSERY_CHUNK_ALIGN` are both 65536 (valid power of 2).
-        unsafe { Layout::from_size_align_unchecked(NURSERY_CHUNK_SIZE, NURSERY_CHUNK_ALIGN) }
+        // SAFETY: `SLAB_CHUNK_SIZE` and `SLAB_CHUNK_ALIGN` are both 16384 (valid power of 2).
+        unsafe { Layout::from_size_align_unchecked(SLAB_CHUNK_SIZE, SLAB_CHUNK_ALIGN) }
     }
 
-    fn acquire_chunk(&mut self) -> NonNull<ChunkHeader> {
+    fn acquire_chunk(&mut self, class_idx: usize) -> NonNull<ChunkHeader> {
         if let Some(chunk) = self.free.pop() {
             // SAFETY: free chunks are valid, aligned, and have no live objects.
             unsafe {
                 let header = chunk.as_ref();
                 header.live_objects.set(0);
-                header.offset.set(NURSERY_DATA_OFFSET);
+                header.offset.set(SLAB_DATA_OFFSET);
+                header.free_head.set(ptr::null_mut());
+                header.class_idx.set(class_idx as u8);
+                header.in_partial.set(false);
             }
             return chunk;
         }
@@ -109,13 +160,16 @@ impl NurseryArena {
             handle_alloc_error(layout);
         };
         let header_ptr = ptr.cast::<ChunkHeader>();
-        // SAFETY: `header_ptr` is aligned to 64 KiB and has 64 KiB of writable space.
+        // SAFETY: `header_ptr` is aligned to 16 KiB and has 16 KiB of writable space.
         unsafe {
             ptr::write(
                 header_ptr.as_ptr(),
                 ChunkHeader {
                     live_objects: Cell::new(0),
-                    offset: Cell::new(NURSERY_DATA_OFFSET),
+                    offset: Cell::new(SLAB_DATA_OFFSET),
+                    free_head: Cell::new(ptr::null_mut()),
+                    class_idx: Cell::new(class_idx as u8),
+                    in_partial: Cell::new(false),
                 },
             );
         }
@@ -129,111 +183,192 @@ impl NurseryArena {
         }
     }
 
-    /// Allocates `value` in the bump-allocated nursery if it fits size/align limits.
-    /// Returns `Err(value)` if the object must fall back to the global heap.
+    /// Allocates `value` in its size-class slab if it fits size/align limits.
+    /// Returns `Ok((ptr, chunk, class_idx, slot_size))` on success, or `Err(value)`
+    /// when the object must fall back to the global heap (`Box::new`).
     #[inline]
-    fn alloc_box<T: Trace>(&mut self, value: GcBox<T>) -> Result<NonNull<GcBox<T>>, GcBox<T>> {
+    fn alloc_box<T: Trace>(
+        &mut self,
+        value: GcBox<T>,
+    ) -> Result<(NonNull<GcBox<T>>, NonNull<ChunkHeader>, usize, usize), GcBox<T>> {
         let size = size_of::<GcBox<T>>();
         let align = align_of::<GcBox<T>>();
-        if size == 0 || size > NURSERY_MAX_OBJ_SIZE || align > NURSERY_MAX_OBJ_ALIGN {
+        let Some((class_idx, slot_size)) = size_class_of(size, align) else {
             return Err(value);
+        };
+
+        // 1. Prefer reusing dead slots from partially-live chunks before growing new ones.
+        while let Some(&chunk) = self.classes[class_idx].partial.last() {
+            // SAFETY: every entry in `partial` is a live chunk owned by `chunks`.
+            let header = unsafe { chunk.as_ref() };
+            let free = header.free_head.get();
+            if !free.is_null() {
+                // SAFETY: `free` points to a dead `slot_size`-byte 16-byte-aligned slot
+                // holding the next free-list pointer at offset 0.
+                unsafe {
+                    let next = ptr::read(free.cast::<*mut u8>());
+                    header.free_head.set(next);
+                    let slot_ptr = free.cast::<GcBox<T>>();
+                    ptr::write(slot_ptr, value);
+                    (*slot_ptr).set_arena();
+                    header.live_objects.set(header.live_objects.get() + 1);
+                    if next.is_null() {
+                        header.in_partial.set(false);
+                        self.classes[class_idx].partial.pop();
+                    }
+                    return Ok((
+                        NonNull::new_unchecked(slot_ptr),
+                        chunk,
+                        class_idx,
+                        slot_size,
+                    ));
+                }
+            }
+            header.in_partial.set(false);
+            self.classes[class_idx].partial.pop();
         }
 
-        let mut chunk = if let Some(c) = self.active {
+        // 2. Use the active chunk's free list or bump pointer.
+        let mut chunk = if let Some(c) = self.classes[class_idx].active {
             c
         } else {
-            let c = self.acquire_chunk();
-            self.active = Some(c);
+            let c = self.acquire_chunk(class_idx);
+            self.classes[class_idx].active = Some(c);
             c
         };
 
         // SAFETY: `chunk` is a valid initialized `ChunkHeader`.
-        let mut offset = unsafe { chunk.as_ref().offset.get() };
-        let mut aligned = (offset + (align - 1)) & !(align - 1);
-
-        if aligned + size > NURSERY_CHUNK_SIZE {
-            self.nursery_full.push(chunk);
-            chunk = self.acquire_chunk();
-            self.active = Some(chunk);
-            offset = NURSERY_DATA_OFFSET;
-            aligned = (offset + (align - 1)) & !(align - 1);
+        let header = unsafe { chunk.as_ref() };
+        let free = header.free_head.get();
+        if !free.is_null() {
+            // SAFETY: `free` points to a dead slot in `chunk`.
+            unsafe {
+                let next = ptr::read(free.cast::<*mut u8>());
+                header.free_head.set(next);
+                let slot_ptr = free.cast::<GcBox<T>>();
+                ptr::write(slot_ptr, value);
+                (*slot_ptr).set_arena();
+                header.live_objects.set(header.live_objects.get() + 1);
+                return Ok((
+                    NonNull::new_unchecked(slot_ptr),
+                    chunk,
+                    class_idx,
+                    slot_size,
+                ));
+            }
         }
 
-        // SAFETY: `aligned + size <= NURSERY_CHUNK_SIZE` and `aligned` is a multiple of `align`
-        // inside a 64 KiB-aligned chunk.
+        let mut offset = header.offset.get();
+        if offset + slot_size > SLAB_CHUNK_SIZE {
+            self.classes[class_idx].chunks.push(chunk);
+            chunk = self.acquire_chunk(class_idx);
+            self.classes[class_idx].active = Some(chunk);
+            offset = SLAB_DATA_OFFSET;
+        }
+
+        // SAFETY: `offset + slot_size <= SLAB_CHUNK_SIZE` and both `SLAB_DATA_OFFSET` and
+        // `slot_size` are multiples of 16 inside a 16 KiB-aligned chunk.
         unsafe {
-            let slot_ptr = chunk.as_ptr().cast::<u8>().add(aligned).cast::<GcBox<T>>();
+            let slot_ptr = chunk.as_ptr().cast::<u8>().add(offset).cast::<GcBox<T>>();
             ptr::write(slot_ptr, value);
             (*slot_ptr).set_arena();
             let header = chunk.as_ref();
-            header.offset.set(aligned + size);
+            header.offset.set(offset + slot_size);
             header.live_objects.set(header.live_objects.get() + 1);
-            Ok(NonNull::new_unchecked(slot_ptr))
+            Ok((
+                NonNull::new_unchecked(slot_ptr),
+                chunk,
+                class_idx,
+                slot_size,
+            ))
         }
     }
 
-    /// Recycles a dead chunk up to `max_free` cached chunks, otherwise deallocates it.
-    fn recycle_chunk(&mut self, chunk: NonNull<ChunkHeader>, max_free: usize) {
-        if self.free.len() < max_free {
-            // SAFETY: chunk has 0 live objects.
-            unsafe {
-                chunk.as_ref().offset.set(NURSERY_DATA_OFFSET);
+    /// Reclaims empty chunks (caching up to `max_free`, deallocating the rest) and
+    /// rebuilds each class's `partial` reuse list from surviving chunks with dead slots.
+    fn recycle(&mut self, max_free: usize) {
+        let mut free_chunks = mem::take(&mut self.free);
+        for class in &mut self.classes {
+            if let Some(active) = class.active {
+                // SAFETY: `active` is a valid chunk.
+                let header = unsafe { active.as_ref() };
+                if header.live_objects.get() == 0 {
+                    header.offset.set(SLAB_DATA_OFFSET);
+                    header.free_head.set(ptr::null_mut());
+                    header.in_partial.set(false);
+                }
             }
-            self.free.push(chunk);
-        } else {
-            // SAFETY: chunk has 0 live objects and is no longer referenced.
-            unsafe {
-                Self::dealloc_chunk(chunk);
+
+            class.partial.clear();
+            let prev_chunks = mem::take(&mut class.chunks);
+            for chunk in prev_chunks {
+                // SAFETY: `chunk` is a valid chunk owned by `class.chunks`.
+                let header = unsafe { chunk.as_ref() };
+                let live = header.live_objects.get();
+                if live == 0 {
+                    header.in_partial.set(false);
+                    if free_chunks.len() < max_free {
+                        header.offset.set(SLAB_DATA_OFFSET);
+                        header.free_head.set(ptr::null_mut());
+                        free_chunks.push(chunk);
+                    } else {
+                        // SAFETY: chunk has 0 live objects and is no longer referenced.
+                        unsafe {
+                            Self::dealloc_chunk(chunk);
+                        }
+                    }
+                } else {
+                    class.chunks.push(chunk);
+                    if !header.free_head.get().is_null() {
+                        header.in_partial.set(true);
+                        class.partial.push(chunk);
+                    } else {
+                        header.in_partial.set(false);
+                    }
+                }
             }
         }
+        // Trim any surplus cached free chunks back to the OS.
+        while free_chunks.len() > max_free {
+            if let Some(chunk) = free_chunks.pop() {
+                // SAFETY: free chunk has 0 live objects.
+                unsafe {
+                    Self::dealloc_chunk(chunk);
+                }
+            }
+        }
+        self.free = free_chunks;
     }
 
-    fn recycle_after_minor(&mut self, max_free: usize) {
-        if let Some(active) = self.active {
-            // SAFETY: active is a valid chunk.
-            let header = unsafe { active.as_ref() };
-            if header.live_objects.get() == 0 {
-                header.offset.set(NURSERY_DATA_OFFSET);
+    fn chunk_counts(&self) -> (usize, usize, usize) {
+        let mut active = 0usize;
+        let mut tenured = 0usize;
+        for class in &self.classes {
+            if class.active.is_some() {
+                active += 1;
             }
+            tenured += class.chunks.len();
         }
-        let full = mem::take(&mut self.nursery_full);
-        for chunk in full {
-            // SAFETY: chunk is a valid chunk.
-            let live = unsafe { chunk.as_ref().live_objects.get() };
-            if live == 0 {
-                self.recycle_chunk(chunk, max_free);
-            } else {
-                self.tenured.push(chunk);
-            }
-        }
-    }
-
-    fn recycle_after_major(&mut self, max_free: usize) {
-        self.recycle_after_minor(max_free);
-        let tenured = mem::take(&mut self.tenured);
-        for chunk in tenured {
-            // SAFETY: chunk is a valid chunk.
-            let live = unsafe { chunk.as_ref().live_objects.get() };
-            if live == 0 {
-                self.recycle_chunk(chunk, max_free);
-            } else {
-                self.tenured.push(chunk);
-            }
-        }
+        (active, tenured, self.free.len())
     }
 
     fn dealloc_all(&mut self) {
-        if let Some(active) = self.active.take() {
-            // SAFETY: all objects in all chunks have already been dropped by `dump`.
-            unsafe {
-                Self::dealloc_chunk(active);
+        for class in &mut self.classes {
+            class.partial.clear();
+            if let Some(active) = class.active.take() {
+                // SAFETY: all objects in all chunks have already been dropped by `dump`.
+                unsafe {
+                    Self::dealloc_chunk(active);
+                }
+            }
+            for chunk in mem::take(&mut class.chunks) {
+                // SAFETY: all objects in all chunks have already been dropped by `dump`.
+                unsafe {
+                    Self::dealloc_chunk(chunk);
+                }
             }
         }
-        for chunk in mem::take(&mut self.nursery_full)
-            .into_iter()
-            .chain(mem::take(&mut self.tenured))
-            .chain(mem::take(&mut self.free))
-        {
+        for chunk in mem::take(&mut self.free) {
             // SAFETY: all objects in all chunks have already been dropped by `dump`.
             unsafe {
                 Self::dealloc_chunk(chunk);
@@ -242,10 +377,11 @@ impl NurseryArena {
     }
 }
 
-/// Batches `ChunkHeader::live_objects` decrements across consecutive dead
-/// objects from the same 64 KiB nursery chunk during sweep/dump.
+/// Batches `ChunkHeader::live_objects` decrements and intrusive free-list head
+/// updates across consecutive dead objects from the same 32 KiB slab chunk.
 struct ChunkLiveBatcher {
     last_header: *const ChunkHeader,
+    last_free_head: *mut u8,
     pending_dead: usize,
 }
 
@@ -254,24 +390,37 @@ impl ChunkLiveBatcher {
     const fn new() -> Self {
         Self {
             last_header: ptr::null(),
+            last_free_head: ptr::null_mut(),
             pending_dead: 0,
         }
     }
 
     #[inline(always)]
     unsafe fn record_dead(&mut self, node: GcErasedPointer) {
-        // Preserve pointer provenance via `map_addr` while masking down to the 64 KiB chunk base.
-        let header = node
-            .as_ptr()
-            .map_addr(|addr| addr & !(NURSERY_CHUNK_SIZE - 1))
+        let slot = node.as_ptr().cast::<u8>();
+        // Preserve pointer provenance via `map_addr` while masking down to the 32 KiB chunk base.
+        let header = slot
+            .map_addr(|addr| addr & !(SLAB_CHUNK_SIZE - 1))
             .cast::<ChunkHeader>()
             .cast_const();
         if ptr::addr_eq(header, self.last_header) {
+            // SAFETY: `slot` was just dropped and is >= 16 bytes, 16-byte aligned.
+            unsafe {
+                ptr::write(slot.cast::<*mut u8>(), self.last_free_head);
+            }
+            self.last_free_head = slot;
             self.pending_dead += 1;
         } else {
             // SAFETY: Flushes previous valid chunk header if any.
             unsafe { self.flush() };
+            // SAFETY: `header` points to a live `ChunkHeader`.
+            let next = unsafe { (*header).free_head.get() };
+            // SAFETY: `slot` was just dropped and is >= 16 bytes, 16-byte aligned.
+            unsafe {
+                ptr::write(slot.cast::<*mut u8>(), next);
+            }
             self.last_header = header;
+            self.last_free_head = slot;
             self.pending_dead = 1;
         }
     }
@@ -284,17 +433,22 @@ impl ChunkLiveBatcher {
             header
                 .live_objects
                 .set(header.live_objects.get() - self.pending_dead);
+            header.free_head.set(self.last_free_head);
             self.pending_dead = 0;
         }
     }
 }
 
-/// Fast thread-local bump-pointer cache backed solely by `Cell`s so common-case
-/// `Gc::new` allocates without borrowing `RefCell<BoaGc>`.
+/// Fast thread-local allocation cache backed solely by `Cell`s so common-case
+/// `Gc::new` allocates (from either the active chunk's free list or bump pointer)
+/// without borrowing `RefCell<BoaGc>`.
 struct FastNursery {
+    class_idx: Cell<u8>,
+    slot_size: Cell<usize>,
     chunk_base: Cell<*mut u8>,
     offset: Cell<usize>,
-    limit_offset: Cell<usize>,
+    free_head: Cell<*mut u8>,
+    remaining_bytes: Cell<usize>,
     active_allocs: Cell<usize>,
     young_bytes_delta: Cell<usize>,
     buf_ptr: Cell<*mut GcErasedPointer>,
@@ -305,9 +459,12 @@ struct FastNursery {
 impl FastNursery {
     const fn new() -> Self {
         Self {
+            class_idx: Cell::new(u8::MAX),
+            slot_size: Cell::new(0),
             chunk_base: Cell::new(ptr::null_mut()),
-            offset: Cell::new(0),
-            limit_offset: Cell::new(0),
+            offset: Cell::new(SLAB_CHUNK_SIZE),
+            free_head: Cell::new(ptr::null_mut()),
+            remaining_bytes: Cell::new(0),
             active_allocs: Cell::new(0),
             young_bytes_delta: Cell::new(0),
             buf_ptr: Cell::new(ptr::null_mut()),
@@ -317,47 +474,71 @@ impl FastNursery {
     }
 
     #[inline(always)]
-    fn try_reserve_slot(&self, size: usize, align: usize) -> Option<*mut u8> {
-        let aligned = (self.offset.get() + (align - 1)) & !(align - 1);
-        let next = aligned + size;
+    fn try_reserve_slot(
+        &self,
+        class_idx: usize,
+        slot_size: usize,
+        obj_size: usize,
+    ) -> Option<*mut u8> {
+        if usize::from(self.class_idx.get()) != class_idx {
+            return None;
+        }
         let idx = self.buf_len.get();
-        if next <= self.limit_offset.get() && idx < self.buf_cap.get() {
-            // SAFETY: `chunk_base` is a valid 64 KiB-aligned chunk pointer and
-            // `next <= limit_offset <= NURSERY_CHUNK_SIZE`.
-            let slot = unsafe { self.chunk_base.get().add(aligned) };
-            // SAFETY: `idx < buf_cap` and `buf_ptr` points to `buf_cap` allocated slots.
-            unsafe {
-                self.buf_ptr
-                    .get()
-                    .add(idx)
-                    .write(NonNull::new_unchecked(slot.cast::<GcBox<NonTraceable>>()));
+        let rem = self.remaining_bytes.get();
+        if idx >= self.buf_cap.get() || obj_size > rem {
+            return None;
+        }
+
+        let free = self.free_head.get();
+        let slot = if !free.is_null() {
+            // SAFETY: `free` is a valid dead slot in `chunk_base` holding the next pointer at offset 0.
+            let next = unsafe { ptr::read(free.cast::<*mut u8>()) };
+            self.free_head.set(next);
+            free
+        } else {
+            let offset = self.offset.get();
+            let next = offset + slot_size;
+            if next > SLAB_CHUNK_SIZE {
+                return None;
             }
             self.offset.set(next);
-            self.buf_len.set(idx + 1);
-            self.active_allocs.set(self.active_allocs.get() + 1);
-            self.young_bytes_delta
-                .set(self.young_bytes_delta.get() + size);
-            Some(slot)
-        } else {
-            None
+            // SAFETY: `chunk_base` is a valid 16 KiB-aligned chunk pointer and `next <= SLAB_CHUNK_SIZE`.
+            unsafe { self.chunk_base.get().add(offset) }
+        };
+
+        // SAFETY: `idx < buf_cap` and `buf_ptr` points to `buf_cap` allocated slots.
+        unsafe {
+            self.buf_ptr
+                .get()
+                .add(idx)
+                .write(NonNull::new_unchecked(slot.cast::<GcBox<NonTraceable>>()));
         }
+        self.buf_len.set(idx + 1);
+        self.active_allocs.set(self.active_allocs.get() + 1);
+        self.young_bytes_delta
+            .set(self.young_bytes_delta.get() + obj_size);
+        self.remaining_bytes.set(rem - obj_size);
+        Some(slot)
     }
 
     #[inline]
     fn flush_into(&self, gc: &mut BoaGc) {
         let active_allocs = self.active_allocs.get();
-        if active_allocs > 0 {
-            let base = self.chunk_base.get();
-            debug_assert!(!base.is_null());
-            // SAFETY: `chunk_base` points to the active chunk's `ChunkHeader`.
+        let base = self.chunk_base.get();
+        if !base.is_null() {
+            // SAFETY: `chunk_base` points to a live chunk's `ChunkHeader` until flushed.
             unsafe {
                 let header = &*base.cast::<ChunkHeader>();
                 header.offset.set(self.offset.get());
-                header
-                    .live_objects
-                    .set(header.live_objects.get() + active_allocs);
+                header.free_head.set(self.free_head.get());
+                if active_allocs > 0 {
+                    header
+                        .live_objects
+                        .set(header.live_objects.get() + active_allocs);
+                }
             }
             self.active_allocs.set(0);
+            self.chunk_base.set(ptr::null_mut());
         }
         let buf_len = self.buf_len.get();
         if buf_len > 0 {
@@ -372,11 +553,21 @@ impl FastNursery {
             gc.runtime.bytes_allocated += delta;
             self.young_bytes_delta.set(0);
         }
-        self.limit_offset.set(0);
+        self.class_idx.set(u8::MAX);
+        self.free_head.set(ptr::null_mut());
+        self.offset.set(SLAB_CHUNK_SIZE);
+        self.remaining_bytes.set(0);
     }
 
     #[inline]
-    fn arm_from(&self, gc: &BoaGc) {
+    fn arm_from_chunk(
+        &self,
+        gc: &BoaGc,
+        young_external: usize,
+        chunk: NonNull<ChunkHeader>,
+        class_idx: usize,
+        slot_size: usize,
+    ) {
         if self.buf_ptr.get().is_null() {
             let Ok(layout) = Layout::array::<GcErasedPointer>(FAST_NURSERY_BUF_CAP) else {
                 unreachable!("FAST_NURSERY_BUF_CAP layout cannot overflow");
@@ -390,25 +581,22 @@ impl FastNursery {
             self.buf_cap.set(FAST_NURSERY_BUF_CAP);
         }
 
-        let Some(chunk) = gc.arena.active else {
-            self.limit_offset.set(0);
-            return;
-        };
-        let remaining = gc
-            .config
-            .nursery_threshold
-            .saturating_sub(gc.runtime.young_bytes);
+        let young_used = gc.runtime.young_bytes.saturating_add(young_external);
+        let remaining = gc.config.nursery_threshold.saturating_sub(young_used);
         if remaining == 0 {
-            self.limit_offset.set(0);
+            self.class_idx.set(u8::MAX);
+            self.remaining_bytes.set(0);
             return;
         }
 
         // SAFETY: `chunk` is a valid initialized `ChunkHeader`.
-        let offset = unsafe { chunk.as_ref().offset.get() };
-        let limit = offset.saturating_add(remaining).min(NURSERY_CHUNK_SIZE);
+        let header = unsafe { chunk.as_ref() };
+        self.class_idx.set(class_idx as u8);
+        self.slot_size.set(slot_size);
         self.chunk_base.set(chunk.as_ptr().cast::<u8>());
-        self.offset.set(offset);
-        self.limit_offset.set(limit);
+        self.offset.set(header.offset.get());
+        self.free_head.set(header.free_head.get());
+        self.remaining_bytes.set(remaining);
     }
 }
 
@@ -431,7 +619,39 @@ impl Drop for FastNursery {
 
 struct GcThreadState {
     fast: FastNursery,
+    /// Currently live external backing-store bytes (ArrayBuffer, SourceText, CodeBlock, Map/Set).
+    /// Stored in `Cell`s outside `RefCell<BoaGc>` so `Drop` during sweep can decrement without borrowing.
+    external_bytes: Cell<usize>,
+    /// External bytes allocated since the last minor collection.
+    young_external_bytes: Cell<usize>,
+    /// Unsubtracted external allocation pressure (e.g. dense Array growth) since the last major collection.
+    noted_external_since_major: Cell<usize>,
+    /// Cached nursery threshold for triggering minor GC on external allocation pressure.
+    nursery_trigger_bytes: Cell<usize>,
+    /// Cached major threshold for triggering major GC on external allocation pressure.
+    major_trigger_bytes: Cell<usize>,
+    /// Set when external allocation pressure exceeded threshold while GC could not run immediately.
+    external_gc_pending: Cell<bool>,
     gc: RefCell<BoaGc>,
+}
+
+impl GcThreadState {
+    #[inline]
+    fn sync_external_trigger(&self, gc: &BoaGc) {
+        self.nursery_trigger_bytes.set(gc.config.nursery_threshold);
+        self.major_trigger_bytes.set(gc.config.threshold);
+    }
+
+    #[inline]
+    fn record_peak(&self, gc: &mut BoaGc) {
+        let total = gc
+            .runtime
+            .bytes_allocated
+            .saturating_add(self.external_bytes.get());
+        if total > gc.runtime.peak_bytes_allocated {
+            gc.runtime.peak_bytes_allocated = total;
+        }
+    }
 }
 
 impl Drop for GcThreadState {
@@ -444,6 +664,12 @@ thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
 thread_local!(static MINOR_TRACING: Cell<bool> = const { Cell::new(false) });
 thread_local!(static BOA_GC: GcThreadState = const { GcThreadState {
     fast: FastNursery::new(),
+    external_bytes: Cell::new(0),
+    young_external_bytes: Cell::new(0),
+    noted_external_since_major: Cell::new(0),
+    nursery_trigger_bytes: Cell::new(MIN_NURSERY_THRESHOLD),
+    major_trigger_bytes: Cell::new(MIN_MAJOR_THRESHOLD),
+    external_gc_pending: Cell::new(false),
     gc: RefCell::new(BoaGc {
         config: GcConfig::DEFAULT,
         runtime: GcRuntimeData {
@@ -451,13 +677,15 @@ thread_local!(static BOA_GC: GcThreadState = const { GcThreadState {
             minor_collections: 0,
             bytes_allocated: 0,
             young_bytes: 0,
+            live_bytes_after_last_major: 0,
+            peak_bytes_allocated: 0,
         },
         young_strongs: Vec::new(),
         strongs: Vec::new(),
         young_weaks: Vec::new(),
         weaks: Vec::new(),
         weak_maps: Vec::new(),
-        arena: NurseryArena::new(),
+        arena: SlabArena::new(),
     }),
 } });
 
@@ -532,15 +760,15 @@ struct GcConfig {
 // TODO: Add a configure later
 impl GcConfig {
     const DEFAULT: Self = Self {
-        // Start major threshold at 8MB and young nursery at 2MB (V8-style young gen).
-        threshold: 8 * 1_048_576,
+        // Start major threshold at 8 MiB and young nursery at 2 MiB (V8-style young gen).
+        threshold: MIN_MAJOR_THRESHOLD,
         nursery_threshold: MIN_NURSERY_THRESHOLD,
-        used_space_percentage: 70,
+        used_space_percentage: 75,
     };
 
     #[inline]
     fn max_free_chunks(self) -> usize {
-        (self.nursery_threshold / NURSERY_CHUNK_SIZE).clamp(MIN_FREE_CHUNKS, MAX_FREE_CHUNKS)
+        (self.nursery_threshold / SLAB_CHUNK_SIZE).clamp(MIN_FREE_CHUNKS, MAX_FREE_CHUNKS)
     }
 }
 
@@ -556,6 +784,8 @@ struct GcRuntimeData {
     minor_collections: usize,
     bytes_allocated: usize,
     young_bytes: usize,
+    live_bytes_after_last_major: usize,
+    peak_bytes_allocated: usize,
 }
 
 #[derive(Debug)]
@@ -567,7 +797,7 @@ struct BoaGc {
     young_weaks: Vec<EphemeronPointer>,
     weaks: Vec<EphemeronPointer>,
     weak_maps: Vec<ErasedWeakMapBoxPointer>,
-    arena: NurseryArena,
+    arena: SlabArena,
 }
 
 impl Drop for BoaGc {
@@ -625,17 +855,17 @@ fn finalizer_safe_slow() -> bool {
 struct Allocator;
 
 impl Allocator {
-    /// Allocate a new garbage collected value to the Garbage Collector's nursery.
+    /// Allocate a new garbage collected value to the Garbage Collector's slab arena.
     #[inline]
     fn alloc_gc<T: Trace>(value: T) -> NonNull<GcBox<T>> {
         let size = size_of::<GcBox<T>>();
         let align = align_of::<GcBox<T>>();
-        if size > 0 && size <= NURSERY_MAX_OBJ_SIZE && align <= NURSERY_MAX_OBJ_ALIGN {
-            let slot = BOA_GC.with(|st| st.fast.try_reserve_slot(size, align));
+        if let Some((class_idx, slot_size)) = size_class_of(size, align) {
+            let slot = BOA_GC.with(|st| st.fast.try_reserve_slot(class_idx, slot_size, size));
             if let Some(slot) = slot {
                 let ptr = slot.cast::<GcBox<T>>();
-                // SAFETY: `try_reserve_slot` guarantees `slot` is aligned to `align`, has `size`
-                // writable bytes inside the active 64 KiB chunk, and recorded the erased pointer.
+                // SAFETY: `try_reserve_slot` guarantees `slot` is 16-byte aligned, has `slot_size >= size`
+                // writable bytes inside a 16 KiB slab chunk, and recorded the erased pointer.
                 unsafe {
                     ptr::write(ptr, GcBox::new_arena(value));
                     return NonNull::new_unchecked(ptr);
@@ -655,9 +885,13 @@ impl Allocator {
             let mut gc = st.gc.borrow_mut();
             st.fast.flush_into(&mut gc);
 
-            Self::manage_state(&mut gc);
+            Self::manage_state(st, &mut gc);
+            let mut arm_info = None;
             let ptr = match gc.arena.alloc_box(boxed) {
-                Ok(arena_ptr) => arena_ptr,
+                Ok((arena_ptr, chunk, class_idx, slot_size)) => {
+                    arm_info = Some((chunk, class_idx, slot_size));
+                    arena_ptr
+                }
                 Err(boxed) => {
                     // Fallback for oversized or overaligned GcBox allocations.
                     // SAFETY: `Box::into_raw` never returns null.
@@ -669,8 +903,17 @@ impl Allocator {
             gc.young_strongs.push(erased);
             gc.runtime.young_bytes += element_size;
             gc.runtime.bytes_allocated += element_size;
+            st.record_peak(&mut gc);
 
-            st.fast.arm_from(&gc);
+            if let Some((chunk, class_idx, slot_size)) = arm_info {
+                st.fast.arm_from_chunk(
+                    &gc,
+                    st.young_external_bytes.get(),
+                    chunk,
+                    class_idx,
+                    slot_size,
+                );
+            }
             ptr
         })
     }
@@ -709,7 +952,7 @@ impl Allocator {
             let mut gc = st.gc.borrow_mut();
             st.fast.flush_into(&mut gc);
 
-            Self::manage_state(&mut gc);
+            Self::manage_state(st, &mut gc);
             // Safety: value cannot be a null pointer, since `Box` cannot return null pointers.
             let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(value))) };
             let erased: NonNull<dyn ErasedEphemeronBox> = ptr;
@@ -717,6 +960,7 @@ impl Allocator {
             gc.young_weaks.push(erased);
             gc.runtime.young_bytes += element_size;
             gc.runtime.bytes_allocated += element_size;
+            st.record_peak(&mut gc);
 
             ptr
         })
@@ -744,22 +988,28 @@ impl Allocator {
         })
     }
 
-    fn manage_state(gc: &mut BoaGc) {
-        if gc.runtime.young_bytes > gc.config.nursery_threshold {
-            Collector::collect_minor(gc);
+    fn manage_state(st: &GcThreadState, gc: &mut BoaGc) {
+        st.record_peak(gc);
+        let young_ext = st.young_external_bytes.get();
+        let young_pressure = gc.runtime.young_bytes.saturating_add(young_ext);
+        let ext_live = st.external_bytes.get();
+        let total_live = gc.runtime.bytes_allocated.saturating_add(ext_live);
+        let noted_ext = st.noted_external_since_major.get();
 
-            if gc.runtime.bytes_allocated > gc.config.threshold {
-                Collector::collect_major(gc);
+        if young_pressure > gc.config.nursery_threshold
+            || total_live > gc.config.threshold
+            || noted_ext > gc.config.threshold
+        {
+            Collector::collect_minor(st, gc);
 
-                // Post collection check
-                // If the allocated bytes are still above the threshold, increase the threshold.
-                if gc.runtime.bytes_allocated
-                    > gc.config.threshold / 100 * gc.config.used_space_percentage
-                {
-                    gc.config.threshold =
-                        gc.runtime.bytes_allocated / gc.config.used_space_percentage * 100;
-                }
+            let ext_after_minor = st.external_bytes.get();
+            let total_after_minor = gc.runtime.bytes_allocated.saturating_add(ext_after_minor);
+            let noted_after_minor = st.noted_external_since_major.get();
+
+            if total_after_minor > gc.config.threshold || noted_after_minor > gc.config.threshold {
+                Collector::collect_major(st, gc);
             }
+            st.sync_external_trigger(gc);
         }
     }
 }
@@ -818,7 +1068,8 @@ impl Collector {
     /// young object referenced from the old generation automatically has
     /// `non_root_count < ref_count` and is treated as a minor-GC root without
     /// requiring write barriers.
-    fn collect_minor(gc: &mut BoaGc) {
+    fn collect_minor(st: &GcThreadState, gc: &mut BoaGc) {
+        st.young_external_bytes.set(0);
         if gc.young_strongs.is_empty() && gc.young_weaks.is_empty() {
             gc.runtime.young_bytes = 0;
             return;
@@ -913,8 +1164,11 @@ impl Collector {
         if young_bytes_before > 0 {
             let promoted_bytes = young_bytes_before.saturating_sub(swept_bytes);
             if promoted_bytes.saturating_mul(100) > young_bytes_before.saturating_mul(40) {
-                gc.config.nursery_threshold =
-                    gc.config.nursery_threshold.saturating_mul(2).min(MAX_NURSERY_THRESHOLD);
+                gc.config.nursery_threshold = gc
+                    .config
+                    .nursery_threshold
+                    .saturating_mul(2)
+                    .min(MAX_NURSERY_THRESHOLD);
             } else if promoted_bytes.saturating_mul(100) < young_bytes_before.saturating_mul(15) {
                 gc.config.nursery_threshold =
                     (gc.config.nursery_threshold / 2).max(MIN_NURSERY_THRESHOLD);
@@ -935,12 +1189,14 @@ impl Collector {
             }
         }
 
-        gc.arena.recycle_after_minor(gc.config.max_free_chunks());
+        gc.arena.recycle(gc.config.max_free_chunks());
     }
 
     /// Run a full collection on both young and old generations.
-    fn collect_major(gc: &mut BoaGc) {
+    fn collect_major(st: &GcThreadState, gc: &mut BoaGc) {
         gc.runtime.collections += 1;
+        st.young_external_bytes.set(0);
+        st.noted_external_since_major.set(0);
 
         // Fold any remaining nursery allocations into the full heap lists.
         for node in gc.young_strongs.drain(..) {
@@ -1009,11 +1265,24 @@ impl Collector {
             }
         });
 
-        gc.arena.recycle_after_major(gc.config.max_free_chunks());
+        gc.arena.recycle(gc.config.max_free_chunks());
 
         gc.strongs.shrink_to(gc.strongs.len() >> 2);
         gc.weaks.shrink_to(gc.weaks.len() >> 2);
         gc.weak_maps.shrink_to(gc.weak_maps.len() >> 2);
+
+        // Record live bytes after this major collection and scale the next
+        // major-collection threshold proportionally (both growing AND shrinking
+        // with the live set so temporary spikes never permanently inflate RSS).
+        let live_after_major = gc
+            .runtime
+            .bytes_allocated
+            .saturating_add(st.external_bytes.get());
+        gc.runtime.live_bytes_after_last_major = live_after_major;
+        gc.config.threshold = (live_after_major.saturating_mul(100)
+            / gc.config.used_space_percentage)
+            .max(MIN_MAJOR_THRESHOLD);
+        st.sync_external_trigger(gc);
     }
 
     fn trace_non_roots_slice(strongs: &[GcErasedPointer], weaks: &[EphemeronPointer]) {
@@ -1305,14 +1574,259 @@ impl Collector {
     }
 }
 
+/// Snapshot of thread-local garbage collector statistics.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcStats {
+    /// Total number of full (major) collections completed on this thread.
+    pub major_collections: usize,
+    /// Total number of nursery (minor) collections completed on this thread.
+    pub minor_collections: usize,
+    /// Currently tracked `GcBox` / `EphemeronBox` bytes live in the heap.
+    pub bytes_allocated: usize,
+    /// Currently tracked external backing-store bytes owned by GC-managed objects.
+    pub external_bytes: usize,
+    /// Currently allocated bytes in the young nursery generation.
+    pub young_bytes: usize,
+    /// Total tracked bytes (`bytes_allocated + external_bytes`) live right after the last major GC.
+    pub live_bytes_after_last_major: usize,
+    /// Peak tracked bytes (`bytes_allocated + external_bytes`) observed since thread start
+    /// or the last [`reset_peak_stats`] call.
+    pub peak_bytes_allocated: usize,
+    /// Current major-collection trigger threshold in bytes.
+    pub major_threshold: usize,
+    /// Current minor-collection (nursery) trigger threshold in bytes.
+    pub nursery_threshold: usize,
+    /// Number of active slab chunks across size classes.
+    pub arena_active_chunks: usize,
+    /// Number of full/partial tenured slab chunks across size classes.
+    pub arena_tenured_chunks: usize,
+    /// Number of empty slab chunks cached in the free list.
+    pub arena_free_chunks: usize,
+    /// Number of tracked old-generation strong GC allocations.
+    pub old_objects: usize,
+    /// Number of tracked young-generation strong GC allocations.
+    pub young_objects: usize,
+}
+
+/// Returns a snapshot of the current thread's garbage collector statistics.
+#[must_use]
+pub fn stats() -> GcStats {
+    BOA_GC.with(|current| {
+        let mut gc = current.gc.borrow_mut();
+        current.fast.flush_into(&mut gc);
+        current.record_peak(&mut gc);
+        let (arena_active_chunks, arena_tenured_chunks, arena_free_chunks) =
+            gc.arena.chunk_counts();
+        GcStats {
+            major_collections: gc.runtime.collections,
+            minor_collections: gc.runtime.minor_collections,
+            bytes_allocated: gc.runtime.bytes_allocated,
+            external_bytes: current.external_bytes.get(),
+            young_bytes: gc.runtime.young_bytes,
+            live_bytes_after_last_major: gc.runtime.live_bytes_after_last_major,
+            peak_bytes_allocated: gc.runtime.peak_bytes_allocated,
+            major_threshold: gc.config.threshold,
+            nursery_threshold: gc.config.nursery_threshold,
+            arena_active_chunks,
+            arena_tenured_chunks,
+            arena_free_chunks,
+            old_objects: gc.strongs.len(),
+            young_objects: gc.young_strongs.len(),
+        }
+    })
+}
+
+/// Resets `peak_bytes_allocated` to the current total tracked bytes (`bytes_allocated + external_bytes`).
+pub fn reset_peak_stats() {
+    BOA_GC.with(|current| {
+        let mut gc = current.gc.borrow_mut();
+        current.fast.flush_into(&mut gc);
+        gc.runtime.peak_bytes_allocated = gc
+            .runtime
+            .bytes_allocated
+            .saturating_add(current.external_bytes.get());
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn handle_external_pressure(st: &GcThreadState) {
+    st.external_gc_pending.set(true);
+    if !finalizer_safe() {
+        return;
+    }
+    if let Ok(mut gc) = st.gc.try_borrow_mut() {
+        st.fast.flush_into(&mut gc);
+        Allocator::manage_state(st, &mut gc);
+        st.external_gc_pending.set(false);
+    }
+}
+
+/// Reports `bytes` of external heap memory allocated on behalf of a GC-managed object.
+///
+/// Must be paired with a matching [`report_external_free`] call when the backing store
+/// shrinks or is dropped (prefer [`ExternalBytes`] for automatic RAII accounting).
+#[inline]
+pub fn report_external_alloc(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = BOA_GC.try_with(|st| {
+        let ext = st.external_bytes.get().saturating_add(bytes);
+        st.external_bytes.set(ext);
+        let young_ext = st.young_external_bytes.get().saturating_add(bytes);
+        st.young_external_bytes.set(young_ext);
+        if young_ext > st.nursery_trigger_bytes.get() || ext > st.major_trigger_bytes.get() {
+            handle_external_pressure(st);
+        }
+    });
+}
+
+/// Reports `bytes` of external heap memory freed by a GC-managed object.
+///
+/// Safe to call during GC sweep/finalization and thread teardown: never borrows `RefCell<BoaGc>`.
+#[inline]
+pub fn report_external_free(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = BOA_GC.try_with(|st| {
+        st.external_bytes
+            .set(st.external_bytes.get().saturating_sub(bytes));
+    });
+}
+
+/// Notes `bytes` of transient/untracked external heap allocation pressure (such as dense
+/// `Array` backing-store growth) so GC triggers promptly without requiring a matching free.
+#[inline]
+pub fn note_external_allocation(bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let _ = BOA_GC.try_with(|st| {
+        let young_ext = st.young_external_bytes.get().saturating_add(bytes);
+        st.young_external_bytes.set(young_ext);
+        let noted = st.noted_external_since_major.get().saturating_add(bytes);
+        st.noted_external_since_major.set(noted);
+        if young_ext > st.nursery_trigger_bytes.get() || noted > st.major_trigger_bytes.get() {
+            handle_external_pressure(st);
+        }
+    });
+}
+
+/// VM safepoint check: runs pending garbage collection if external or heap pressure
+/// crossed a threshold while collection was deferred.
+#[inline]
+pub fn maybe_collect() {
+    let _ = BOA_GC.try_with(|st| {
+        if st.external_gc_pending.get() {
+            handle_external_pressure(st);
+        }
+    });
+}
+
+/// Reclaims garbage when a script `Context` is torn down and live/external bytes exceed
+/// half the minimum major threshold, preventing dead realms from accumulating across runs.
+pub fn collect_on_context_drop() {
+    let _ = BOA_GC.try_with(|st| {
+        if !finalizer_safe() {
+            return;
+        }
+        if let Ok(mut gc) = st.gc.try_borrow_mut() {
+            st.fast.flush_into(&mut gc);
+            let total = gc
+                .runtime
+                .bytes_allocated
+                .saturating_add(st.external_bytes.get());
+            if total > MIN_MAJOR_THRESHOLD / 2 {
+                Collector::collect_major(st, &mut gc);
+            }
+        }
+    });
+}
+
+/// RAII accounting token for external heap memory owned by a GC-managed object.
+///
+/// Automatically reports allocations on creation/growth/clone and frees on shrink/drop,
+/// keeping `boa_gc`'s external-memory pressure counter exact with zero drift.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ExternalBytes(usize);
+
+impl ExternalBytes {
+    /// Creates a new tracker and reports `bytes` as allocated.
+    #[inline]
+    #[must_use]
+    pub fn new(bytes: usize) -> Self {
+        report_external_alloc(bytes);
+        Self(bytes)
+    }
+
+    /// Returns the currently tracked byte count.
+    #[inline]
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.0
+    }
+
+    /// Updates the tracked byte count to `new_bytes`, reporting the delta.
+    #[inline]
+    pub fn set(&mut self, new_bytes: usize) {
+        let old = self.0;
+        if new_bytes > old {
+            self.0 = new_bytes;
+            report_external_alloc(new_bytes - old);
+        } else if new_bytes < old {
+            self.0 = new_bytes;
+            report_external_free(old - new_bytes);
+        }
+    }
+}
+
+impl Clone for ExternalBytes {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::new(self.0)
+    }
+}
+
+impl Drop for ExternalBytes {
+    #[inline]
+    fn drop(&mut self) {
+        report_external_free(self.0);
+        self.0 = 0;
+    }
+}
+
+impl Finalize for ExternalBytes {
+    #[inline]
+    fn needs_custom_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn value_needs_custom_finalize(&self) -> bool {
+        false
+    }
+
+    fn finalize(&self) {}
+}
+
+// SAFETY: `ExternalBytes` holds only a `usize` counter and no GC pointers.
+unsafe impl Trace for ExternalBytes {
+    empty_trace!();
+}
+
 /// Forcefully runs a garbage collection of all inaccessible nodes.
 pub fn force_collect() {
     BOA_GC.with(|current| {
         let mut gc = current.gc.borrow_mut();
         current.fast.flush_into(&mut gc);
 
-        if gc.runtime.bytes_allocated > 0 {
-            Collector::collect_major(&mut gc);
+        if gc.runtime.bytes_allocated > 0 || current.external_bytes.get() > 0 {
+            Collector::collect_major(current, &mut gc);
         }
     });
 }

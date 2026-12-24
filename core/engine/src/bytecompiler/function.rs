@@ -236,6 +236,10 @@ impl FunctionCompiler {
             interner,
         });
 
+        let lazy_ext = match lazy_data.body {
+            LazyFunctionBody::Prescanned { .. } => 256,
+            LazyFunctionBody::Parsed { .. } => 2048,
+        };
         Gc::new(CodeBlock {
             flags: Cell::new(flags),
             length,
@@ -255,6 +259,7 @@ impl FunctionCompiler {
             debug_id: CodeBlock::get_next_codeblock_id(),
             lazy: RefCell::new(Some(lazy_data)),
             compiled: GcRefCell::new(None),
+            external_bytes: RefCell::new(boa_gc::ExternalBytes::new(lazy_ext)),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
         })

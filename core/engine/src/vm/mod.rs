@@ -1061,13 +1061,16 @@ impl Context {
             };
 
             loop_count = loop_count.wrapping_add(1);
-            if loop_count.is_multiple_of(1024)
-                && let Some(hook) = &self.interrupt_hook
-                && hook()
-            {
-                return CompletionRecord::Throw(
-                    crate::error::EngineError::RuntimeLimit(RuntimeLimitError::TimeBudget).into(),
-                );
+            if loop_count.is_multiple_of(1024) {
+                boa_gc::maybe_collect();
+                if let Some(hook) = &self.interrupt_hook
+                    && hook()
+                {
+                    return CompletionRecord::Throw(
+                        crate::error::EngineError::RuntimeLimit(RuntimeLimitError::TimeBudget)
+                            .into(),
+                    );
+                }
             }
 
             #[cfg(any(feature = "trace", feature = "fuzz"))]

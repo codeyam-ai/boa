@@ -131,6 +131,19 @@ pub struct Context {
     root_shape: RootShape,
 
     data: HostDefined<dyn Any>,
+
+    /// Dropped last (after `vm`, `kept_alive`, `root_shape`, etc.) so a major GC
+    /// can reclaim all unreachable objects belonging to this torn-down `Context`.
+    _gc_cleanup: GcCleanupOnDrop,
+}
+
+#[derive(Debug, Default)]
+struct GcCleanupOnDrop;
+
+impl Drop for GcCleanupOnDrop {
+    fn drop(&mut self) {
+        boa_gc::collect_on_context_drop();
+    }
 }
 
 impl std::fmt::Debug for Context {
@@ -1370,6 +1383,7 @@ impl ContextBuilder {
             root_shape,
             can_block: self.can_block,
             data: HostDefined::default(),
+            _gc_cleanup: GcCleanupOnDrop,
         };
 
         builtins::set_default_global_bindings(&mut context)?;

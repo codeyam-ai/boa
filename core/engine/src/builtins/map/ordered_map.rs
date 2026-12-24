@@ -1,7 +1,7 @@
 //! Implements a map type that preserves insertion order.
 
 use crate::{JsData, JsValue, JsVariant, object::JsObject};
-use boa_gc::{Finalize, Trace, custom_trace};
+use boa_gc::{ExternalBytes, Finalize, Trace, custom_trace};
 use hashbrown::{HashTable, hash_table::Entry};
 use rustc_hash::FxHasher;
 use std::{
@@ -113,18 +113,22 @@ pub struct OrderedMap<V> {
     order_indices: Option<HashTable<(u64, usize)>>,
     lock: u32,
     empty_count: usize,
+    external_bytes: ExternalBytes,
 }
 
 impl<V: Clone> Clone for OrderedMap<V> {
     fn clone(&self) -> Self {
-        Self {
+        let mut cloned = Self {
             table: self.table.clone(),
             order: self.order.clone(),
             deleted: self.deleted.clone(),
             order_indices: None,
             lock: 0,
             empty_count: self.empty_count,
-        }
+            external_bytes: ExternalBytes::default(),
+        };
+        cloned.sync_external_bytes();
+        cloned
     }
 }
 
@@ -186,20 +190,36 @@ impl<V> OrderedMap<V> {
             order_indices: None,
             lock: 0,
             empty_count: 0,
+            external_bytes: ExternalBytes::default(),
         }
     }
 
     /// Creates a new empty `OrderedMap` with the specified capacity.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
-        Self {
+        let mut map = Self {
             table: HashTable::with_capacity(capacity),
             order: Vec::with_capacity(capacity),
             deleted: Vec::new(),
             order_indices: None,
             lock: 0,
             empty_count: 0,
-        }
+            external_bytes: ExternalBytes::default(),
+        };
+        map.sync_external_bytes();
+        map
+    }
+
+    #[cold]
+    fn sync_external_bytes(&mut self) {
+        let bytes = self.table.allocation_size()
+            + self.order.capacity() * size_of::<JsValue>()
+            + self.deleted.capacity() * size_of::<u64>()
+            + self
+                .order_indices
+                .as_ref()
+                .map_or(0, HashTable::allocation_size);
+        self.external_bytes.set(bytes);
     }
 
     #[inline]
@@ -246,9 +266,9 @@ impl<V> OrderedMap<V> {
         if let Some(oi) = &mut self.order_indices {
             let order = &self.order;
             let deleted = &self.deleted;
-            if let Ok(occ) =
-                oi.find_entry(hash, |&(_, idx)| !bit_is_deleted(deleted, idx) && order[idx] == *key)
-            {
+            if let Ok(occ) = oi.find_entry(hash, |&(_, idx)| {
+                !bit_is_deleted(deleted, idx) && order[idx] == *key
+            }) {
                 let ((_, idx), _) = occ.remove();
                 return Some(idx);
             }
@@ -320,7 +340,9 @@ impl<V> OrderedMap<V> {
     #[inline]
     pub fn insert(&mut self, key: JsValue, value: V) -> Option<V> {
         let hash = hash_js_value(&key);
-        match self
+        let old_order_cap = self.order.capacity();
+        let old_table_cap = self.table.capacity();
+        let res = match self
             .table
             .entry(hash, |e| e.0 == key, |e| hash_js_value(&e.0))
         {
@@ -334,7 +356,11 @@ impl<V> OrderedMap<V> {
                 vac.insert((key, value));
                 None
             }
+        };
+        if self.order.capacity() != old_order_cap || self.table.capacity() != old_table_cap {
+            self.sync_external_bytes();
         }
+        res
     }
 
     /// Remove the key-value pair equivalent to `key` and return its value.
@@ -373,6 +399,7 @@ impl<V> OrderedMap<V> {
         self.deleted.shrink_to_fit();
         self.order_indices = None;
         self.empty_count = 0;
+        self.sync_external_bytes();
     }
 
     /// Return a reference to the value stored for `key`, if it is present,
