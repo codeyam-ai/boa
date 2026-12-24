@@ -86,6 +86,10 @@ impl GlobalSymbolRegistry {
 
         None
     }
+
+    fn contains(&self, sym: &JsSymbol) -> bool {
+        self.symbols.contains_key(sym)
+    }
 }
 
 /// The internal representation of a `Symbol` object.
@@ -234,6 +238,12 @@ impl BuiltInConstructor for Symbol {
 }
 
 impl Symbol {
+    /// Returns `true` if `sym` is registered in the global symbol registry (`Symbol.for`).
+    #[inline]
+    pub(crate) fn is_registered(sym: &JsSymbol) -> bool {
+        GLOBAL_SYMBOL_REGISTRY.contains(sym)
+    }
+
     fn this_symbol_value(value: &JsValue) -> JsResult<JsSymbol> {
         value
             .as_symbol()

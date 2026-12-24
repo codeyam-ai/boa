@@ -35,7 +35,7 @@ use std::{
     hash::{Hash, Hasher},
     mem::ManuallyDrop,
     ptr::NonNull,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
 };
 
 use portable_atomic::AtomicU64;
@@ -285,6 +285,25 @@ impl JsSymbol {
         }
     }
 
+    /// Creates a weak reference to this symbol for weak collections (`WeakMap`, `WeakSet`,
+    /// `WeakRef`, `FinalizationRegistry`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn downgrade(&self) -> WeakSymbol {
+        match self.repr.unwrap() {
+            UnwrappedTagged::Ptr(ptr) => {
+                // SAFETY: `ptr` comes from `Arc::into_raw`, so wrapping it in `ManuallyDrop`
+                // borrows the `Arc` without changing its strong reference count.
+                let arc = ManuallyDrop::new(unsafe { Arc::from_raw(ptr.as_ptr().cast_const()) });
+                WeakSymbol::Heap {
+                    hash: arc.hash,
+                    weak: Arc::downgrade(&arc),
+                }
+            }
+            UnwrappedTagged::Tag(_) => WeakSymbol::WellKnown(self.clone()),
+        }
+    }
+
     well_known_symbols! {
         /// Gets the static `JsSymbol` for `"Symbol.asyncIterator"`.
         (async_iterator, WellKnown::AsyncIterator),
@@ -316,6 +335,63 @@ impl JsSymbol {
         (dispose, WellKnown::Dispose),
         /// Gets the static `JsSymbol` for `"Symbol.asyncDispose"`.
         (async_dispose, WellKnown::AsyncDispose),
+    }
+}
+
+/// A weak reference to a [`JsSymbol`], used by weak collections (`WeakMap`, `WeakSet`,
+/// `WeakRef`, `FinalizationRegistry`).
+#[derive(Debug, Clone, Trace, Finalize)]
+// SAFETY: `WeakSymbol` holds no GC-managed pointers.
+#[boa_gc(unsafe_empty_trace)]
+pub(crate) enum WeakSymbol {
+    /// A weak reference to a heap-allocated symbol (`Arc<RawJsSymbol>`).
+    Heap { hash: u64, weak: Weak<RawJsSymbol> },
+    /// A well-known symbol, which lives for the duration of the program.
+    WellKnown(JsSymbol),
+}
+
+impl WeakSymbol {
+    /// Upgrades the weak symbol back to a strong [`JsSymbol`] if it is still alive.
+    #[inline]
+    #[must_use]
+    pub(crate) fn upgrade(&self) -> Option<JsSymbol> {
+        match self {
+            Self::Heap { weak, .. } => {
+                let arc = weak.upgrade()?;
+                Some(JsSymbol {
+                    // SAFETY: Pointers returned by `Arc::into_raw` are always non-null.
+                    repr: unsafe { Tagged::from_ptr(Arc::into_raw(arc).cast_mut()) },
+                })
+            }
+            Self::WellKnown(sym) => Some(sym.clone()),
+        }
+    }
+
+    /// Returns `true` if the referenced symbol is still alive.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_alive(&self) -> bool {
+        match self {
+            Self::Heap { weak, .. } => weak.strong_count() > 0,
+            Self::WellKnown(_) => true,
+        }
+    }
+
+    /// Returns the unique hash identifier of the referenced symbol.
+    #[inline]
+    #[must_use]
+    pub(crate) fn hash_id(&self) -> u64 {
+        match self {
+            Self::Heap { hash, .. } => *hash,
+            Self::WellKnown(sym) => sym.hash(),
+        }
+    }
+
+    /// Returns `true` if this weak reference still points to `sym`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches(&self, sym: &JsSymbol) -> bool {
+        self.hash_id() == sym.hash() && self.is_alive()
     }
 }
 

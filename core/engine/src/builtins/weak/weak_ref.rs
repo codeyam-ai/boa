@@ -1,7 +1,7 @@
 use boa_gc::{Finalize, Trace, WeakGc};
 
 use crate::{
-    Context, JsArgs, JsNativeError, JsResult, JsString, JsValue,
+    Context, JsArgs, JsData, JsNativeError, JsResult, JsString, JsValue,
     builtins::{BuiltInBuilder, BuiltInConstructor, BuiltInObject, IntrinsicObject},
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     js_string,
@@ -9,8 +9,17 @@ use crate::{
     property::Attribute,
     realm::Realm,
     string::StaticJsStrings,
-    symbol::JsSymbol,
+    symbol::{JsSymbol, WeakSymbol},
 };
+
+use super::{WeakKey, can_be_held_weakly};
+
+/// Internal `[[WeakRefTarget]]` slot of a `WeakRef`, holding either a weak object or symbol.
+#[derive(Trace, Finalize, JsData)]
+pub(crate) enum WeakRefTarget {
+    Object(WeakGc<ErasedVTableObject>),
+    Symbol(WeakSymbol),
+}
 
 /// Boa's implementation of ECMAScript's `WeakRef` builtin object.
 ///
@@ -72,26 +81,37 @@ impl BuiltInConstructor for WeakRef {
                 .into());
         }
 
-        // 2. If target is not an Object, throw a TypeError exception.
-        let target = args.first().and_then(JsValue::as_object).ok_or_else(|| {
+        // 2. If CanBeHeldWeakly(target) is false, throw a TypeError exception.
+        let target_arg = args.get_or_undefined(0);
+        let target = can_be_held_weakly(target_arg).ok_or_else(|| {
             JsNativeError::typ().with_message(format!(
                 "WeakRef: expected target argument of type `object`, got target of type `{}`",
-                args.get_or_undefined(0).type_of()
+                target_arg.type_of()
             ))
         })?;
 
         // 3. Let weakRef be ? OrdinaryCreateFromConstructor(NewTarget, "%WeakRef.prototype%", « [[WeakRefTarget]] »).
+        // 4. Perform AddToKeptObjects(target).
         // 5. Set weakRef.[[WeakRefTarget]] to target.
         let prototype =
             get_prototype_from_constructor(new_target, StandardConstructors::weak_ref, context)?;
+        let weak_target = match target {
+            WeakKey::Object(obj) => {
+                let weak = WeakRefTarget::Object(WeakGc::new(obj.inner()));
+                context.kept_alive.push(obj.into());
+                weak
+            }
+            WeakKey::Symbol(sym) => {
+                let weak = WeakRefTarget::Symbol(sym.downgrade());
+                context.kept_alive.push(sym.into());
+                weak
+            }
+        };
         let weak_ref = JsObject::from_proto_and_data_with_shared_shape(
             context.root_shape(),
             prototype,
-            WeakGc::new(target.inner()),
+            weak_target,
         );
-
-        // 4. Perform AddToKeptObjects(target).
-        context.kept_alive.push(target.clone());
 
         // 6. Return weakRef.
         Ok(weak_ref.into())
@@ -111,7 +131,7 @@ impl WeakRef {
         let object = this.as_object();
         let weak_ref = object
             .as_ref()
-            .and_then(JsObject::downcast_ref::<WeakGc<ErasedVTableObject>>)
+            .and_then(JsObject::downcast_ref::<WeakRefTarget>)
             .ok_or_else(|| {
                 JsNativeError::typ().with_message(
                     "WeakRef.prototype.deref: expected `this` to be a `WeakRef` object",
@@ -124,17 +144,31 @@ impl WeakRef {
         // https://tc39.es/ecma262/multipage/managing-memory.html#sec-weakrefderef
         // 1. Let target be weakRef.[[WeakRefTarget]].
         // 2. If target is not empty, then
-        if let Some(object) = weak_ref.upgrade() {
-            let object = JsObject::from(object);
-
-            // a. Perform AddToKeptObjects(target).
-            context.kept_alive.push(object.clone());
-
-            // b. Return target.
-            Ok(object.into())
-        } else {
-            // 3. Return undefined.
-            Ok(JsValue::undefined())
+        match &*weak_ref {
+            WeakRefTarget::Object(weak) => {
+                if let Some(object) = weak.upgrade() {
+                    let value: JsValue = JsObject::from(object).into();
+                    // a. Perform AddToKeptObjects(target).
+                    context.kept_alive.push(value.clone());
+                    // b. Return target.
+                    Ok(value)
+                } else {
+                    // 3. Return undefined.
+                    Ok(JsValue::undefined())
+                }
+            }
+            WeakRefTarget::Symbol(weak) => {
+                if let Some(sym) = weak.upgrade() {
+                    let value: JsValue = sym.into();
+                    // a. Perform AddToKeptObjects(target).
+                    context.kept_alive.push(value.clone());
+                    // b. Return target.
+                    Ok(value)
+                } else {
+                    // 3. Return undefined.
+                    Ok(JsValue::undefined())
+                }
+            }
         }
     }
 }
@@ -205,7 +239,7 @@ mod tests {
                 "WeakRef: expected target argument of type `object`, got target of type `undefined`",
             ),
             TestAction::assert_native_error(
-                "new WeakRef(Symbol())",
+                "new WeakRef(Symbol.for('registered'))",
                 JsNativeErrorKind::Type,
                 "WeakRef: expected target argument of type `object`, got target of type `symbol`",
             ),

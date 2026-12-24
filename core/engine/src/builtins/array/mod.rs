@@ -2625,6 +2625,9 @@ impl Array {
         if Self::is_default_array_species(&o, context)
             && Self::dense_array_len(&o, context).is_some_and(|d| u64::from(d) == len)
         {
+            if count == 0 {
+                return Ok(Self::array_create(0, None, context)?.into());
+            }
             let start = k as usize;
             let end = final_ as usize;
             let indexed = {

@@ -255,21 +255,13 @@ impl ArrayBuffer {
     /// Gets the inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
     pub(crate) fn bytes_with_len(&self, len: usize) -> Option<&[u8]> {
-        if let Some(s) = self.data.as_deref() {
-            Some(&s[..len])
-        } else {
-            None
-        }
+        self.data.as_deref().and_then(|s| s.get(..len))
     }
 
     /// Gets the mutable inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
     pub(crate) fn bytes_with_len_mut(&mut self, len: usize) -> Option<&mut [u8]> {
-        if let Some(s) = self.data.as_deref_mut() {
-            Some(&mut s[..len])
-        } else {
-            None
-        }
+        self.data.as_deref_mut().and_then(|s| s.get_mut(..len))
     }
 
     /// Gets the underlying vector for this buffer.

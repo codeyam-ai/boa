@@ -289,11 +289,11 @@ fn weakmap_set_rejects_undefined() {
 }
 
 #[test]
-fn weakmap_set_rejects_symbol() {
+fn weakmap_set_rejects_registered_symbol() {
     run_test_actions([
         TestAction::run("const wm = new WeakMap();"),
         TestAction::assert_native_error(
-            "wm.set(Symbol('sim'), 'value')",
+            "wm.set(Symbol.for('sim'), 'value')",
             JsNativeErrorKind::Type,
             "WeakMap.set: expected target argument of type `object`, got target of type `symbol`",
         ),

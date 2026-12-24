@@ -30,7 +30,10 @@ use crate::{
 
 use super::{
     BuiltInBuilder, IntrinsicObject,
-    array_buffer::{BufferObject, BufferRef},
+    array_buffer::{
+        BufferObject, BufferRef, BufferRefMut,
+        utils::{SliceRef, SliceRefMut},
+    },
     typed_array::{Atomic, ContentType, Element, TypedArray, TypedArrayElement, TypedArrayKind},
 };
 
@@ -97,19 +100,14 @@ macro_rules! atomic_op {
             // 7. Let elementType be TypedArrayElementType(typedArray).
             let value = access.kind.get_element(value, context)?;
 
-            // 5. If IsDetachedBuffer(buffer) is true, throw a TypeError exception.
+            // 5. Perform ? RevalidateAtomicAccess(typedArray, indexedPosition).
             // 6. NOTE: The above check is not redundant with the check in ValidateIntegerTypedArray because the call
-            //    to ToBigInt or ToIntegerOrInfinity on the preceding lines can have arbitrary side effects, which could
-            //    cause the buffer to become detached.
+            //    to ToIndex, ToBigInt or ToIntegerOrInfinity on the preceding lines can have arbitrary side effects,
+            //    which could cause the buffer to become detached or resized.
             let ta = ta.borrow();
             let ta = ta.data();
             let mut buffer = ta.viewed_array_buffer().as_buffer_mut();
-            let Some(mut data) = buffer.bytes_with_len(buf_len) else {
-                return Err(JsNativeError::typ()
-                .with_message("cannot execute atomic operation in detached buffer")
-                .into());
-            };
-            let data = data.subslice_mut(access.byte_offset..);
+            let data = revalidate_atomic_access_mut(ta, &mut buffer, access)?;
 
             // 8. Return GetModifySetValueInBuffer(buffer, indexedPosition, elementType, v, op).
             // SAFETY: The integer indexed object guarantees that the buffer is aligned.
@@ -196,12 +194,7 @@ impl Atomics {
         let ta = ta.borrow();
         let ta = ta.data();
         let buffer = ta.viewed_array_buffer().as_buffer();
-        let Some(data) = buffer.bytes_with_len(buf_len) else {
-            return Err(JsNativeError::typ()
-                .with_message("cannot execute atomic operation in detached buffer")
-                .into());
-        };
-        let data = data.subslice(access.byte_offset..);
+        let data = revalidate_atomic_access(ta, &buffer, access)?;
 
         // 3. Let buffer be typedArray.[[ViewedArrayBuffer]].
         // 4. Let elementType be TypedArrayElementType(typedArray).
@@ -244,12 +237,7 @@ impl Atomics {
         let ta = ta.borrow();
         let ta = ta.data();
         let mut buffer = ta.viewed_array_buffer().as_buffer_mut();
-        let Some(mut buffer) = buffer.bytes_with_len(buf_len) else {
-            return Err(JsNativeError::typ()
-                .with_message("cannot execute atomic operation in detached buffer")
-                .into());
-        };
-        let mut data = buffer.subslice_mut(access.byte_offset..);
+        let mut data = revalidate_atomic_access_mut(ta, &mut buffer, access)?;
 
         // 5. Let buffer be typedArray.[[ViewedArrayBuffer]].
         // 6. Let elementType be TypedArrayElementType(typedArray).
@@ -292,12 +280,7 @@ impl Atomics {
         let ta = ta.borrow();
         let ta = ta.data();
         let mut buffer = ta.viewed_array_buffer().as_buffer_mut();
-        let Some(mut buffer) = buffer.bytes_with_len(buf_len) else {
-            return Err(JsNativeError::typ()
-                .with_message("cannot execute atomic operation in detached buffer")
-                .into());
-        };
-        let data = buffer.subslice_mut(access.byte_offset..);
+        let data = revalidate_atomic_access_mut(ta, &mut buffer, access)?;
 
         // 7. Let elementType be TypedArrayElementType(typedArray).
         // 8. Let elementSize be TypedArrayElementSize(typedArray).
@@ -656,6 +639,7 @@ fn validate_integer_typed_array(
 
 #[derive(Debug, Copy, Clone)]
 struct AtomicAccess {
+    access_index: u64,
     byte_offset: usize,
     kind: TypedArrayKind,
 }
@@ -700,8 +684,81 @@ fn validate_atomic_access(
     // 8. Return (accessIndex × elementSize) + offset.
     let offset = ((access_index * kind.element_size()) + offset) as usize;
     Ok(AtomicAccess {
+        access_index,
         byte_offset: offset,
         kind,
+    })
+}
+
+/// Validates that `ta` is still in-bounds of its buffer of length `current_len` and
+/// that `access.access_index` is within `ta`'s current array length.
+fn check_atomic_access_bounds(
+    ta: &TypedArray,
+    current_len: usize,
+    access: AtomicAccess,
+) -> JsResult<()> {
+    if ta.is_out_of_bounds(current_len) {
+        return Err(JsNativeError::typ()
+            .with_message("typed array is outside the bounds of its inner buffer")
+            .into());
+    }
+    if access.access_index >= ta.array_length(current_len) {
+        return Err(JsNativeError::range()
+            .with_message("index for typed array outside of bounds")
+            .into());
+    }
+    Ok(())
+}
+
+/// [`RevalidateAtomicAccess ( typedArray, byteIndexInBuffer )`][spec] (read-only view).
+///
+/// Re-checks buffer detachment, out-of-bounds status (throwing `TypeError`), and shrunk
+/// length-tracking array bounds (throwing `RangeError`) after argument coercions that may
+/// resize or detach the underlying buffer.
+///
+/// [spec]: https://tc39.es/ecma262/#sec-revalidateatomicaccess
+fn revalidate_atomic_access<'a, B, S>(
+    ta: &TypedArray,
+    buffer: &'a BufferRef<B, S>,
+    access: AtomicAccess,
+) -> JsResult<SliceRef<'a>>
+where
+    B: std::ops::Deref<Target = super::array_buffer::ArrayBuffer>,
+    S: std::ops::Deref<Target = super::array_buffer::SharedArrayBuffer>,
+{
+    let Some(data) = buffer.bytes(Ordering::Relaxed) else {
+        return Err(JsNativeError::typ()
+            .with_message("cannot execute atomic operation in detached buffer")
+            .into());
+    };
+    check_atomic_access_bounds(ta, data.len(), access)?;
+    Ok(match data {
+        SliceRef::Slice(buf) => SliceRef::Slice(&buf[access.byte_offset..]),
+        SliceRef::AtomicSlice(buf) => SliceRef::AtomicSlice(&buf[access.byte_offset..]),
+    })
+}
+
+/// [`RevalidateAtomicAccess ( typedArray, byteIndexInBuffer )`][spec] (mutable view).
+///
+/// [spec]: https://tc39.es/ecma262/#sec-revalidateatomicaccess
+fn revalidate_atomic_access_mut<'a, B, S>(
+    ta: &TypedArray,
+    buffer: &'a mut BufferRefMut<B, S>,
+    access: AtomicAccess,
+) -> JsResult<SliceRefMut<'a>>
+where
+    B: std::ops::DerefMut<Target = super::array_buffer::ArrayBuffer>,
+    S: std::ops::DerefMut<Target = super::array_buffer::SharedArrayBuffer>,
+{
+    let Some(data) = buffer.bytes(Ordering::Relaxed) else {
+        return Err(JsNativeError::typ()
+            .with_message("cannot execute atomic operation in detached buffer")
+            .into());
+    };
+    check_atomic_access_bounds(ta, data.len(), access)?;
+    Ok(match data {
+        SliceRefMut::Slice(buf) => SliceRefMut::Slice(&mut buf[access.byte_offset..]),
+        SliceRefMut::AtomicSlice(buf) => SliceRefMut::AtomicSlice(&buf[access.byte_offset..]),
     })
 }
 
