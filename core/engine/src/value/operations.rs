@@ -805,51 +805,62 @@ impl JsValue {
         }
     }
 
-    /// Fast path for the binary `&` operator (i32 only).
-    #[inline]
+    /// Converts the value to an `i32` via `ToInt32` if it is already numeric (`Integer32` or `Float64`),
+    /// avoiding value clones and slow-path coercion on `Float64` constants and `>>>` results.
+    #[inline(always)]
+    pub(crate) fn as_int32_fast(&self) -> Option<i32> {
+        if let Some(i) = self.0.as_integer32() {
+            Some(i)
+        } else {
+            self.0.as_float64().map(f64_to_int32)
+        }
+    }
+
+    /// Fast path for the binary `&` operator (i32 and f64 numbers).
+    #[inline(always)]
     pub(crate) fn bitand_fast(&self, other: &Self) -> Option<Self> {
-        let x = self.0.as_integer32()?;
-        let y = other.0.as_integer32()?;
+        let x = self.as_int32_fast()?;
+        let y = other.as_int32_fast()?;
         Some(Self::new(x & y))
     }
 
-    /// Fast path for the binary `|` operator (i32 only).
-    #[inline]
+    /// Fast path for the binary `|` operator (i32 and f64 numbers).
+    #[inline(always)]
     pub(crate) fn bitor_fast(&self, other: &Self) -> Option<Self> {
-        let x = self.0.as_integer32()?;
-        let y = other.0.as_integer32()?;
+        let x = self.as_int32_fast()?;
+        let y = other.as_int32_fast()?;
         Some(Self::new(x | y))
     }
 
-    /// Fast path for the binary `^` operator (i32 only).
-    #[inline]
+    /// Fast path for the binary `^` operator (i32 and f64 numbers).
+    #[inline(always)]
     pub(crate) fn bitxor_fast(&self, other: &Self) -> Option<Self> {
-        let x = self.0.as_integer32()?;
-        let y = other.0.as_integer32()?;
+        let x = self.as_int32_fast()?;
+        let y = other.as_int32_fast()?;
         Some(Self::new(x ^ y))
     }
 
-    /// Fast path for the binary `<<` operator (i32 only).
-    #[inline]
+    /// Fast path for the binary `<<` operator (i32 and f64 numbers).
+    #[inline(always)]
     pub(crate) fn shl_fast(&self, other: &Self) -> Option<Self> {
-        let x = self.0.as_integer32()?;
-        let y = other.0.as_integer32()?;
+        let x = self.as_int32_fast()?;
+        let y = other.as_int32_fast()?;
         Some(Self::new(x.wrapping_shl(y as u32)))
     }
 
-    /// Fast path for the binary `>>` operator (i32 only).
-    #[inline]
+    /// Fast path for the binary `>>` operator (i32 and f64 numbers).
+    #[inline(always)]
     pub(crate) fn shr_fast(&self, other: &Self) -> Option<Self> {
-        let x = self.0.as_integer32()?;
-        let y = other.0.as_integer32()?;
+        let x = self.as_int32_fast()?;
+        let y = other.as_int32_fast()?;
         Some(Self::new(x.wrapping_shr(y as u32)))
     }
 
-    /// Fast path for the binary `>>>` operator (i32 only).
-    #[inline]
+    /// Fast path for the binary `>>>` operator (i32 and f64 numbers).
+    #[inline(always)]
     pub(crate) fn ushr_fast(&self, other: &Self) -> Option<Self> {
-        let x = self.0.as_integer32()?;
-        let y = other.0.as_integer32()?;
+        let x = self.as_int32_fast()?;
+        let y = other.as_int32_fast()?;
         Some(Self::new((x as u32).wrapping_shr(y as u32)))
     }
 
@@ -897,24 +908,78 @@ impl JsValue {
         Some(x >= y)
     }
 
-    /// Fast path for the `==` operator (numeric only).
-    #[inline]
+    /// Fast path for the `==` operator (numbers, null/undefined, same-type objects/booleans).
+    #[inline(always)]
     #[allow(clippy::float_cmp)]
     pub(crate) fn equals_fast(&self, other: &Self) -> Option<Self> {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
             return Some(Self::new(x == y));
+        }
+        if self.is_null_or_undefined() {
+            if other.is_null_or_undefined() {
+                return Some(Self::new(true));
+            }
+            #[cfg(feature = "annex-b")]
+            if let Some(obj) = other.as_object_borrowed() {
+                return Some(Self::new(
+                    obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>(),
+                ));
+            }
+            return Some(Self::new(false));
+        }
+        if other.is_null_or_undefined() {
+            #[cfg(feature = "annex-b")]
+            if let Some(obj) = self.as_object_borrowed() {
+                return Some(Self::new(
+                    obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>(),
+                ));
+            }
+            return Some(Self::new(false));
+        }
+        if let (Some(a), Some(b)) = (self.as_object_borrowed(), other.as_object_borrowed()) {
+            return Some(Self::new(crate::JsObject::equals(&a, &b)));
+        }
+        if let (Some(a), Some(b)) = (self.as_boolean(), other.as_boolean()) {
+            return Some(Self::new(a == b));
         }
         let x = self.as_number_cheap()?;
         let y = other.as_number_cheap()?;
         Some(Self::new(x == y))
     }
 
-    /// Fast path for the `!=` operator (numeric only).
-    #[inline]
+    /// Fast path for the `!=` operator (numbers, null/undefined, same-type objects/booleans).
+    #[inline(always)]
     #[allow(clippy::float_cmp)]
     pub(crate) fn not_equals_fast(&self, other: &Self) -> Option<Self> {
         if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
             return Some(Self::new(x != y));
+        }
+        if self.is_null_or_undefined() {
+            if other.is_null_or_undefined() {
+                return Some(Self::new(false));
+            }
+            #[cfg(feature = "annex-b")]
+            if let Some(obj) = other.as_object_borrowed() {
+                return Some(Self::new(
+                    !obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>(),
+                ));
+            }
+            return Some(Self::new(true));
+        }
+        if other.is_null_or_undefined() {
+            #[cfg(feature = "annex-b")]
+            if let Some(obj) = self.as_object_borrowed() {
+                return Some(Self::new(
+                    !obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>(),
+                ));
+            }
+            return Some(Self::new(true));
+        }
+        if let (Some(a), Some(b)) = (self.as_object_borrowed(), other.as_object_borrowed()) {
+            return Some(Self::new(!crate::JsObject::equals(&a, &b)));
+        }
+        if let (Some(a), Some(b)) = (self.as_boolean(), other.as_boolean()) {
+            return Some(Self::new(a != b));
         }
         let x = self.as_number_cheap()?;
         let y = other.as_number_cheap()?;

@@ -215,6 +215,16 @@ impl EnumBasedValue {
         matches!(self, Self::BigInt(_))
     }
 
+    /// Returns true if a value is a heap-allocated pointer (`Object`, `String`, `Symbol`, `BigInt`).
+    #[must_use]
+    #[inline]
+    pub(crate) const fn is_pointer(&self) -> bool {
+        matches!(
+            self,
+            Self::Object(_) | Self::String(_) | Self::Symbol(_) | Self::BigInt(_)
+        )
+    }
+
     /// Returns true if a value is a boxed Object.
     #[must_use]
     #[inline]

@@ -28,7 +28,7 @@ use crate::{
             CallValue, InternalMethodCallContext, InternalMethodPropertyContext,
             InternalObjectMethods, ORDINARY_INTERNAL_METHODS, get_prototype_from_constructor,
         },
-        shape::{WeakShape, slot::SlotAttributes},
+        shape::{Shape, WeakShape},
     },
     property::{Attribute, PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -211,12 +211,31 @@ pub struct OrdinaryFunction {
     private_methods: ThinVec<(PrivateName, PrivateElement)>,
 
     /// Cached initial instance `SharedShape` for constructors whose own `prototype`
-    /// property is non-writable and non-configurable (all ES6 `class` constructors).
-    cached_instance_shape: GcRefCell<Option<WeakShape>>,
+    /// data property is an object on a shared constructor shape (both ES6 `class` and ES5 `function`).
+    cached_instance_shape: GcRefCell<Option<CachedInstanceShape>>,
 
     /// When `true`, the own `"prototype"` data property has been deferred and will be
     /// materialized on first property/keys/extensibility/construct access.
     has_lazy_prototype: std::cell::Cell<bool>,
+}
+
+/// Cached initial instance shape for an [`OrdinaryFunction`] constructor.
+///
+/// Sound against mutations to `ctor.prototype` (checked via `ctor_shape_addr`,
+/// `proto_slot_index`, and `proto_obj_addr`) and against GC address reuse (checked via
+/// `epoch == boa_gc::collection_epoch()` plus `instance_shape.upgrade()` holding the
+/// prototype object alive).
+#[derive(Debug, Trace, Finalize)]
+struct CachedInstanceShape {
+    #[unsafe_ignore_trace]
+    epoch: u64,
+    #[unsafe_ignore_trace]
+    ctor_shape_addr: usize,
+    #[unsafe_ignore_trace]
+    proto_slot_index: u32,
+    #[unsafe_ignore_trace]
+    proto_obj_addr: usize,
+    instance_shape: WeakShape,
 }
 
 #[inline]
@@ -391,6 +410,39 @@ impl JsData for OrdinaryFunction {
 }
 
 impl OrdinaryFunction {
+    /// Returns `true` if this constructor has class fields or private methods to initialize.
+    #[inline]
+    pub(crate) fn has_instance_elements(&self) -> bool {
+        !self.fields.is_empty() || !self.private_methods.is_empty()
+    }
+
+    /// Validates and upgrades the cached initial instance [`Shape`] for `ctor_obj`
+    /// when `new.target === ctor_obj`.
+    #[inline]
+    pub(crate) fn cached_instance_shape_for(&self, ctor_obj: &JsObject) -> Option<Shape> {
+        if self.has_lazy_prototype.get() {
+            return None;
+        }
+        let guard = self.cached_instance_shape.borrow();
+        let entry = guard.as_ref()?;
+        if entry.epoch != boa_gc::collection_epoch() {
+            return None;
+        }
+        let ctor_borrowed = ctor_obj.borrow();
+        if ctor_borrowed.shape().to_addr_usize() != entry.ctor_shape_addr {
+            return None;
+        }
+        let proto_val = ctor_borrowed
+            .properties()
+            .storage
+            .get(entry.proto_slot_index as usize)?;
+        let proto_obj = proto_val.as_object_borrowed()?;
+        if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+            return None;
+        }
+        entry.instance_shape.upgrade()
+    }
+
     pub(crate) fn new(
         code: Gc<CodeBlock>,
         environments: EnvironmentStack,
@@ -1305,7 +1357,7 @@ pub(crate) fn function_call(
 ///
 /// Panics if the object is currently mutably borrowed.
 // <https://tc39.es/ecma262/#sec-ecmascript-function-objects-construct-argumentslist-newtarget>
-fn function_construct(
+pub(crate) fn function_construct(
     this_function_object: &JsObject,
     argument_count: usize,
     context: &mut InternalMethodCallContext<'_>,
@@ -1330,13 +1382,9 @@ fn function_construct(
     let code = function.code.clone();
     let environments = function.environments.clone();
     let script_or_module = function.script_or_module.clone();
-    let has_instance_elements = !function.fields.is_empty() || !function.private_methods.is_empty();
+    let has_instance_elements = function.has_instance_elements();
     let cached_shape = if same_new_target && !code.is_derived_constructor() {
-        function
-            .cached_instance_shape
-            .borrow()
-            .as_ref()
-            .and_then(WeakShape::upgrade)
+        function.cached_instance_shape_for(this_function_object)
     } else {
         None
     };
@@ -1376,27 +1424,51 @@ fn function_construct(
         )
         .upcast();
 
+        let ctor_get: fn(
+            &JsObject,
+            &PropertyKey,
+            JsValue,
+            &mut InternalMethodPropertyContext<'_>,
+        ) -> JsResult<JsValue> = constructor_get;
         if same_new_target
-            && std::ptr::fn_addr_eq(
+            && (std::ptr::fn_addr_eq(
                 this_function_object.vtable().__get__,
                 ORDINARY_INTERNAL_METHODS.__get__,
-            )
+            ) || std::ptr::fn_addr_eq(this_function_object.vtable().__get__, ctor_get))
         {
-            let can_cache = {
+            let cache_meta = {
                 let key = PropertyKey::from(PROTOTYPE);
                 let borrowed = this_function_object.borrow();
-                borrowed.shape().lookup(&key).is_some_and(|slot| {
-                    !slot.attributes.is_accessor_descriptor()
-                        && !slot
-                            .attributes
-                            .intersects(SlotAttributes::WRITABLE | SlotAttributes::CONFIGURABLE)
-                        && borrowed.properties().storage[slot.index as usize].is_object()
-                })
+                let shape = borrowed.shape();
+                if !shape.is_unique() {
+                    shape.lookup(&key).and_then(|slot| {
+                        if slot.attributes.is_accessor_descriptor() {
+                            return None;
+                        }
+                        let proto_obj = borrowed.properties().storage[slot.index as usize]
+                            .as_object_borrowed()?;
+                        Some((
+                            shape.to_addr_usize(),
+                            slot.index,
+                            std::ptr::from_ref(&**proto_obj.inner()) as usize,
+                        ))
+                    })
+                } else {
+                    None
+                }
             };
-            if can_cache {
+            if let Some((ctor_shape_addr, proto_slot_index, proto_obj_addr)) = cache_meta {
                 let weak_shape = WeakShape::from(this.borrow().shape());
-                if let Some(func) = this_function_object.downcast_ref::<OrdinaryFunction>() {
-                    *func.cached_instance_shape.borrow_mut() = Some(weak_shape);
+                if let Some(func) = this_function_object.downcast_ref::<OrdinaryFunction>()
+                    && !func.has_lazy_prototype.get()
+                {
+                    *func.cached_instance_shape.borrow_mut() = Some(CachedInstanceShape {
+                        epoch: boa_gc::collection_epoch(),
+                        ctor_shape_addr,
+                        proto_slot_index,
+                        proto_obj_addr,
+                        instance_shape: weak_shape,
+                    });
                 }
             }
         }

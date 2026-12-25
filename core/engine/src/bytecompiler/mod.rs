@@ -1074,6 +1074,38 @@ impl<'ctx> ByteCompiler<'ctx> {
             .emit_push_method_by_name(value, ic_index.into());
     }
 
+    fn emit_get_this_property_by_name(&mut self, dst: &Register, ident: Sym) {
+        let ic_index = self.ic.len() as u32;
+        let name_index = self.get_or_insert_name(ident);
+        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+            unreachable!("there should be a string at index")
+        };
+        self.ic.push(InlineCache::new(name.clone()));
+        self.bytecode
+            .emit_get_this_property_by_name(dst.variable(), ic_index.into());
+    }
+
+    fn emit_set_this_property_by_name(&mut self, value: &Register, ident: Sym) {
+        let ic_index = self.ic.len() as u32;
+        let name_index = self.get_or_insert_name(ident);
+        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+            unreachable!("there should be a string at index")
+        };
+        self.ic.push(InlineCache::new(name.clone()));
+        self.bytecode
+            .emit_set_this_property_by_name(value.variable(), ic_index.into());
+    }
+
+    fn emit_push_this_method_by_name(&mut self, ident: Sym) {
+        let ic_index = self.ic.len() as u32;
+        let name_index = self.get_or_insert_name(ident);
+        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+            unreachable!("there should be a string at index")
+        };
+        self.ic.push(InlineCache::new(name.clone()));
+        self.bytecode.emit_push_this_method_by_name(ic_index.into());
+    }
+
     fn emit_call_method_1(
         &mut self,
         dst: RegisterOperand,
@@ -1531,6 +1563,13 @@ impl<'ctx> ByteCompiler<'ctx> {
                 PropertyAccess::Simple(access) => {
                     let mut compiler = self.position_guard(access.field());
 
+                    if let PropertyAccessField::Const(ident) = access.field()
+                        && matches!(access.target().flatten(), Expression::This(_))
+                    {
+                        compiler.emit_get_this_property_by_name(dst, ident.sym());
+                        return;
+                    }
+
                     let object = compiler.register_allocator.alloc();
                     compiler.compile_expr(access.target(), &object);
 
@@ -1641,11 +1680,21 @@ impl<'ctx> ByteCompiler<'ctx> {
             Access::Property { access } => match access {
                 PropertyAccess::Simple(access) => match access.field() {
                     PropertyAccessField::Const(name) => {
-                        let object = self.register_allocator.alloc();
-                        self.compile_expr(access.target(), &object);
-                        let value = expr_fn(self);
-                        self.emit_set_property_by_name(value, None, &object, name.sym());
-                        self.register_allocator.dealloc(object);
+                        if matches!(access.target().flatten(), Expression::This(_))
+                            && self.this_mode != ThisMode::Lexical
+                            && !self
+                                .code_block_flags
+                                .contains(CodeBlockFlags::IS_DERIVED_CONSTRUCTOR)
+                        {
+                            let value = expr_fn(self);
+                            self.emit_set_this_property_by_name(value, name.sym());
+                        } else {
+                            let object = self.register_allocator.alloc();
+                            self.compile_expr(access.target(), &object);
+                            let value = expr_fn(self);
+                            self.emit_set_property_by_name(value, None, &object, name.sym());
+                            self.register_allocator.dealloc(object);
+                        }
                     }
                     PropertyAccessField::Expr(expr) => {
                         let object = self.register_allocator.alloc();
@@ -2860,9 +2909,13 @@ impl<'ctx> ByteCompiler<'ctx> {
                     && let PropertyAccessField::Const(ident) = simple.field()
                 {
                     let sym = ident.sym();
-                    self.compile_expr_operand(simple.target(), |compiler, this_op| {
-                        compiler.emit_push_method_by_name(this_op, sym);
-                    });
+                    if matches!(simple.target().flatten(), Expression::This(_)) {
+                        self.emit_push_this_method_by_name(sym);
+                    } else {
+                        self.compile_expr_operand(simple.target(), |compiler, this_op| {
+                            compiler.emit_push_method_by_name(this_op, sym);
+                        });
+                    }
                 } else {
                     let this = self.register_allocator.alloc();
                     let dst = self.register_allocator.alloc();
@@ -2903,14 +2956,29 @@ impl<'ctx> ByteCompiler<'ctx> {
                             .emit_this_for_object_environment_name(value.variable(), index.into());
                         self.push_from_register(&value);
                         self.register_allocator.dealloc(value);
+                        self.compile_expr_to_stack(expr);
+                    } else if kind == CallKind::Call {
+                        let name = self.resolve_identifier_expect(*ident);
+                        let binding = self.lexical_scope.get_identifier_reference(name);
+                        let binding_kind = self.get_binding(&binding);
+                        if let BindingKind::Global(index) = binding_kind {
+                            let ic_index = self.ic.len() as u32;
+                            let name = self.bindings[index as usize].name().clone();
+                            self.ic.push(InlineCache::new(name));
+                            self.bytecode
+                                .emit_push_global_func(index.into(), ic_index.into());
+                        } else {
+                            self.push_from_register(&CallFrame::undefined_register());
+                            self.compile_expr_to_stack(expr);
+                        }
                     } else {
                         self.push_from_register(&CallFrame::undefined_register());
+                        self.compile_expr_to_stack(expr);
                     }
                 } else {
                     self.push_from_register(&CallFrame::undefined_register());
+                    self.compile_expr_to_stack(expr);
                 }
-
-                self.compile_expr_to_stack(expr);
             }
             expr => {
                 let value = self.register_allocator.alloc();
@@ -3022,9 +3090,192 @@ impl<'ctx> ByteCompiler<'ctx> {
             false,
         );
 
+        let (simple_param_count, simple_param_regs, leaf_fast_path) = {
+            use crate::vm::{
+                LeafFastPath,
+                opcode::{InstructionIterator, Opcode},
+            };
+            let bytes = &bytecode.bytes;
+            let read_u32_at = |off: usize| -> u32 {
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            };
+
+            let mut param_count: u8 = 0;
+            let mut param_regs = [0u8; 4];
+            if !self.emitted_mapped_arguments_object_opcode
+                && !self.params.has_rest_parameter()
+                && !self.params.has_expressions()
+                && !self.code_block_flags.intersects(
+                    CodeBlockFlags::SLOW_CALL_MASK
+                        | CodeBlockFlags::IS_GENERATOR
+                        | CodeBlockFlags::IS_ASYNC,
+                )
+            {
+                let mut pc = 0usize;
+                while (param_count as usize) < 4
+                    && pc + 9 <= bytes.len()
+                    && bytes[pc] == Opcode::GetArgument as u8
+                {
+                    let idx = read_u32_at(pc + 1);
+                    let dst = read_u32_at(pc + 5);
+                    if idx != u32::from(param_count)
+                        || dst >= register_count
+                        || dst > u32::from(u8::MAX)
+                        || param_regs[..param_count as usize].contains(&(dst as u8))
+                    {
+                        break;
+                    }
+                    param_regs[param_count as usize] = dst as u8;
+                    param_count += 1;
+                    pc += 9;
+                }
+                if param_count > 0 {
+                    // Verify no instruction after the leading prefix accesses the argument slots.
+                    let mut iter = InstructionIterator::new(&bytecode);
+                    while let Some((inst_pc, op, _)) = iter.next() {
+                        if inst_pc < pc {
+                            continue;
+                        }
+                        if matches!(
+                            op,
+                            Opcode::GetArgument
+                                | Opcode::CreateMappedArgumentsObject
+                                | Opcode::CreateUnmappedArgumentsObject
+                                | Opcode::RestParameterInit
+                        ) {
+                            param_count = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let entry_pc = (param_count as usize) * 9;
+            let leaf = if self.handlers.is_empty()
+                && !self.code_block_flags.intersects(
+                    CodeBlockFlags::SLOW_CALL_MASK
+                        | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
+                        | CodeBlockFlags::IS_GENERATOR
+                        | CodeBlockFlags::IS_ASYNC,
+                ) {
+                let rem = &bytes[entry_pc..];
+                if rem.len() >= 10
+                    && rem[0] == Opcode::StoreFalse as u8
+                    && rem[5] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 6)
+                {
+                    LeafFastPath::ReturnBool(false)
+                } else if rem.len() >= 10
+                    && rem[0] == Opcode::StoreTrue as u8
+                    && rem[5] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 6)
+                {
+                    LeafFastPath::ReturnBool(true)
+                } else if rem.len() >= 10
+                    && rem[0] == Opcode::StoreNull as u8
+                    && rem[5] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 6)
+                {
+                    LeafFastPath::ReturnNull
+                } else if rem.len() >= 10
+                    && rem[0] == Opcode::StoreUndefined as u8
+                    && rem[5] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 6)
+                {
+                    LeafFastPath::ReturnUndefined
+                } else if rem.len() >= 10
+                    && rem[0] == Opcode::StoreZero as u8
+                    && rem[5] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 6)
+                {
+                    LeafFastPath::ReturnI32(0)
+                } else if rem.len() >= 10
+                    && rem[0] == Opcode::StoreOne as u8
+                    && rem[5] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 6)
+                {
+                    LeafFastPath::ReturnI32(1)
+                } else if rem.len() >= 11
+                    && rem[0] == Opcode::StoreInt8 as u8
+                    && rem[6] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 7)
+                {
+                    LeafFastPath::ReturnI32(i32::from(rem[5] as i8))
+                } else if rem.len() >= 14
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 10)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::ReturnThisProp(read_u32_at(entry_pc + 5))
+                } else if rem.len() >= 27
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::GetLengthProperty as u8
+                    && rem[22] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 14)
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 23)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::ReturnThisPropLength(read_u32_at(entry_pc + 5))
+                } else if param_count == 1
+                    && rem.len() >= 31
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::GetPropertyByValue as u8
+                    && rem[26] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 14) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 18)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 22)
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 27)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::ReturnThisPropAt(read_u32_at(entry_pc + 5))
+                } else if rem.len() >= 16
+                    && (rem[0] == Opcode::StoreFalse as u8 || rem[0] == Opcode::StoreTrue as u8)
+                    && rem[5] == Opcode::SetThisPropertyByName as u8
+                    && rem[14] == Opcode::CheckReturn as u8
+                    && rem[15] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 6)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::SetThisPropBool(
+                        read_u32_at(entry_pc + 10),
+                        rem[0] == Opcode::StoreTrue as u8,
+                    )
+                } else if param_count == 1
+                    && rem.len() >= 28
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::CallMethod1 as u8
+                    && rem[26] == Opcode::CheckReturn as u8
+                    && rem[27] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 14)
+                    && read_u32_at(entry_pc + 22) == u32::from(param_regs[0])
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::ThisPropArrayPush(
+                        read_u32_at(entry_pc + 5),
+                        read_u32_at(entry_pc + 18),
+                    )
+                } else if rem.len() >= 2
+                    && rem[0] == Opcode::CheckReturn as u8
+                    && rem[1] == Opcode::Return as u8
+                {
+                    LeafFastPath::ReturnUndefined
+                } else {
+                    LeafFastPath::None
+                }
+            } else {
+                LeafFastPath::None
+            };
+
+            (param_count, param_regs, leaf)
+        };
+
         CodeBlock {
             length: self.length,
             register_count,
+            simple_param_count,
+            simple_param_regs,
+            leaf_fast_path,
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
             mapped_arguments_binding_indices,

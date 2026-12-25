@@ -48,11 +48,11 @@ pub(crate) fn f64_to_int32(number: f64) -> i32 {
         }
     }
 
-    if number.is_finite() && number <= f64::from(i32::MAX) && number >= f64::from(i32::MIN) {
-        let i = number as i32;
-        if f64::from(i) == number {
-            return i;
-        }
+    // Fast path: any finite f64 with |x| < 2^53 truncates cleanly to i64, and
+    // casting to i32 computes `trunc(x) mod 2^32` identically to ECMAScript ToInt32.
+    // This covers all i32, u32 (including 0x80000000..=0xFFFFFFFF), and fractional values.
+    if number >= -9_007_199_254_740_991.0 && number <= 9_007_199_254_740_991.0 {
+        return (number as i64) as i32;
     }
 
     let exponent = exponent(number);

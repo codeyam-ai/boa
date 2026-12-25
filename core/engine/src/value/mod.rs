@@ -495,6 +495,13 @@ impl JsValue {
         self.as_object().filter(JsObject::is_constructor)
     }
 
+    /// Returns true if the value holds a heap-allocated pointer that requires refcount work on clone/drop.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn is_pointer(&self) -> bool {
+        self.0.is_pointer()
+    }
+
     /// Returns true if the value is a promise object.
     ///
     /// # Examples

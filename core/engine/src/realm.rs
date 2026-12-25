@@ -78,6 +78,11 @@ struct Inner {
     #[unsafe_ignore_trace]
     lexical_index: std::cell::RefCell<GlobalLexicalIndex>,
 
+    /// Cached count of slots in `environment.bindings()`, updated in `resize_global_env`
+    /// so `GetNameGlobal` can validate its IC without borrowing a `RefCell`.
+    #[unsafe_ignore_trace]
+    global_lexical_slots: std::cell::Cell<usize>,
+
     /// Legacy `RegExp` static property slots (`[[RegExpInput]]`, `[[RegExpLastMatch]]`, ...).
     // Safety: holds only `JsString` and `Range<usize>`, no GC pointers.
     #[cfg(feature = "annex-b")]
@@ -121,6 +126,7 @@ impl Realm {
                 loaded_modules: GcRefCell::default(),
                 host_classes: GcRefCell::default(),
                 lexical_index: std::cell::RefCell::default(),
+                global_lexical_slots: std::cell::Cell::new(0),
                 #[cfg(feature = "annex-b")]
                 legacy_regexp: std::cell::RefCell::default(),
                 host_defined: GcRefCell::default(),
@@ -208,6 +214,12 @@ impl Realm {
         &self.inner.loaded_modules
     }
 
+    /// Cached count of global declarative environment binding slots.
+    #[inline]
+    pub(crate) fn global_lexical_slots(&self) -> usize {
+        self.inner.global_lexical_slots.get()
+    }
+
     /// Resizes the number of bindings on the global environment.
     pub(crate) fn resize_global_env(&self) {
         let binding_number = self.scope().num_bindings();
@@ -221,6 +233,7 @@ impl Realm {
         if bindings.len() < binding_number as usize {
             bindings.resize(binding_number as usize, None);
         }
+        self.inner.global_lexical_slots.set(bindings.len());
     }
 
     /// The global environment slot and mutability of the top-level

@@ -43,10 +43,10 @@ pub(crate) mod uri;
 mod tests;
 
 pub(crate) use self::aggregate::AggregateError;
-pub(crate) use self::suppressed::SuppressedError;
 pub(crate) use self::eval::EvalError;
 pub(crate) use self::range::RangeError;
 pub(crate) use self::reference::ReferenceError;
+pub(crate) use self::suppressed::SuppressedError;
 pub(crate) use self::syntax::SyntaxError;
 pub(crate) use self::r#type::TypeError;
 pub(crate) use self::uri::UriError;
@@ -172,7 +172,10 @@ impl Error {
     /// Get the position from the last called function.
     pub(crate) fn with_caller_position(tag: ErrorKind, context: &Context) -> Self {
         let limit = context.runtime_limits().backtrace_limit();
-        let backtrace = context.vm.shadow_stack.caller_position(limit);
+        let backtrace = context
+            .vm
+            .shadow_stack
+            .caller_position(&context.vm.frames, limit);
         Self {
             tag,
             stack: IgnoreEq(ErrorStack::Backtrace(backtrace)),

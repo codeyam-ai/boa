@@ -1,12 +1,16 @@
 use crate::{
+    builtins::number::f64_to_int32,
     bytecompiler::{ByteCompiler, Label, Register},
     vm::opcode::RegisterOperand,
 };
 use boa_ast::{
     Expression,
-    expression::operator::{
-        Binary, BinaryInPrivate,
-        binary::{ArithmeticOp, BinaryOp, BitwiseOp, LogicalOp, RelationalOp},
+    expression::{
+        literal::LiteralKind as AstLiteralKind,
+        operator::{
+            Binary, BinaryInPrivate,
+            binary::{ArithmeticOp, BinaryOp, BitwiseOp, LogicalOp, RelationalOp},
+        },
     },
 };
 
@@ -19,9 +23,62 @@ impl ByteCompiler<'_> {
                 });
             }
             BinaryOp::Bitwise(op) => {
-                self.compile_expr_operand(binary.lhs(), |self_, lhs| {
-                    self_.compile_binary_bitwise(op, binary.rhs(), dst, lhs);
-                });
+                let literal_i32 = |expr: &Expression| -> Option<i32> {
+                    if let Expression::Literal(lit) = expr.flatten() {
+                        match lit.kind() {
+                            AstLiteralKind::Int(v) => Some(*v),
+                            AstLiteralKind::Num(v) => Some(f64_to_int32(*v)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let is_identity_rhs = |op: BitwiseOp, v: i32| -> bool {
+                    match op {
+                        BitwiseOp::And => v == -1,
+                        BitwiseOp::Or | BitwiseOp::Xor => v == 0,
+                        BitwiseOp::Shl | BitwiseOp::Shr => (v as u32 & 0x1F) == 0,
+                        BitwiseOp::UShr => false,
+                    }
+                };
+                let is_identity_lhs = |op: BitwiseOp, v: i32| -> bool {
+                    match op {
+                        BitwiseOp::And => v == -1,
+                        BitwiseOp::Or | BitwiseOp::Xor => v == 0,
+                        BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::UShr => false,
+                    }
+                };
+
+                if let Some(rhs_i32) = literal_i32(binary.rhs())
+                    && is_identity_rhs(op, rhs_i32)
+                {
+                    self.compile_expr_operand(binary.lhs(), |self_, src| {
+                        self_.bytecode.emit_to_int32(dst.variable(), src);
+                    });
+                    return;
+                }
+                if let Some(lhs_i32) = literal_i32(binary.lhs())
+                    && is_identity_lhs(op, lhs_i32)
+                {
+                    self.compile_expr_operand(binary.rhs(), |self_, src| {
+                        self_.bytecode.emit_to_int32(dst.variable(), src);
+                    });
+                    return;
+                }
+
+                if let Expression::Literal(lit) = binary.lhs().flatten()
+                    && let AstLiteralKind::Num(v) = lit.kind()
+                {
+                    let tmp = self.register_allocator.alloc();
+                    self.emit_store_integer(f64_to_int32(*v), &tmp);
+                    self.compile_binary_bitwise(op, binary.rhs(), dst, tmp.variable());
+                    self.register_allocator.dealloc(tmp);
+                } else {
+                    self.compile_expr_operand(binary.lhs(), |self_, lhs| {
+                        self_.compile_binary_bitwise(op, binary.rhs(), dst, lhs);
+                    });
+                }
             }
             BinaryOp::Relational(op) => {
                 self.compile_expr_operand(binary.lhs(), |self_, lhs| {
@@ -80,22 +137,36 @@ impl ByteCompiler<'_> {
         dst: &Register,
         lhs: RegisterOperand,
     ) {
+        let emit_op = |bytecode: &mut crate::vm::opcode::BytecodeEmitter,
+                       dst: RegisterOperand,
+                       lhs: RegisterOperand,
+                       rhs: RegisterOperand| match op {
+            BitwiseOp::And => bytecode.emit_bit_and(dst, lhs, rhs),
+            BitwiseOp::Or => bytecode.emit_bit_or(dst, lhs, rhs),
+            BitwiseOp::Xor => bytecode.emit_bit_xor(dst, lhs, rhs),
+            BitwiseOp::Shl => bytecode.emit_shift_left(dst, lhs, rhs),
+            BitwiseOp::Shr => bytecode.emit_shift_right(dst, lhs, rhs),
+            BitwiseOp::UShr => bytecode.emit_unsigned_shift_right(dst, lhs, rhs),
+        };
+
+        if let Expression::Literal(lit) = rhs_expr.flatten()
+            && let AstLiteralKind::Num(v) = lit.kind()
+        {
+            let folded = match op {
+                BitwiseOp::Shl | BitwiseOp::Shr | BitwiseOp::UShr => {
+                    (f64_to_int32(*v) as u32 & 0x1F) as i32
+                }
+                BitwiseOp::And | BitwiseOp::Or | BitwiseOp::Xor => f64_to_int32(*v),
+            };
+            let tmp = self.register_allocator.alloc();
+            self.emit_store_integer(folded, &tmp);
+            emit_op(&mut self.bytecode, dst.variable(), lhs, tmp.variable());
+            self.register_allocator.dealloc(tmp);
+            return;
+        }
+
         self.compile_expr_operand(rhs_expr, |self_, rhs| {
-            let bytecode = &mut self_.bytecode;
-            match op {
-                BitwiseOp::And => bytecode.emit_bit_and(dst.variable(), lhs, rhs),
-                BitwiseOp::Or => bytecode.emit_bit_or(dst.variable(), lhs, rhs),
-                BitwiseOp::Xor => bytecode.emit_bit_xor(dst.variable(), lhs, rhs),
-                BitwiseOp::Shl => {
-                    bytecode.emit_shift_left(dst.variable(), lhs, rhs);
-                }
-                BitwiseOp::Shr => {
-                    bytecode.emit_shift_right(dst.variable(), lhs, rhs);
-                }
-                BitwiseOp::UShr => {
-                    bytecode.emit_unsigned_shift_right(dst.variable(), lhs, rhs);
-                }
-            }
+            emit_op(&mut self_.bytecode, dst.variable(), lhs, rhs);
         });
     }
 

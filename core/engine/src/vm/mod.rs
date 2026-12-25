@@ -28,7 +28,8 @@ pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
 pub(crate) use {
     call_frame::CallFrameFlags,
     code_block::{
-        CodeBlockFlags, Constant, Handler, create_function_object, create_function_object_fast,
+        CodeBlockFlags, Constant, Handler, LeafFastPath, create_function_object,
+        create_function_object_fast,
     },
     completion_record::CompletionRecord,
     inline_cache::InlineCache,
@@ -653,10 +654,6 @@ impl Vm {
             frame.active_runnable.clone_from(&current.active_runnable);
         }
 
-        let current_pc = self.frame().pc;
-        self.shadow_stack
-            .push_bytecode(current_pc, frame.code_block().source_info.clone());
-
         self.frames.push(frame);
     }
 
@@ -677,7 +674,6 @@ impl Vm {
         if self.frames.len() <= 1 {
             return None;
         }
-        self.shadow_stack.pop();
         self.frames.pop()
     }
 
@@ -847,11 +843,11 @@ impl Context {
         // so that errors caught by internal handlers (e.g. async module
         // evaluation) still carry source position information.
         if err.backtrace.is_none() {
-            err.backtrace = Some(
-                self.vm
-                    .shadow_stack
-                    .take(self.vm.runtime_limits.backtrace_limit(), self.vm.frame().pc),
-            );
+            err.backtrace = Some(self.vm.shadow_stack.take(
+                &self.vm.frames,
+                self.vm.runtime_limits.backtrace_limit(),
+                self.vm.frame().pc,
+            ));
         }
 
         // If we hit the execution step limit, bubble up the error to the
@@ -882,6 +878,7 @@ impl Context {
             && let ErrorStack::Position(position) = &mut native.stack.0
         {
             let backtrace = self.vm.shadow_stack.take_and_push(
+                &self.vm.frames,
                 self.vm.runtime_limits.backtrace_limit(),
                 self.vm.frame().pc,
                 position.clone(),
@@ -959,7 +956,7 @@ impl Context {
         {
             let pc = self.vm.frames.last().expect("frame must exist").pc;
             let limit = self.vm.runtime_limits.backtrace_limit();
-            let backtrace = self.vm.shadow_stack.take(limit, pc);
+            let backtrace = self.vm.shadow_stack.take(&self.vm.frames, limit, pc);
             self.vm
                 .pending_exception
                 .as_mut()
@@ -1049,48 +1046,3758 @@ impl Context {
     }
 
     pub(crate) fn run(&mut self) -> CompletionRecord {
-        let mut loop_count = 0u32;
-        loop {
-            let (byte, pc) = {
-                let frame = self.vm.frame();
-                let pc = frame.pc as usize;
-                let Some(&byte) = frame.code_block.bytecode.bytes.get(pc) else {
-                    break;
+        #[cfg(any(feature = "trace", feature = "fuzz"))]
+        {
+            let mut loop_count = 0u32;
+            loop {
+                let (byte, pc) = {
+                    let frame = self.vm.frame();
+                    let pc = frame.pc as usize;
+                    let Some(&byte) = frame.code_block.bytecode.bytes.get(pc) else {
+                        break;
+                    };
+                    (byte, pc)
                 };
-                (byte, pc)
-            };
 
-            loop_count = loop_count.wrapping_add(1);
-            if loop_count.is_multiple_of(1024) {
-                boa_gc::maybe_collect();
-                if let Some(hook) = &self.interrupt_hook
-                    && hook()
-                {
-                    return CompletionRecord::Throw(
-                        crate::error::EngineError::RuntimeLimit(RuntimeLimitError::TimeBudget)
-                            .into(),
-                    );
+                loop_count = loop_count.wrapping_add(1);
+                if loop_count.is_multiple_of(1024) {
+                    boa_gc::maybe_collect();
+                    if let Some(hook) = &self.interrupt_hook
+                        && hook()
+                    {
+                        return CompletionRecord::Throw(
+                            crate::error::EngineError::RuntimeLimit(RuntimeLimitError::TimeBudget)
+                                .into(),
+                        );
+                    }
+                }
+
+                let opcode = Opcode::decode(byte);
+                let flow = self.execute_one(
+                    |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc),
+                    opcode,
+                );
+                if let ControlFlow::Break(value) = flow {
+                    return value;
+                }
+            }
+            return CompletionRecord::Throw(JsError::from_native(JsNativeError::error()));
+        }
+
+        #[cfg(not(any(feature = "trace", feature = "fuzz")))]
+        {
+            use crate::object::shape::slot::SlotAttributes;
+
+            const RET_TO_STACK: u32 = u32::MAX;
+            const RET_DISCARD: u32 = u32::MAX - 1;
+
+            #[cold]
+            #[inline(never)]
+            fn drop_js_value_cold(_val: JsValue) {}
+
+            #[inline(always)]
+            unsafe fn write_reg_cold(slot: *mut JsValue, val: JsValue) {
+                let old = unsafe { std::ptr::read(slot) };
+                unsafe { std::ptr::write(slot, val) };
+                if old.is_pointer() {
+                    drop_js_value_cold(old);
+                } else {
+                    std::mem::forget(old);
                 }
             }
 
-            #[cfg(any(feature = "trace", feature = "fuzz"))]
-            let flow = {
-                let opcode = Opcode::decode(byte);
-                self.execute_one(
-                    |context, opcode| OPCODE_HANDLERS[opcode as usize](context, pc),
-                    opcode,
+            #[inline]
+            unsafe fn fast_truncate_stack(stack: &mut Vec<JsValue>, new_len: usize) {
+                let old_len = stack.len();
+                let ptr = stack.as_mut_ptr();
+                unsafe { stack.set_len(new_len) };
+                let mut i = new_len;
+                while i < old_len {
+                    let v = unsafe { std::ptr::read(ptr.add(i)) };
+                    if v.is_pointer() {
+                        drop(v);
+                    } else {
+                        std::mem::forget(v);
+                    }
+                    i += 1;
+                }
+            }
+
+            #[inline]
+            fn fast_push_undefineds(stack: &mut Vec<JsValue>, count: usize) {
+                let old_len = stack.len();
+                stack.reserve(count);
+                let ptr = unsafe { stack.as_mut_ptr().add(old_len) };
+                let mut i = 0;
+                while i < count {
+                    unsafe { std::ptr::write(ptr.add(i), JsValue::undefined()) };
+                    i += 1;
+                }
+                unsafe { stack.set_len(old_len + count) };
+            }
+
+            #[derive(Clone, Copy)]
+            struct FastOrdinaryInfo {
+                code_block: *const CodeBlock,
+                reg_count: u32,
+                is_strict: bool,
+                is_lexical: bool,
+                simple_param_count: u8,
+                simple_param_regs: [u8; 4],
+                leaf_fast_path: LeafFastPath,
+            }
+
+            #[inline]
+            fn extract_fast_ordinary(
+                func_val: &JsValue,
+                caller_realm_addr: usize,
+            ) -> Option<FastOrdinaryInfo> {
+                let func_obj = func_val.as_object_borrowed()?;
+                let ordinary_call: fn(
+                    &JsObject,
+                    usize,
+                    &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
                 )
-            };
+                    -> JsResult<crate::object::internal_methods::CallValue> =
+                    crate::builtins::function::function_call;
+                if !std::ptr::fn_addr_eq(func_obj.vtable().__call__, ordinary_call) {
+                    return None;
+                }
+                // SAFETY: `function_call` is exclusively installed on `OrdinaryFunction` objects.
+                let borrowed = unsafe {
+                    boa_gc::GcRef::cast::<
+                        crate::object::Object<crate::builtins::function::OrdinaryFunction>,
+                    >(func_obj.borrow())
+                };
+                let function = borrowed.data();
+                let code_flags = function.code.flags.get();
+                if code_flags.intersects(CodeBlockFlags::SLOW_CALL_MASK)
+                    || !function.environments.is_empty()
+                    || function.realm().addr() as usize != caller_realm_addr
+                {
+                    return None;
+                }
+                let cb_ptr: *const CodeBlock = &*function.code;
+                Some(FastOrdinaryInfo {
+                    code_block: cb_ptr,
+                    reg_count: function.code.register_count,
+                    is_strict: code_flags.contains(CodeBlockFlags::STRICT),
+                    is_lexical: function.code.this_mode
+                        == crate::builtins::function::ThisMode::Lexical,
+                    simple_param_count: function.code.simple_param_count,
+                    simple_param_regs: function.code.simple_param_regs,
+                    leaf_fast_path: function.code.leaf_fast_path,
+                })
+            }
 
-            #[cfg(not(any(feature = "trace", feature = "fuzz")))]
-            let flow = OPCODE_HANDLERS[byte as usize](self, pc);
+            #[inline]
+            fn try_exec_leaf_method(
+                info: FastOrdinaryInfo,
+                obj_idx: usize,
+                arg0_idx: Option<usize>,
+                ctx: &mut Context,
+            ) -> Option<JsValue> {
+                match info.leaf_fast_path {
+                    LeafFastPath::None => None,
+                    LeafFastPath::ReturnBool(b) => Some(JsValue::new(b)),
+                    LeafFastPath::ReturnNull => Some(JsValue::null()),
+                    LeafFastPath::ReturnUndefined => Some(JsValue::undefined()),
+                    LeafFastPath::ReturnI32(n) => Some(JsValue::new(n)),
+                    LeafFastPath::ReturnThisProp(ic_idx) => {
+                        let prop_ic = unsafe { &(*info.code_block).ic[ic_idx as usize] };
+                        let obj_ref = unsafe { ctx.vm.stack.stack.get_unchecked(obj_idx) }
+                            .as_object_borrowed()?;
+                        let borrowed = obj_ref.borrow();
+                        let (slot, val) =
+                            prop_ic.get_value_with_table(&borrowed, &ctx.vm.megamorphic_cache)?;
+                        if !slot.attributes.has_get() || !val.is_object() {
+                            Some(val)
+                        } else {
+                            None
+                        }
+                    }
+                    LeafFastPath::ReturnThisPropLength(ic_idx) => {
+                        let prop_ic = unsafe { &(*info.code_block).ic[ic_idx as usize] };
+                        let obj_ref = unsafe { ctx.vm.stack.stack.get_unchecked(obj_idx) }
+                            .as_object_borrowed()?;
+                        let borrowed = obj_ref.borrow();
+                        let (slot, val) =
+                            prop_ic.get_value_with_table(&borrowed, &ctx.vm.megamorphic_cache)?;
+                        drop(borrowed);
+                        drop(obj_ref);
+                        if slot.attributes.has_get() {
+                            return None;
+                        }
+                        let arr = val.as_object_borrowed()?;
+                        if arr.is_array() {
+                            Some(arr.borrow().properties().storage[0].clone())
+                        } else {
+                            None
+                        }
+                    }
+                    LeafFastPath::ReturnThisPropAt(ic_idx) => {
+                        let idx =
+                            unsafe { ctx.vm.stack.stack.get_unchecked(arg0_idx?) }.as_i32()?;
+                        if idx < 0 {
+                            return None;
+                        }
+                        let prop_ic = unsafe { &(*info.code_block).ic[ic_idx as usize] };
+                        let obj_ref = unsafe { ctx.vm.stack.stack.get_unchecked(obj_idx) }
+                            .as_object_borrowed()?;
+                        let borrowed = obj_ref.borrow();
+                        let (slot, val) =
+                            prop_ic.get_value_with_table(&borrowed, &ctx.vm.megamorphic_cache)?;
+                        drop(borrowed);
+                        drop(obj_ref);
+                        if slot.attributes.has_get() {
+                            return None;
+                        }
+                        let arr = val.as_object_borrowed()?;
+                        if arr.is_array() {
+                            arr.borrow().properties().get_dense_property(idx as u32)
+                        } else {
+                            None
+                        }
+                    }
+                    LeafFastPath::SetThisPropBool(ic_idx, val_b) => {
+                        let prop_ic = unsafe { &(*info.code_block).ic[ic_idx as usize] };
+                        let obj_ref = unsafe { ctx.vm.stack.stack.get_unchecked(obj_idx) }
+                            .as_object_borrowed()?;
+                        let borrowed = obj_ref.borrow();
+                        let slot = prop_ic
+                            .get_with_table::<true>(borrowed.shape(), &ctx.vm.megamorphic_cache)?;
+                        if slot.attributes.is_accessor_descriptor()
+                            || slot.attributes.contains(SlotAttributes::PROTOTYPE)
+                        {
+                            return None;
+                        }
+                        let slot_idx = slot.index as usize;
+                        drop(borrowed);
+                        obj_ref.borrow_mut().properties_mut().storage[slot_idx] =
+                            JsValue::new(val_b);
+                        Some(JsValue::undefined())
+                    }
+                    LeafFastPath::ThisPropArrayPush(prop_ic_idx, push_ic_idx) => {
+                        let a0_idx = arg0_idx?;
+                        let prop_ic = unsafe { &(*info.code_block).ic[prop_ic_idx as usize] };
+                        let push_ic = unsafe { &(*info.code_block).ic[push_ic_idx as usize] };
+                        let arr_val = {
+                            let obj_ref = unsafe { ctx.vm.stack.stack.get_unchecked(obj_idx) }
+                                .as_object_borrowed()?;
+                            let borrowed = obj_ref.borrow();
+                            let (slot, val) = prop_ic
+                                .get_value_with_table(&borrowed, &ctx.vm.megamorphic_cache)?;
+                            if slot.attributes.has_get() {
+                                return None;
+                            }
+                            val
+                        };
+                        let arr_obj = arr_val.as_object_borrowed()?;
+                        if !arr_obj.is_array() {
+                            return None;
+                        }
+                        let default_array_shape = ctx
+                            .vm
+                            .frame()
+                            .realm
+                            .intrinsics()
+                            .templates()
+                            .array()
+                            .shape()
+                            .to_addr_usize();
+                        let native_call: fn(
+                            &JsObject,
+                            usize,
+                            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+                        ) -> JsResult<
+                            crate::object::internal_methods::CallValue,
+                        > = crate::native_function::native_function_call;
+                        let array_push: crate::native_function::NativeFunctionPointer =
+                            crate::builtins::Array::push;
+                        let mut arr_b = arr_obj.borrow_mut();
+                        if !arr_b.extensible || arr_b.shape().to_addr_usize() != default_array_shape
+                        {
+                            return None;
+                        }
+                        let is_array_push = push_ic
+                            .with_value_ref(&arr_b, |slot, mv| {
+                                if slot.attributes.has_get() {
+                                    return false;
+                                }
+                                let Some(fo) = mv.as_object_borrowed() else {
+                                    return false;
+                                };
+                                if !std::ptr::fn_addr_eq(fo.vtable().__call__, native_call) {
+                                    return false;
+                                }
+                                let Some(nf) = fo
+                                    .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                                else {
+                                    return false;
+                                };
+                                nf.constructor.is_none()
+                                    && nf
+                                        .f
+                                        .as_fn_ptr()
+                                        .is_some_and(|p| std::ptr::fn_addr_eq(p, array_push))
+                            })
+                            .unwrap_or(false);
+                        if !is_array_push
+                            || !crate::builtins::Array::array_proto_chain_has_no_indices(ctx)
+                        {
+                            return None;
+                        }
+                        let arg_val = unsafe { ctx.vm.stack.stack.get_unchecked(a0_idx) };
+                        let props = arr_b.properties_mut();
+                        let cur_len = props.storage[0]
+                            .as_i32()
+                            .and_then(|n| u32::try_from(n).ok())?;
+                        if props.indexed_properties.dense_len() == Some(cur_len as usize)
+                            && let Some(new_len) = cur_len.checked_add(1)
+                            && props.indexed_properties.push_dense(arg_val)
+                        {
+                            props.storage[0] = new_len.into();
+                            return Some(JsValue::undefined());
+                        }
+                        None
+                    }
+                }
+            }
 
-            if let ControlFlow::Break(value) = flow {
-                return value;
+            #[inline]
+            fn push_call_frame_slots(
+                stack: &mut Vec<JsValue>,
+                this_val: JsValue,
+                func_val: JsValue,
+                args: &mut [JsValue],
+                info: FastOrdinaryInfo,
+            ) -> (usize, usize, usize) {
+                let base = stack.len();
+                let arg_len = args.len();
+                let reg_count = info.reg_count as usize;
+                let new_rp = base + 2 + arg_len;
+                let total = 2 + arg_len + reg_count;
+                stack.reserve(total);
+                let ptr = unsafe { stack.as_mut_ptr().add(base) };
+                let param_count = info.simple_param_count as usize;
+                unsafe {
+                    std::ptr::write(ptr, this_val);
+                    std::ptr::write(ptr.add(1), func_val);
+                    if param_count > 0 {
+                        for i in 0..arg_len {
+                            std::ptr::write(ptr.add(2 + i), JsValue::undefined());
+                        }
+                        let reg_ptr = ptr.add(2 + arg_len);
+                        for i in 0..reg_count {
+                            std::ptr::write(reg_ptr.add(i), JsValue::undefined());
+                        }
+                        let n = arg_len.min(param_count);
+                        for i in 0..n {
+                            let r = info.simple_param_regs[i] as usize;
+                            std::ptr::write(reg_ptr.add(r), std::mem::take(&mut args[i]));
+                        }
+                        stack.set_len(base + total);
+                        (base, new_rp, param_count * 9)
+                    } else {
+                        for (i, arg) in args.iter_mut().enumerate() {
+                            std::ptr::write(ptr.add(2 + i), std::mem::take(arg));
+                        }
+                        let reg_ptr = ptr.add(2 + arg_len);
+                        for i in 0..reg_count {
+                            std::ptr::write(reg_ptr.add(i), JsValue::undefined());
+                        }
+                        stack.set_len(base + total);
+                        (base, new_rp, 0)
+                    }
+                }
+            }
+
+            #[inline]
+            fn fast_set_prop_by_name(
+                stack: &[JsValue],
+                obj_idx: usize,
+                val_idx: usize,
+                ic: &InlineCache,
+                mega: &inline_cache::MegamorphicCache,
+            ) -> bool {
+                let obj_val = unsafe { stack.get_unchecked(obj_idx) };
+                let Some(obj_ref) = obj_val.as_object_borrowed() else {
+                    return false;
+                };
+                let borrowed = obj_ref.borrow();
+                if let Some(slot) = ic.get_with_table::<true>(borrowed.shape(), mega) {
+                    if !slot.attributes.is_accessor_descriptor() {
+                        let val = unsafe { stack.get_unchecked(val_idx).clone() };
+                        let slot_idx = slot.index as usize;
+                        if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                            borrowed.shape().with_prototype(|prototype| {
+                                let mut prototype =
+                                    prototype.expect("prototype should have value").borrow_mut();
+                                prototype.properties_mut().storage[slot_idx] = val;
+                            });
+                        } else {
+                            drop(borrowed);
+                            obj_ref.borrow_mut().properties_mut().storage[slot_idx] = val;
+                        }
+                        return true;
+                    }
+                } else if borrowed.extensible
+                    && inline_cache::has_ordinary_set(&obj_ref)
+                    && let Some((to_shape, expected_len)) = ic.get_transition(borrowed.shape())
+                    && borrowed.properties().storage.len() == expected_len
+                {
+                    let val = unsafe { stack.get_unchecked(val_idx).clone() };
+                    drop(borrowed);
+                    let mut obj_mut = obj_ref.borrow_mut();
+                    let props = obj_mut.properties_mut();
+                    props.shape = to_shape;
+                    props.storage.push(val);
+                    return true;
+                }
+                false
+            }
+
+            #[derive(Clone, Copy)]
+            struct FastFrame {
+                fp: u32,
+                rp: u32,
+                arg_count: u32,
+                pc: u32,
+                ret_dst: u32,
+                loop_iteration_count: u64,
+                code_block: *const CodeBlock,
+                flags: CallFrameFlags,
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn materialize_fast_frames(
+                vm: &mut Vm,
+                fast_frames: &mut arrayvec::ArrayVec<FastFrame, 32>,
+                cur: FastFrame,
+            ) {
+                let base_realm = vm.frame().realm.clone();
+                let mut active_runnable = vm.frame().active_runnable.clone();
+                for ff in fast_frames.drain(..).chain(std::iter::once(cur)) {
+                    let (code, script_or_module) = {
+                        let func_obj = vm.stack.stack[ff.fp as usize + 1]
+                            .as_object_borrowed()
+                            .expect("fast frame function slot must hold OrdinaryFunction");
+                        let func = func_obj
+                            .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+                            .expect("fast frame function must be OrdinaryFunction");
+                        (func.code.clone(), func.script_or_module.clone())
+                    };
+                    let mut frame_flags = ff.flags | CallFrameFlags::REGISTERS_ALREADY_PUSHED;
+                    if !frame_flags.contains(CallFrameFlags::THIS_VALUE_CACHED)
+                        && code.this_mode != crate::builtins::function::ThisMode::Lexical
+                        && !code.strict()
+                        && vm.stack.stack[ff.fp as usize].is_null_or_undefined()
+                    {
+                        vm.stack.stack[ff.fp as usize] = base_realm.global_this().clone().into();
+                        frame_flags |= CallFrameFlags::THIS_VALUE_CACHED;
+                    }
+                    let runnable = if script_or_module.is_some() {
+                        active_runnable = script_or_module.clone();
+                        script_or_module
+                    } else {
+                        active_runnable.clone()
+                    };
+                    let mut frame =
+                        CallFrame::new(code, runnable, EnvironmentStack::new(), base_realm.clone())
+                            .with_argument_count(ff.arg_count)
+                            .with_env_fp(0)
+                            .with_flags(frame_flags);
+                    frame.fp = ff.fp;
+                    frame.rp = ff.rp;
+                    frame.pc = ff.pc;
+                    frame.loop_iteration_count = ff.loop_iteration_count;
+                    vm.frames.push(frame);
+                }
+            }
+
+            macro_rules! read_u32 {
+                ($ptr:expr, $off:expr) => {
+                    unsafe { $ptr.add($off).cast::<u32>().read_unaligned() }
+                };
+            }
+
+            macro_rules! peek_ret_dst {
+                ($ptr:expr, $len:expr, $next_pc:expr) => {{
+                    if $next_pc < $len {
+                        let nb = unsafe { *$ptr.add($next_pc) };
+                        if nb == Opcode::PopIntoRegister as u8 && $next_pc + 5 <= $len {
+                            read_u32!($ptr, $next_pc + 1)
+                        } else if nb == Opcode::Pop as u8 {
+                            RET_DISCARD
+                        } else {
+                            RET_TO_STACK
+                        }
+                    } else {
+                        RET_TO_STACK
+                    }
+                }};
+            }
+
+            let mut safepoint_ticks: u32 = 0;
+            let mut fast_frames: arrayvec::ArrayVec<FastFrame, 32> = arrayvec::ArrayVec::new();
+
+            'reload_frame: loop {
+                let (
+                    mut fp,
+                    mut rp,
+                    mut arg_count,
+                    mut pc,
+                    mut loop_iter,
+                    mut flags,
+                    mut code_block_ptr,
+                    mut bytes_ptr,
+                    mut bytes_len,
+                ) = {
+                    let frame = self.vm.frame();
+                    let cb_ptr: *const CodeBlock = &*frame.code_block;
+                    let bytes = &frame.code_block.bytecode.bytes;
+                    (
+                        frame.fp as usize,
+                        frame.rp as usize,
+                        frame.argument_count as usize,
+                        frame.pc as usize,
+                        frame.loop_iteration_count,
+                        frame.flags,
+                        cb_ptr,
+                        bytes.as_ptr(),
+                        bytes.len(),
+                    )
+                };
+                let mut cur_is_fast = false;
+                let mut ret_dst: u32 = RET_TO_STACK;
+
+                macro_rules! safepoint {
+                    ($ticks:expr) => {{
+                        $ticks = $ticks.wrapping_add(1);
+                        if ($ticks & 0xFF) == 0 {
+                            boa_gc::maybe_collect();
+                            if let Some(hook) = &self.interrupt_hook
+                                && hook()
+                            {
+                                if cur_is_fast {
+                                    materialize_fast_frames(
+                                        &mut self.vm,
+                                        &mut fast_frames,
+                                        FastFrame {
+                                            fp: fp as u32,
+                                            rp: rp as u32,
+                                            arg_count: arg_count as u32,
+                                            pc: pc as u32,
+                                            ret_dst,
+                                            loop_iteration_count: loop_iter,
+                                            code_block: code_block_ptr,
+                                            flags,
+                                        },
+                                    );
+                                }
+                                return CompletionRecord::Throw(
+                                    crate::error::EngineError::RuntimeLimit(
+                                        RuntimeLimitError::TimeBudget,
+                                    )
+                                    .into(),
+                                );
+                            }
+                        }
+                    }};
+                }
+
+                loop {
+                    if pc >= bytes_len {
+                        if cur_is_fast {
+                            materialize_fast_frames(
+                                &mut self.vm,
+                                &mut fast_frames,
+                                FastFrame {
+                                    fp: fp as u32,
+                                    rp: rp as u32,
+                                    arg_count: arg_count as u32,
+                                    pc: pc as u32,
+                                    ret_dst,
+                                    loop_iteration_count: loop_iter,
+                                    code_block: code_block_ptr,
+                                    flags,
+                                },
+                            );
+                        }
+                        return CompletionRecord::Throw(JsError::from_native(
+                            JsNativeError::error(),
+                        ));
+                    }
+
+                    // SAFETY: `pc < bytes_len` and `code_block.bytecode.bytes` stays alive
+                    // behind `Gc<CodeBlock>` (rooted either in `vm.frames` or `stack[fp + 1]`).
+                    let byte = unsafe { *bytes_ptr.add(pc) };
+
+                    match Opcode::decode(byte) {
+                        Opcode::Move => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let src = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let val = unsafe { stack.get_unchecked(rp + src).clone() };
+                            unsafe { *stack.get_unchecked_mut(rp + dst) = val };
+                            pc += 9;
+                            continue;
+                        }
+                        Opcode::StoreZero => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(0i32),
+                                );
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::StoreOne => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(1i32),
+                                );
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::StoreInt8 => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val =
+                                unsafe { bytes_ptr.add(pc + 5).cast::<i8>().read_unaligned() };
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(i32::from(val)),
+                                );
+                            }
+                            pc += 6;
+                            continue;
+                        }
+                        Opcode::StoreInt16 => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val =
+                                unsafe { bytes_ptr.add(pc + 5).cast::<i16>().read_unaligned() };
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(i32::from(val)),
+                                );
+                            }
+                            pc += 7;
+                            continue;
+                        }
+                        Opcode::StoreInt32 => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val =
+                                unsafe { bytes_ptr.add(pc + 5).cast::<i32>().read_unaligned() };
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(val),
+                                );
+                            }
+                            pc += 9;
+                            continue;
+                        }
+                        Opcode::StoreDouble => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val =
+                                unsafe { bytes_ptr.add(pc + 5).cast::<f64>().read_unaligned() };
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(val),
+                                );
+                            }
+                            pc += 13;
+                            continue;
+                        }
+                        Opcode::StoreFloat => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val =
+                                unsafe { bytes_ptr.add(pc + 5).cast::<f32>().read_unaligned() };
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(val),
+                                );
+                            }
+                            pc += 9;
+                            continue;
+                        }
+                        Opcode::StoreNull => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::null(),
+                                );
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::StoreTrue => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(true),
+                                );
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::StoreFalse => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(false),
+                                );
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::StoreUndefined => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            unsafe {
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::undefined(),
+                                );
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::StoreNewArray => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let arr = self
+                                .vm
+                                .frame()
+                                .realm
+                                .intrinsics()
+                                .templates()
+                                .array()
+                                .create(crate::builtins::Array, Vec::from([JsValue::new(0)]));
+                            unsafe {
+                                *self.vm.stack.stack.get_unchecked_mut(rp + dst) = arr.into();
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::StoreEmptyObject => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let obj = self
+                                .vm
+                                .frame()
+                                .realm
+                                .intrinsics()
+                                .templates()
+                                .ordinary_object()
+                                .create(crate::builtins::OrdinaryObject, Vec::default());
+                            unsafe {
+                                *self.vm.stack.stack.get_unchecked_mut(rp + dst) = obj.into();
+                            }
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::StoreLiteral => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let constant = unsafe { &(&(*code_block_ptr).constants)[idx] };
+                            let value: JsValue = match constant {
+                                Constant::BigInt(v) => v.clone().into(),
+                                Constant::String(v) => v.clone().into(),
+                                _ => unreachable!("constant should be a string or bigint"),
+                            };
+                            unsafe { *self.vm.stack.stack.get_unchecked_mut(rp + dst) = value };
+                            pc += 9;
+                            continue;
+                        }
+                        Opcode::SetAccumulator => {
+                            let src = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val =
+                                unsafe { self.vm.stack.stack.get_unchecked(rp + src).clone() };
+                            self.vm.return_value = val;
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::GetArgument => {
+                            let idx = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let dst = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let val = if idx < arg_count {
+                                unsafe { stack.get_unchecked(fp + 2 + idx).clone() }
+                            } else {
+                                JsValue::undefined()
+                            };
+                            unsafe { *stack.get_unchecked_mut(rp + dst) = val };
+                            pc += 9;
+                            continue;
+                        }
+                        Opcode::This => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            if flags.contains(CallFrameFlags::THIS_VALUE_CACHED) {
+                                let stack = &mut self.vm.stack.stack;
+                                let val = unsafe { stack.get_unchecked(fp).clone() };
+                                unsafe { *stack.get_unchecked_mut(rp + dst) = val };
+                                pc += 5;
+                                continue;
+                            } else if cur_is_fast
+                                && unsafe {
+                                    (*code_block_ptr).this_mode
+                                        != crate::builtins::function::ThisMode::Lexical
+                                }
+                            {
+                                let g: JsValue = self.vm.frame().realm.global_this().clone().into();
+                                let stack = &mut self.vm.stack.stack;
+                                unsafe {
+                                    *stack.get_unchecked_mut(fp) = g.clone();
+                                    *stack.get_unchecked_mut(rp + dst) = g;
+                                }
+                                flags |= CallFrameFlags::THIS_VALUE_CACHED;
+                                pc += 5;
+                                continue;
+                            }
+                        }
+                        Opcode::PushFromRegister => {
+                            let src = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val =
+                                unsafe { self.vm.stack.stack.get_unchecked(rp + src).clone() };
+                            self.vm.stack.stack.push(val);
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::PopIntoRegister => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val = self.vm.stack.pop();
+                            unsafe { *self.vm.stack.stack.get_unchecked_mut(rp + dst) = val };
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::Pop => {
+                            self.vm.stack.pop();
+                            pc += 1;
+                            continue;
+                        }
+                        Opcode::Add => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.add_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::Sub => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.sub_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::Mul => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.mul_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::Div => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.div_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::Mod => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.rem_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::BitAnd => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.bitand_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::BitOr => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.bitor_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::BitXor => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.bitxor_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::ShiftLeft => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.shl_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::ShiftRight => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.shr_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::UnsignedShiftRight => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.ushr_fast(rhs) {
+                                unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::BitNot => {
+                            let r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            if let Some(i) = unsafe { stack.get_unchecked(rp + r).as_int32_fast() }
+                            {
+                                unsafe {
+                                    write_reg_cold(
+                                        stack.as_mut_ptr().add(rp + r),
+                                        JsValue::new(!i),
+                                    );
+                                }
+                                pc += 5;
+                                continue;
+                            }
+                        }
+                        Opcode::ToInt32 => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let src = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            if let Some(i) =
+                                unsafe { stack.get_unchecked(rp + src).as_int32_fast() }
+                            {
+                                unsafe {
+                                    write_reg_cold(
+                                        stack.as_mut_ptr().add(rp + dst),
+                                        JsValue::new(i),
+                                    );
+                                }
+                                pc += 9;
+                                continue;
+                            }
+                        }
+                        Opcode::Neg => {
+                            let r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let val = unsafe { stack.get_unchecked(rp + r) };
+                            if let Some(i) = val.as_i32() {
+                                let res = if i != 0 && i != i32::MIN {
+                                    JsValue::new(-i)
+                                } else {
+                                    JsValue::new(-f64::from(i))
+                                };
+                                unsafe { *stack.get_unchecked_mut(rp + r) = res };
+                                pc += 5;
+                                continue;
+                            }
+                            if let Some(f) = val.as_number() {
+                                unsafe { *stack.get_unchecked_mut(rp + r) = JsValue::new(-f) };
+                                pc += 5;
+                                continue;
+                            }
+                        }
+                        Opcode::Pos => {
+                            let r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            if unsafe { self.vm.stack.stack.get_unchecked(rp + r).is_number() } {
+                                pc += 5;
+                                continue;
+                            }
+                        }
+                        Opcode::LogicalNot => {
+                            let r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let bval = unsafe { !stack.get_unchecked(rp + r).to_boolean() };
+                            unsafe { *stack.get_unchecked_mut(rp + r) = JsValue::new(bval) };
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::Inc => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let src = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            if let Some(n) = unsafe { stack.get_unchecked(rp + src).as_i32() }
+                                && n < i32::MAX
+                            {
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = JsValue::new(n + 1);
+                                }
+                                pc += 9;
+                                continue;
+                            }
+                        }
+                        Opcode::Dec => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let src = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            if let Some(n) = unsafe { stack.get_unchecked(rp + src).as_i32() }
+                                && n > i32::MIN
+                            {
+                                unsafe {
+                                    *stack.get_unchecked_mut(rp + dst) = JsValue::new(n - 1);
+                                }
+                                pc += 9;
+                                continue;
+                            }
+                        }
+                        Opcode::LessThan => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.lt_fast(rhs) {
+                                unsafe { *stack.get_unchecked_mut(rp + dst) = JsValue::new(res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::LessThanOrEq => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.le_fast(rhs) {
+                                unsafe { *stack.get_unchecked_mut(rp + dst) = JsValue::new(res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::GreaterThan => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.gt_fast(rhs) {
+                                unsafe { *stack.get_unchecked_mut(rp + dst) = JsValue::new(res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::GreaterThanOrEq => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.ge_fast(rhs) {
+                                unsafe { *stack.get_unchecked_mut(rp + dst) = JsValue::new(res) };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::Eq => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.equals_fast(rhs) {
+                                unsafe { *stack.get_unchecked_mut(rp + dst) = res };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::NotEq => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let (lhs, rhs) = unsafe {
+                                (
+                                    stack.get_unchecked(rp + lhs_r),
+                                    stack.get_unchecked(rp + rhs_r),
+                                )
+                            };
+                            if let Some(res) = lhs.not_equals_fast(rhs) {
+                                unsafe { *stack.get_unchecked_mut(rp + dst) = res };
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::StrictEq => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let eq = unsafe {
+                                stack
+                                    .get_unchecked(rp + lhs_r)
+                                    .strict_equals(stack.get_unchecked(rp + rhs_r))
+                            };
+                            unsafe { *stack.get_unchecked_mut(rp + dst) = JsValue::new(eq) };
+                            pc += 13;
+                            continue;
+                        }
+                        Opcode::StrictNotEq => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            let ne = !unsafe {
+                                stack
+                                    .get_unchecked(rp + lhs_r)
+                                    .strict_equals(stack.get_unchecked(rp + rhs_r))
+                            };
+                            unsafe { *stack.get_unchecked_mut(rp + dst) = JsValue::new(ne) };
+                            pc += 13;
+                            continue;
+                        }
+                        Opcode::LogicalAnd => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            if unsafe {
+                                !self.vm.stack.stack.get_unchecked(rp + val_r).to_boolean()
+                            } {
+                                pc = target;
+                            } else {
+                                pc += 9;
+                            }
+                            continue;
+                        }
+                        Opcode::LogicalOr => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            if unsafe { self.vm.stack.stack.get_unchecked(rp + val_r).to_boolean() }
+                            {
+                                pc = target;
+                            } else {
+                                pc += 9;
+                            }
+                            continue;
+                        }
+                        Opcode::Coalesce => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            if unsafe {
+                                !self
+                                    .vm
+                                    .stack
+                                    .stack
+                                    .get_unchecked(rp + val_r)
+                                    .is_null_or_undefined()
+                            } {
+                                pc = target;
+                            } else {
+                                pc += 9;
+                            }
+                            continue;
+                        }
+                        Opcode::Jump => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            if target <= pc {
+                                safepoint!(safepoint_ticks);
+                            }
+                            pc = target;
+                            continue;
+                        }
+                        Opcode::JumpIfTrue => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            if unsafe { self.vm.stack.stack.get_unchecked(rp + val_r).to_boolean() }
+                            {
+                                if target <= pc {
+                                    safepoint!(safepoint_ticks);
+                                }
+                                pc = target;
+                            } else {
+                                pc += 9;
+                            }
+                            continue;
+                        }
+                        Opcode::JumpIfFalse => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            if unsafe {
+                                !self.vm.stack.stack.get_unchecked(rp + val_r).to_boolean()
+                            } {
+                                if target <= pc {
+                                    safepoint!(safepoint_ticks);
+                                }
+                                pc = target;
+                            } else {
+                                pc += 9;
+                            }
+                            continue;
+                        }
+                        Opcode::JumpIfNotUndefined => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            if unsafe {
+                                !self.vm.stack.stack.get_unchecked(rp + val_r).is_undefined()
+                            } {
+                                if target <= pc {
+                                    safepoint!(safepoint_ticks);
+                                }
+                                pc = target;
+                            } else {
+                                pc += 9;
+                            }
+                            continue;
+                        }
+                        Opcode::JumpIfNullOrUndefined => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            if unsafe {
+                                self.vm
+                                    .stack
+                                    .stack
+                                    .get_unchecked(rp + val_r)
+                                    .is_null_or_undefined()
+                            } {
+                                if target <= pc {
+                                    safepoint!(safepoint_ticks);
+                                }
+                                pc = target;
+                            } else {
+                                pc += 9;
+                            }
+                            continue;
+                        }
+                        Opcode::JumpIfNotLessThan => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &self.vm.stack.stack;
+                            if let Some(res) = unsafe {
+                                stack
+                                    .get_unchecked(rp + lhs_r)
+                                    .lt_fast(stack.get_unchecked(rp + rhs_r))
+                            } {
+                                if !res {
+                                    if target <= pc {
+                                        safepoint!(safepoint_ticks);
+                                    }
+                                    pc = target;
+                                } else {
+                                    pc += 13;
+                                }
+                                continue;
+                            }
+                        }
+                        Opcode::JumpIfNotLessThanOrEqual => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &self.vm.stack.stack;
+                            if let Some(res) = unsafe {
+                                stack
+                                    .get_unchecked(rp + lhs_r)
+                                    .le_fast(stack.get_unchecked(rp + rhs_r))
+                            } {
+                                if !res {
+                                    if target <= pc {
+                                        safepoint!(safepoint_ticks);
+                                    }
+                                    pc = target;
+                                } else {
+                                    pc += 13;
+                                }
+                                continue;
+                            }
+                        }
+                        Opcode::JumpIfNotGreaterThan => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &self.vm.stack.stack;
+                            if let Some(res) = unsafe {
+                                stack
+                                    .get_unchecked(rp + lhs_r)
+                                    .gt_fast(stack.get_unchecked(rp + rhs_r))
+                            } {
+                                if !res {
+                                    if target <= pc {
+                                        safepoint!(safepoint_ticks);
+                                    }
+                                    pc = target;
+                                } else {
+                                    pc += 13;
+                                }
+                                continue;
+                            }
+                        }
+                        Opcode::JumpIfNotGreaterThanOrEqual => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &self.vm.stack.stack;
+                            if let Some(res) = unsafe {
+                                stack
+                                    .get_unchecked(rp + lhs_r)
+                                    .ge_fast(stack.get_unchecked(rp + rhs_r))
+                            } {
+                                if !res {
+                                    if target <= pc {
+                                        safepoint!(safepoint_ticks);
+                                    }
+                                    pc = target;
+                                } else {
+                                    pc += 13;
+                                }
+                                continue;
+                            }
+                        }
+                        Opcode::JumpIfNotEqual => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &self.vm.stack.stack;
+                            if unsafe {
+                                stack.get_unchecked(rp + lhs_r) != stack.get_unchecked(rp + rhs_r)
+                            } {
+                                if target <= pc {
+                                    safepoint!(safepoint_ticks);
+                                }
+                                pc = target;
+                            } else {
+                                pc += 13;
+                            }
+                            continue;
+                        }
+                        Opcode::IncrementLoopIteration => {
+                            let max = self.vm.runtime_limits.loop_iteration_limit();
+                            if loop_iter <= max {
+                                loop_iter = loop_iter.wrapping_add(1);
+                                pc += 1;
+                                continue;
+                            }
+                        }
+                        Opcode::LoopIncJumpIfLessThan => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let c_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let l_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let max = self.vm.runtime_limits.loop_iteration_limit();
+                            if loop_iter <= max {
+                                let stack = &mut self.vm.stack.stack;
+                                let (c_i32, l_i32) = unsafe {
+                                    (
+                                        stack.get_unchecked(rp + c_r).as_i32(),
+                                        stack.get_unchecked(rp + l_r).as_i32(),
+                                    )
+                                };
+                                if let (Some(c), Some(l)) = (c_i32, l_i32)
+                                    && c < i32::MAX
+                                {
+                                    loop_iter = loop_iter.wrapping_add(1);
+                                    let next = c + 1;
+                                    unsafe {
+                                        *stack.get_unchecked_mut(rp + c_r) = JsValue::new(next);
+                                    }
+                                    if next < l {
+                                        safepoint!(safepoint_ticks);
+                                        pc = target;
+                                    } else {
+                                        pc += 13;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::LoopIncJumpIfLessThanOrEqual => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let c_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let l_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let max = self.vm.runtime_limits.loop_iteration_limit();
+                            if loop_iter <= max {
+                                let stack = &mut self.vm.stack.stack;
+                                let (c_i32, l_i32) = unsafe {
+                                    (
+                                        stack.get_unchecked(rp + c_r).as_i32(),
+                                        stack.get_unchecked(rp + l_r).as_i32(),
+                                    )
+                                };
+                                if let (Some(c), Some(l)) = (c_i32, l_i32)
+                                    && c < i32::MAX
+                                {
+                                    loop_iter = loop_iter.wrapping_add(1);
+                                    let next = c + 1;
+                                    unsafe {
+                                        *stack.get_unchecked_mut(rp + c_r) = JsValue::new(next);
+                                    }
+                                    if next <= l {
+                                        safepoint!(safepoint_ticks);
+                                        pc = target;
+                                    } else {
+                                        pc += 13;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::LoopDecJumpIfGreaterThan => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let c_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let l_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let max = self.vm.runtime_limits.loop_iteration_limit();
+                            if loop_iter <= max {
+                                let stack = &mut self.vm.stack.stack;
+                                let (c_i32, l_i32) = unsafe {
+                                    (
+                                        stack.get_unchecked(rp + c_r).as_i32(),
+                                        stack.get_unchecked(rp + l_r).as_i32(),
+                                    )
+                                };
+                                if let (Some(c), Some(l)) = (c_i32, l_i32)
+                                    && c > i32::MIN
+                                {
+                                    loop_iter = loop_iter.wrapping_add(1);
+                                    let next = c - 1;
+                                    unsafe {
+                                        *stack.get_unchecked_mut(rp + c_r) = JsValue::new(next);
+                                    }
+                                    if next > l {
+                                        safepoint!(safepoint_ticks);
+                                        pc = target;
+                                    } else {
+                                        pc += 13;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::LoopDecJumpIfGreaterThanOrEqual => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let c_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let l_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let max = self.vm.runtime_limits.loop_iteration_limit();
+                            if loop_iter <= max {
+                                let stack = &mut self.vm.stack.stack;
+                                let (c_i32, l_i32) = unsafe {
+                                    (
+                                        stack.get_unchecked(rp + c_r).as_i32(),
+                                        stack.get_unchecked(rp + l_r).as_i32(),
+                                    )
+                                };
+                                if let (Some(c), Some(l)) = (c_i32, l_i32)
+                                    && c > i32::MIN
+                                {
+                                    loop_iter = loop_iter.wrapping_add(1);
+                                    let next = c - 1;
+                                    unsafe {
+                                        *stack.get_unchecked_mut(rp + c_r) = JsValue::new(next);
+                                    }
+                                    if next >= l {
+                                        safepoint!(safepoint_ticks);
+                                        pc = target;
+                                    } else {
+                                        pc += 13;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::GetPropertyByName => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let obj_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let ic_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let obj_val = unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
+                            if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                                let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                let borrowed = obj_ref.borrow();
+                                if let Some((slot, result)) =
+                                    ic.get_value_with_table(&borrowed, &self.vm.megamorphic_cache)
+                                    && (!slot.attributes.has_get() || !result.is_object())
+                                {
+                                    drop(borrowed);
+                                    drop(obj_ref);
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = result;
+                                    }
+                                    pc += 13;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::GetThisPropertyByName => {
+                            if flags.contains(CallFrameFlags::THIS_VALUE_CACHED) {
+                                let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                                let ic_idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                                let obj_val = unsafe { self.vm.stack.stack.get_unchecked(fp) };
+                                if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                                    let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                    let borrowed = obj_ref.borrow();
+                                    if let Some((slot, result)) = ic
+                                        .get_value_with_table(&borrowed, &self.vm.megamorphic_cache)
+                                        && (!slot.attributes.has_get() || !result.is_object())
+                                    {
+                                        drop(borrowed);
+                                        drop(obj_ref);
+                                        unsafe {
+                                            *self.vm.stack.stack.get_unchecked_mut(rp + dst) =
+                                                result;
+                                        }
+                                        pc += 9;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::SetThisPropertyByName => {
+                            if flags.contains(CallFrameFlags::THIS_VALUE_CACHED) {
+                                let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                                let ic_idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                                let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                if fast_set_prop_by_name(
+                                    &self.vm.stack.stack,
+                                    fp,
+                                    rp + val_r,
+                                    ic,
+                                    &self.vm.megamorphic_cache,
+                                ) {
+                                    pc += 9;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::PushThisMethodByName => {
+                            if flags.contains(CallFrameFlags::THIS_VALUE_CACHED) {
+                                let ic_idx = read_u32!(bytes_ptr, pc + 1) as usize;
+                                let obj_val = unsafe { self.vm.stack.stack.get_unchecked(fp) };
+                                if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                                    let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                    let borrowed = obj_ref.borrow();
+                                    if let Some((slot, result)) = ic
+                                        .get_value_with_table(&borrowed, &self.vm.megamorphic_cache)
+                                        && (!slot.attributes.has_get() || !result.is_object())
+                                    {
+                                        let fused_info: Option<(usize, usize, usize, usize)> =
+                                            if pc + 10 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 5) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 6) == 0
+                                            {
+                                                Some((0, 0, 0, pc + 10))
+                                            } else if pc + 15 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 5) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 10) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 11) == 1
+                                            {
+                                                Some((
+                                                    1,
+                                                    read_u32!(bytes_ptr, pc + 6) as usize,
+                                                    0,
+                                                    pc + 15,
+                                                ))
+                                            } else if pc + 20 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 5) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 10) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 15) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 16) == 2
+                                            {
+                                                Some((
+                                                    2,
+                                                    read_u32!(bytes_ptr, pc + 6) as usize,
+                                                    read_u32!(bytes_ptr, pc + 11) as usize,
+                                                    pc + 20,
+                                                ))
+                                            } else {
+                                                None
+                                            };
+
+                                        if let Some((argc, a0_r, a1_r, next_pc)) = fused_info {
+                                            let caller_realm_addr =
+                                                self.vm.frame().realm.addr() as usize;
+                                            if let Some(info) =
+                                                extract_fast_ordinary(&result, caller_realm_addr)
+                                            {
+                                                drop(borrowed);
+                                                drop(obj_ref);
+                                                if info.leaf_fast_path != LeafFastPath::None {
+                                                    let a0_opt = (argc >= 1).then_some(rp + a0_r);
+                                                    if let Some(leaf_res) =
+                                                        try_exec_leaf_method(info, fp, a0_opt, self)
+                                                    {
+                                                        let rd = peek_ret_dst!(
+                                                            bytes_ptr, bytes_len, next_pc
+                                                        );
+                                                        if rd < RET_DISCARD {
+                                                            unsafe {
+                                                                *self
+                                                                    .vm
+                                                                    .stack
+                                                                    .stack
+                                                                    .get_unchecked_mut(
+                                                                        rp + rd as usize,
+                                                                    ) = leaf_res;
+                                                            }
+                                                            pc = next_pc + 5;
+                                                        } else if rd == RET_DISCARD {
+                                                            pc = next_pc + 1;
+                                                        } else {
+                                                            self.vm.stack.stack.push(leaf_res);
+                                                            pc = next_pc;
+                                                        }
+                                                        continue;
+                                                    }
+                                                }
+                                                safepoint!(safepoint_ticks);
+                                                let depth = (self.vm.frames.len() - 1)
+                                                    + fast_frames.len()
+                                                    + usize::from(cur_is_fast)
+                                                    + self.vm.host_call_depth;
+                                                let stack_len = self.vm.stack.stack.len();
+                                                if depth < self.vm.runtime_limits.recursion_limit()
+                                                    && stack_len
+                                                        + 2
+                                                        + argc
+                                                        + info.reg_count as usize
+                                                        <= self.vm.runtime_limits.stack_size_limit()
+                                                    && (!cur_is_fast || !fast_frames.is_full())
+                                                {
+                                                    let callee_ret_dst = peek_ret_dst!(
+                                                        bytes_ptr, bytes_len, next_pc
+                                                    );
+                                                    let new_flags = if info.is_lexical {
+                                                        CallFrameFlags::empty()
+                                                    } else {
+                                                        CallFrameFlags::THIS_VALUE_CACHED
+                                                    };
+                                                    let this_val = unsafe {
+                                                        self.vm
+                                                            .stack
+                                                            .stack
+                                                            .get_unchecked(fp)
+                                                            .clone()
+                                                    };
+                                                    let (new_fp, new_rp, entry_pc) = match argc {
+                                                        0 => push_call_frame_slots(
+                                                            &mut self.vm.stack.stack,
+                                                            this_val,
+                                                            result,
+                                                            &mut [],
+                                                            info,
+                                                        ),
+                                                        1 => {
+                                                            let mut args = [unsafe {
+                                                                self.vm
+                                                                    .stack
+                                                                    .stack
+                                                                    .get_unchecked(rp + a0_r)
+                                                                    .clone()
+                                                            }];
+                                                            push_call_frame_slots(
+                                                                &mut self.vm.stack.stack,
+                                                                this_val,
+                                                                result,
+                                                                &mut args,
+                                                                info,
+                                                            )
+                                                        }
+                                                        _ => {
+                                                            let mut args = [
+                                                                unsafe {
+                                                                    self.vm
+                                                                        .stack
+                                                                        .stack
+                                                                        .get_unchecked(rp + a0_r)
+                                                                        .clone()
+                                                                },
+                                                                unsafe {
+                                                                    self.vm
+                                                                        .stack
+                                                                        .stack
+                                                                        .get_unchecked(rp + a1_r)
+                                                                        .clone()
+                                                                },
+                                                            ];
+                                                            push_call_frame_slots(
+                                                                &mut self.vm.stack.stack,
+                                                                this_val,
+                                                                result,
+                                                                &mut args,
+                                                                info,
+                                                            )
+                                                        }
+                                                    };
+                                                    if cur_is_fast {
+                                                        unsafe {
+                                                            fast_frames.push_unchecked(FastFrame {
+                                                                fp: fp as u32,
+                                                                rp: rp as u32,
+                                                                arg_count: arg_count as u32,
+                                                                pc: next_pc as u32,
+                                                                ret_dst,
+                                                                loop_iteration_count: loop_iter,
+                                                                code_block: code_block_ptr,
+                                                                flags,
+                                                            });
+                                                        }
+                                                    } else {
+                                                        let caller = unsafe {
+                                                            self.vm
+                                                                .frames
+                                                                .last_mut()
+                                                                .unwrap_unchecked()
+                                                        };
+                                                        caller.pc = next_pc as u32;
+                                                        caller.loop_iteration_count = loop_iter;
+                                                        cur_is_fast = true;
+                                                    }
+                                                    self.vm.return_value = JsValue::undefined();
+                                                    fp = new_fp;
+                                                    rp = new_rp;
+                                                    arg_count = argc;
+                                                    pc = entry_pc;
+                                                    ret_dst = callee_ret_dst;
+                                                    loop_iter = 0;
+                                                    flags = new_flags;
+                                                    code_block_ptr = info.code_block;
+                                                    let bytes = unsafe {
+                                                        &(*info.code_block).bytecode.bytes
+                                                    };
+                                                    bytes_ptr = bytes.as_ptr();
+                                                    bytes_len = bytes.len();
+                                                    continue;
+                                                }
+                                                let this_val = unsafe {
+                                                    self.vm.stack.stack.get_unchecked(fp).clone()
+                                                };
+                                                self.vm.stack.stack.push(this_val);
+                                                self.vm.stack.stack.push(result);
+                                                pc += 5;
+                                                continue;
+                                            }
+                                        }
+                                        drop(borrowed);
+                                        drop(obj_ref);
+                                        let this_val = unsafe {
+                                            self.vm.stack.stack.get_unchecked(fp).clone()
+                                        };
+                                        self.vm.stack.stack.push(this_val);
+                                        self.vm.stack.stack.push(result);
+                                        pc += 5;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::GetLengthProperty => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let obj_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let ic_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let obj_val = unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
+                            if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                                if obj_ref.is_array() {
+                                    let val = obj_ref.borrow().properties().storage[0].clone();
+                                    drop(obj_ref);
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = val;
+                                    }
+                                    pc += 13;
+                                    continue;
+                                }
+                                let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                let borrowed = obj_ref.borrow();
+                                if let Some((slot, result)) =
+                                    ic.get_value_with_table(&borrowed, &self.vm.megamorphic_cache)
+                                    && (!slot.attributes.has_get() || !result.is_object())
+                                {
+                                    drop(borrowed);
+                                    drop(obj_ref);
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = result;
+                                    }
+                                    pc += 13;
+                                    continue;
+                                }
+                            } else if let Some(s) = obj_val.as_string() {
+                                let len = JsValue::new(s.len() as u32);
+                                unsafe {
+                                    *self.vm.stack.stack.get_unchecked_mut(rp + dst) = len;
+                                }
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::SetPropertyByName => {
+                            let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let obj_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let ic_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                            if fast_set_prop_by_name(
+                                &self.vm.stack.stack,
+                                rp + obj_r,
+                                rp + val_r,
+                                ic,
+                                &self.vm.megamorphic_cache,
+                            ) {
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::PushMethodByName => {
+                            let obj_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let ic_idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let obj_val = unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
+                            if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                                let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                let borrowed = obj_ref.borrow();
+                                if let Some((slot, result)) =
+                                    ic.get_value_with_table(&borrowed, &self.vm.megamorphic_cache)
+                                    && (!slot.attributes.has_get() || !result.is_object())
+                                {
+                                    let fused_info: Option<(usize, usize, usize, usize)> = if pc
+                                        + 14
+                                        <= bytes_len
+                                        && unsafe { *bytes_ptr.add(pc + 9) } == Opcode::Call as u8
+                                        && read_u32!(bytes_ptr, pc + 10) == 0
+                                    {
+                                        Some((0, 0, 0, pc + 14))
+                                    } else if pc + 19 <= bytes_len
+                                        && unsafe { *bytes_ptr.add(pc + 9) }
+                                            == Opcode::PushFromRegister as u8
+                                        && unsafe { *bytes_ptr.add(pc + 14) } == Opcode::Call as u8
+                                        && read_u32!(bytes_ptr, pc + 15) == 1
+                                    {
+                                        Some((
+                                            1,
+                                            read_u32!(bytes_ptr, pc + 10) as usize,
+                                            0,
+                                            pc + 19,
+                                        ))
+                                    } else if pc + 24 <= bytes_len
+                                        && unsafe { *bytes_ptr.add(pc + 9) }
+                                            == Opcode::PushFromRegister as u8
+                                        && unsafe { *bytes_ptr.add(pc + 14) }
+                                            == Opcode::PushFromRegister as u8
+                                        && unsafe { *bytes_ptr.add(pc + 19) } == Opcode::Call as u8
+                                        && read_u32!(bytes_ptr, pc + 20) == 2
+                                    {
+                                        Some((
+                                            2,
+                                            read_u32!(bytes_ptr, pc + 10) as usize,
+                                            read_u32!(bytes_ptr, pc + 15) as usize,
+                                            pc + 24,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+
+                                    if let Some((argc, a0_r, a1_r, next_pc)) = fused_info {
+                                        let caller_realm_addr =
+                                            self.vm.frame().realm.addr() as usize;
+                                        if let Some(info) =
+                                            extract_fast_ordinary(&result, caller_realm_addr)
+                                        {
+                                            drop(borrowed);
+                                            drop(obj_ref);
+                                            if info.leaf_fast_path != LeafFastPath::None {
+                                                let a0_opt = (argc >= 1).then_some(rp + a0_r);
+                                                if let Some(leaf_res) = try_exec_leaf_method(
+                                                    info,
+                                                    rp + obj_r,
+                                                    a0_opt,
+                                                    self,
+                                                ) {
+                                                    let rd = peek_ret_dst!(
+                                                        bytes_ptr, bytes_len, next_pc
+                                                    );
+                                                    if rd < RET_DISCARD {
+                                                        unsafe {
+                                                            *self
+                                                                .vm
+                                                                .stack
+                                                                .stack
+                                                                .get_unchecked_mut(
+                                                                    rp + rd as usize,
+                                                                ) = leaf_res;
+                                                        }
+                                                        pc = next_pc + 5;
+                                                    } else if rd == RET_DISCARD {
+                                                        pc = next_pc + 1;
+                                                    } else {
+                                                        self.vm.stack.stack.push(leaf_res);
+                                                        pc = next_pc;
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                            safepoint!(safepoint_ticks);
+                                            let depth = (self.vm.frames.len() - 1)
+                                                + fast_frames.len()
+                                                + usize::from(cur_is_fast)
+                                                + self.vm.host_call_depth;
+                                            let stack_len = self.vm.stack.stack.len();
+                                            if depth < self.vm.runtime_limits.recursion_limit()
+                                                && stack_len + 2 + argc + info.reg_count as usize
+                                                    <= self.vm.runtime_limits.stack_size_limit()
+                                                && (!cur_is_fast || !fast_frames.is_full())
+                                            {
+                                                let callee_ret_dst =
+                                                    peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                                let new_flags = if info.is_lexical {
+                                                    CallFrameFlags::empty()
+                                                } else {
+                                                    CallFrameFlags::THIS_VALUE_CACHED
+                                                };
+                                                let this_val = unsafe {
+                                                    self.vm
+                                                        .stack
+                                                        .stack
+                                                        .get_unchecked(rp + obj_r)
+                                                        .clone()
+                                                };
+                                                let (new_fp, new_rp, entry_pc) = match argc {
+                                                    0 => push_call_frame_slots(
+                                                        &mut self.vm.stack.stack,
+                                                        this_val,
+                                                        result,
+                                                        &mut [],
+                                                        info,
+                                                    ),
+                                                    1 => {
+                                                        let mut args = [unsafe {
+                                                            self.vm
+                                                                .stack
+                                                                .stack
+                                                                .get_unchecked(rp + a0_r)
+                                                                .clone()
+                                                        }];
+                                                        push_call_frame_slots(
+                                                            &mut self.vm.stack.stack,
+                                                            this_val,
+                                                            result,
+                                                            &mut args,
+                                                            info,
+                                                        )
+                                                    }
+                                                    _ => {
+                                                        let mut args = [
+                                                            unsafe {
+                                                                self.vm
+                                                                    .stack
+                                                                    .stack
+                                                                    .get_unchecked(rp + a0_r)
+                                                                    .clone()
+                                                            },
+                                                            unsafe {
+                                                                self.vm
+                                                                    .stack
+                                                                    .stack
+                                                                    .get_unchecked(rp + a1_r)
+                                                                    .clone()
+                                                            },
+                                                        ];
+                                                        push_call_frame_slots(
+                                                            &mut self.vm.stack.stack,
+                                                            this_val,
+                                                            result,
+                                                            &mut args,
+                                                            info,
+                                                        )
+                                                    }
+                                                };
+                                                if cur_is_fast {
+                                                    unsafe {
+                                                        fast_frames.push_unchecked(FastFrame {
+                                                            fp: fp as u32,
+                                                            rp: rp as u32,
+                                                            arg_count: arg_count as u32,
+                                                            pc: next_pc as u32,
+                                                            ret_dst,
+                                                            loop_iteration_count: loop_iter,
+                                                            code_block: code_block_ptr,
+                                                            flags,
+                                                        });
+                                                    }
+                                                } else {
+                                                    let caller = unsafe {
+                                                        self.vm.frames.last_mut().unwrap_unchecked()
+                                                    };
+                                                    caller.pc = next_pc as u32;
+                                                    caller.loop_iteration_count = loop_iter;
+                                                    cur_is_fast = true;
+                                                }
+                                                self.vm.return_value = JsValue::undefined();
+                                                fp = new_fp;
+                                                rp = new_rp;
+                                                arg_count = argc;
+                                                pc = entry_pc;
+                                                ret_dst = callee_ret_dst;
+                                                loop_iter = 0;
+                                                flags = new_flags;
+                                                code_block_ptr = info.code_block;
+                                                let bytes =
+                                                    unsafe { &(*info.code_block).bytecode.bytes };
+                                                bytes_ptr = bytes.as_ptr();
+                                                bytes_len = bytes.len();
+                                                continue;
+                                            }
+                                            let this_val = unsafe {
+                                                self.vm
+                                                    .stack
+                                                    .stack
+                                                    .get_unchecked(rp + obj_r)
+                                                    .clone()
+                                            };
+                                            self.vm.stack.stack.push(this_val);
+                                            self.vm.stack.stack.push(result);
+                                            pc += 9;
+                                            continue;
+                                        }
+                                        drop(borrowed);
+                                        drop(obj_ref);
+                                        if argc == 0 || argc == 1 {
+                                            #[inline(never)]
+                                            fn try_exec_fused_method_native(
+                                                ctx: &mut Context,
+                                                result: &JsValue,
+                                                argc: usize,
+                                                this_idx: usize,
+                                                arg0_idx: usize,
+                                            ) -> Option<JsValue>
+                                            {
+                                                let fn_obj = result.as_object_borrowed()?;
+                                                let nf = fn_obj.downcast_ref::<
+                                                    crate::native_function::NativeFunctionObject,
+                                                >()?;
+                                                if nf.constructor.is_some() {
+                                                    return None;
+                                                }
+                                                let fn_ptr = nf.f.as_fn_ptr()?;
+                                                if argc == 0 {
+                                                    let array_pop: crate::native_function::NativeFunctionPointer =
+                                                        crate::builtins::Array::pop;
+                                                    if std::ptr::fn_addr_eq(fn_ptr, array_pop)
+                                                        && crate::builtins::Array::array_proto_chain_has_no_indices(ctx)
+                                                    {
+                                                        let default_array_shape = ctx
+                                                            .vm
+                                                            .frame()
+                                                            .realm
+                                                            .intrinsics()
+                                                            .templates()
+                                                            .array()
+                                                            .shape()
+                                                            .to_addr_usize();
+                                                        let this_obj = unsafe {
+                                                            ctx.vm
+                                                                .stack
+                                                                .stack
+                                                                .get_unchecked(this_idx)
+                                                        }
+                                                        .as_object_borrowed()?;
+                                                        if !this_obj.is_array() {
+                                                            return None;
+                                                        }
+                                                        let mut b = this_obj.borrow_mut();
+                                                        if !b.extensible
+                                                            || b.shape().to_addr_usize()
+                                                                != default_array_shape
+                                                        {
+                                                            return None;
+                                                        }
+                                                        let props = b.properties_mut();
+                                                        let cur_len = props.storage[0]
+                                                            .as_i32()
+                                                            .and_then(|n| u32::try_from(n).ok())?;
+                                                        if cur_len == 0 {
+                                                            return Some(JsValue::undefined());
+                                                        }
+                                                        if props.indexed_properties.dense_len()
+                                                            == Some(cur_len as usize)
+                                                        {
+                                                            let v = props
+                                                                .indexed_properties
+                                                                .pop_dense()?;
+                                                            props.storage[0] = (cur_len - 1).into();
+                                                            return Some(v);
+                                                        }
+                                                    }
+                                                } else {
+                                                    let math_sqrt: crate::native_function::NativeFunctionPointer =
+                                                        crate::builtins::Math::sqrt;
+                                                    let math_abs: crate::native_function::NativeFunctionPointer =
+                                                        crate::builtins::Math::abs;
+                                                    let math_floor: crate::native_function::NativeFunctionPointer =
+                                                        crate::builtins::Math::floor;
+                                                    let arg_val = unsafe {
+                                                        ctx.vm.stack.stack.get_unchecked(arg0_idx)
+                                                    };
+                                                    if let Some(n) = arg_val.as_number() {
+                                                        if std::ptr::fn_addr_eq(fn_ptr, math_sqrt) {
+                                                            return Some(JsValue::new(n.sqrt()));
+                                                        }
+                                                        if std::ptr::fn_addr_eq(fn_ptr, math_abs) {
+                                                            return Some(JsValue::new(n.abs()));
+                                                        }
+                                                        if std::ptr::fn_addr_eq(fn_ptr, math_floor)
+                                                        {
+                                                            return Some(JsValue::new(n.floor()));
+                                                        }
+                                                    }
+                                                }
+                                                None
+                                            }
+                                            if let Some(res_val) = try_exec_fused_method_native(
+                                                self,
+                                                &result,
+                                                argc,
+                                                rp + obj_r,
+                                                rp + a0_r,
+                                            ) {
+                                                let rd =
+                                                    peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                                if rd < RET_DISCARD {
+                                                    unsafe {
+                                                        *self
+                                                            .vm
+                                                            .stack
+                                                            .stack
+                                                            .get_unchecked_mut(rp + rd as usize) =
+                                                            res_val;
+                                                    }
+                                                    pc = next_pc + 5;
+                                                } else if rd == RET_DISCARD {
+                                                    pc = next_pc + 1;
+                                                } else {
+                                                    self.vm.stack.stack.push(res_val);
+                                                    pc = next_pc;
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                        let this_val = unsafe {
+                                            self.vm.stack.stack.get_unchecked(rp + obj_r).clone()
+                                        };
+                                        self.vm.stack.stack.push(this_val);
+                                        self.vm.stack.stack.push(result);
+                                        pc += 9;
+                                        continue;
+                                    }
+                                    drop(borrowed);
+                                    drop(obj_ref);
+                                    let this_val = unsafe {
+                                        self.vm.stack.stack.get_unchecked(rp + obj_r).clone()
+                                    };
+                                    self.vm.stack.stack.push(this_val);
+                                    self.vm.stack.stack.push(result);
+                                    pc += 9;
+                                    continue;
+                                }
+                            } else if obj_val.is_string() {
+                                let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                let str_proto = self
+                                    .vm
+                                    .frame()
+                                    .realm
+                                    .intrinsics()
+                                    .constructors()
+                                    .string()
+                                    .prototype();
+                                let borrowed = str_proto.borrow();
+                                if let Some((slot, result)) =
+                                    ic.get_value_with_table(&borrowed, &self.vm.megamorphic_cache)
+                                    && (!slot.attributes.has_get() || !result.is_object())
+                                {
+                                    drop(borrowed);
+                                    let this_val = unsafe {
+                                        self.vm.stack.stack.get_unchecked(rp + obj_r).clone()
+                                    };
+                                    self.vm.stack.stack.push(this_val);
+                                    self.vm.stack.stack.push(result);
+                                    pc += 9;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::PushGlobalFunc => {
+                            let bind_idx = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let ic_idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let locator = unsafe { &(*code_block_ptr).bindings[bind_idx] };
+                            if locator.is_global() {
+                                let frame = self.vm.frame();
+                                let global_env = frame.realm.environment();
+                                let clean_env = if cur_is_fast {
+                                    !global_env.with() && !global_env.poisoned()
+                                } else {
+                                    frame
+                                        .environments
+                                        .current_declarative_ref(global_env)
+                                        .is_some_and(|env| !env.with() && !env.poisoned())
+                                };
+                                if clean_env {
+                                    let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                    if ic.is_absent_from_global_lexical(&frame.realm) {
+                                        let global_obj = frame.realm.global_object();
+                                        let borrowed = global_obj.borrow();
+                                        if let Some((slot, result)) = ic.get_value_with_table(
+                                            &borrowed,
+                                            &self.vm.megamorphic_cache,
+                                        ) && (!slot.attributes.has_get() || !result.is_object())
+                                        {
+                                            drop(borrowed);
+
+                                            // Fuse `PushGlobalFunc` + argument pushes + `Call(0..4)`,
+                                            // including `(PushFromRegister + StoreInt8 + PushFromRegister + Call(2))`.
+                                            enum FusedGlobalArgs {
+                                                Zero(usize),
+                                                One(usize, usize),
+                                                Two(usize, usize, usize),
+                                                RegAndInt8(usize, usize, i8, usize),
+                                                Three(usize, usize, usize, usize),
+                                                Four(usize, usize, usize, usize, usize),
+                                            }
+                                            let fused = if pc + 14 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 9) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 10) == 0
+                                            {
+                                                Some(FusedGlobalArgs::Zero(pc + 14))
+                                            } else if pc + 19 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 9) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 14) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 15) == 1
+                                            {
+                                                Some(FusedGlobalArgs::One(
+                                                    read_u32!(bytes_ptr, pc + 10) as usize,
+                                                    pc + 19,
+                                                ))
+                                            } else if pc + 24 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 9) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 14) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 19) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 20) == 2
+                                            {
+                                                Some(FusedGlobalArgs::Two(
+                                                    read_u32!(bytes_ptr, pc + 10) as usize,
+                                                    read_u32!(bytes_ptr, pc + 15) as usize,
+                                                    pc + 24,
+                                                ))
+                                            } else if pc + 30 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 9) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 14) }
+                                                    == Opcode::StoreInt8 as u8
+                                                && unsafe { *bytes_ptr.add(pc + 20) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && read_u32!(bytes_ptr, pc + 15)
+                                                    == read_u32!(bytes_ptr, pc + 21)
+                                                && unsafe { *bytes_ptr.add(pc + 25) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 26) == 2
+                                            {
+                                                let imm = unsafe {
+                                                    bytes_ptr
+                                                        .add(pc + 19)
+                                                        .cast::<i8>()
+                                                        .read_unaligned()
+                                                };
+                                                Some(FusedGlobalArgs::RegAndInt8(
+                                                    read_u32!(bytes_ptr, pc + 10) as usize,
+                                                    read_u32!(bytes_ptr, pc + 15) as usize,
+                                                    imm,
+                                                    pc + 30,
+                                                ))
+                                            } else if pc + 29 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 9) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 14) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 19) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 24) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 25) == 3
+                                            {
+                                                Some(FusedGlobalArgs::Three(
+                                                    read_u32!(bytes_ptr, pc + 10) as usize,
+                                                    read_u32!(bytes_ptr, pc + 15) as usize,
+                                                    read_u32!(bytes_ptr, pc + 20) as usize,
+                                                    pc + 29,
+                                                ))
+                                            } else if pc + 34 <= bytes_len
+                                                && unsafe { *bytes_ptr.add(pc + 9) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 14) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 19) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 24) }
+                                                    == Opcode::PushFromRegister as u8
+                                                && unsafe { *bytes_ptr.add(pc + 29) }
+                                                    == Opcode::Call as u8
+                                                && read_u32!(bytes_ptr, pc + 30) == 4
+                                            {
+                                                Some(FusedGlobalArgs::Four(
+                                                    read_u32!(bytes_ptr, pc + 10) as usize,
+                                                    read_u32!(bytes_ptr, pc + 15) as usize,
+                                                    read_u32!(bytes_ptr, pc + 20) as usize,
+                                                    read_u32!(bytes_ptr, pc + 25) as usize,
+                                                    pc + 34,
+                                                ))
+                                            } else {
+                                                None
+                                            };
+
+                                            if let Some(fused_args) = fused {
+                                                let (argc, next_pc) = match fused_args {
+                                                    FusedGlobalArgs::Zero(np) => (0, np),
+                                                    FusedGlobalArgs::One(_, np) => (1, np),
+                                                    FusedGlobalArgs::Two(_, _, np)
+                                                    | FusedGlobalArgs::RegAndInt8(_, _, _, np) => {
+                                                        (2, np)
+                                                    }
+                                                    FusedGlobalArgs::Three(_, _, _, np) => (3, np),
+                                                    FusedGlobalArgs::Four(_, _, _, _, np) => {
+                                                        (4, np)
+                                                    }
+                                                };
+                                                safepoint!(safepoint_ticks);
+                                                let caller_realm_addr =
+                                                    self.vm.frame().realm.addr() as usize;
+                                                if let Some(info) = extract_fast_ordinary(
+                                                    &result,
+                                                    caller_realm_addr,
+                                                ) {
+                                                    let depth = (self.vm.frames.len() - 1)
+                                                        + fast_frames.len()
+                                                        + usize::from(cur_is_fast)
+                                                        + self.vm.host_call_depth;
+                                                    let stack_len = self.vm.stack.stack.len();
+                                                    if depth
+                                                        < self.vm.runtime_limits.recursion_limit()
+                                                        && stack_len
+                                                            + 2
+                                                            + argc
+                                                            + info.reg_count as usize
+                                                            <= self
+                                                                .vm
+                                                                .runtime_limits
+                                                                .stack_size_limit()
+                                                        && (!cur_is_fast || !fast_frames.is_full())
+                                                    {
+                                                        let callee_ret_dst = peek_ret_dst!(
+                                                            bytes_ptr, bytes_len, next_pc
+                                                        );
+                                                        let new_flags =
+                                                            if info.is_lexical || !info.is_strict {
+                                                                CallFrameFlags::empty()
+                                                            } else {
+                                                                CallFrameFlags::THIS_VALUE_CACHED
+                                                            };
+                                                        let (new_fp, new_rp, entry_pc) =
+                                                            match fused_args {
+                                                                FusedGlobalArgs::Zero(_) => {
+                                                                    push_call_frame_slots(
+                                                                        &mut self.vm.stack.stack,
+                                                                        JsValue::undefined(),
+                                                                        result,
+                                                                        &mut [],
+                                                                        info,
+                                                                    )
+                                                                }
+                                                                FusedGlobalArgs::One(a0_r, _) => {
+                                                                    let mut args = [unsafe {
+                                                                        self.vm
+                                                                            .stack
+                                                                            .stack
+                                                                            .get_unchecked(
+                                                                                rp + a0_r,
+                                                                            )
+                                                                            .clone()
+                                                                    }];
+                                                                    push_call_frame_slots(
+                                                                        &mut self.vm.stack.stack,
+                                                                        JsValue::undefined(),
+                                                                        result,
+                                                                        &mut args,
+                                                                        info,
+                                                                    )
+                                                                }
+                                                                FusedGlobalArgs::Two(
+                                                                    a0_r,
+                                                                    a1_r,
+                                                                    _,
+                                                                ) => {
+                                                                    let mut args = [
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a0_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a1_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                    ];
+                                                                    push_call_frame_slots(
+                                                                        &mut self.vm.stack.stack,
+                                                                        JsValue::undefined(),
+                                                                        result,
+                                                                        &mut args,
+                                                                        info,
+                                                                    )
+                                                                }
+                                                                FusedGlobalArgs::RegAndInt8(
+                                                                    a0_r,
+                                                                    tmp_r,
+                                                                    imm,
+                                                                    _,
+                                                                ) => {
+                                                                    let imm_val = JsValue::new(
+                                                                        i32::from(imm),
+                                                                    );
+                                                                    unsafe {
+                                                                        write_reg_cold(
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .as_mut_ptr()
+                                                                                .add(rp + tmp_r),
+                                                                            imm_val.clone(),
+                                                                        );
+                                                                    }
+                                                                    let mut args = [
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a0_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                        imm_val,
+                                                                    ];
+                                                                    push_call_frame_slots(
+                                                                        &mut self.vm.stack.stack,
+                                                                        JsValue::undefined(),
+                                                                        result,
+                                                                        &mut args,
+                                                                        info,
+                                                                    )
+                                                                }
+                                                                FusedGlobalArgs::Three(
+                                                                    a0_r,
+                                                                    a1_r,
+                                                                    a2_r,
+                                                                    _,
+                                                                ) => {
+                                                                    let mut args = [
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a0_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a1_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a2_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                    ];
+                                                                    push_call_frame_slots(
+                                                                        &mut self.vm.stack.stack,
+                                                                        JsValue::undefined(),
+                                                                        result,
+                                                                        &mut args,
+                                                                        info,
+                                                                    )
+                                                                }
+                                                                FusedGlobalArgs::Four(
+                                                                    a0_r,
+                                                                    a1_r,
+                                                                    a2_r,
+                                                                    a3_r,
+                                                                    _,
+                                                                ) => {
+                                                                    let mut args = [
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a0_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a1_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a2_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                        unsafe {
+                                                                            self.vm
+                                                                                .stack
+                                                                                .stack
+                                                                                .get_unchecked(
+                                                                                    rp + a3_r,
+                                                                                )
+                                                                                .clone()
+                                                                        },
+                                                                    ];
+                                                                    push_call_frame_slots(
+                                                                        &mut self.vm.stack.stack,
+                                                                        JsValue::undefined(),
+                                                                        result,
+                                                                        &mut args,
+                                                                        info,
+                                                                    )
+                                                                }
+                                                            };
+                                                        if cur_is_fast {
+                                                            unsafe {
+                                                                fast_frames.push_unchecked(
+                                                                    FastFrame {
+                                                                        fp: fp as u32,
+                                                                        rp: rp as u32,
+                                                                        arg_count: arg_count as u32,
+                                                                        pc: next_pc as u32,
+                                                                        ret_dst,
+                                                                        loop_iteration_count:
+                                                                            loop_iter,
+                                                                        code_block: code_block_ptr,
+                                                                        flags,
+                                                                    },
+                                                                );
+                                                            }
+                                                        } else {
+                                                            let caller = unsafe {
+                                                                self.vm
+                                                                    .frames
+                                                                    .last_mut()
+                                                                    .unwrap_unchecked()
+                                                            };
+                                                            caller.pc = next_pc as u32;
+                                                            caller.loop_iteration_count = loop_iter;
+                                                            cur_is_fast = true;
+                                                        }
+                                                        self.vm.return_value = JsValue::undefined();
+                                                        fp = new_fp;
+                                                        rp = new_rp;
+                                                        arg_count = argc;
+                                                        pc = entry_pc;
+                                                        ret_dst = callee_ret_dst;
+                                                        loop_iter = 0;
+                                                        flags = new_flags;
+                                                        code_block_ptr = info.code_block;
+                                                        let bytes = unsafe {
+                                                            &(*info.code_block).bytecode.bytes
+                                                        };
+                                                        bytes_ptr = bytes.as_ptr();
+                                                        bytes_len = bytes.len();
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+
+                                            self.vm.stack.stack.push(JsValue::undefined());
+                                            self.vm.stack.stack.push(result);
+                                            pc += 9;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::CallMethod1 => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let obj_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let ic_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let arg_r = read_u32!(bytes_ptr, pc + 13) as usize;
+                            #[inline(never)]
+                            fn exec_call_method1_fast(
+                                ctx: &mut Context,
+                                code_block_ptr: *const CodeBlock,
+                                ic_idx: usize,
+                                obj_idx: usize,
+                                arg_idx: usize,
+                            ) -> Option<JsValue> {
+                                let default_array_shape = ctx
+                                    .vm
+                                    .frame()
+                                    .realm
+                                    .intrinsics()
+                                    .templates()
+                                    .array()
+                                    .shape()
+                                    .to_addr_usize();
+                                let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                let stack = &ctx.vm.stack.stack;
+                                let obj_ref =
+                                    unsafe { stack.get_unchecked(obj_idx) }.as_object_borrowed()?;
+                                let native_call: fn(
+                                    &JsObject,
+                                    usize,
+                                    &mut crate::object::internal_methods::InternalMethodCallContext<
+                                        '_,
+                                    >,
+                                ) -> JsResult<
+                                    crate::object::internal_methods::CallValue,
+                                > = crate::native_function::native_function_call;
+                                if obj_ref.is_array() {
+                                    let mut borrowed = obj_ref.borrow_mut();
+                                    let fn_ptr = ic
+                                        .with_value_ref(&borrowed, |slot, mv| {
+                                            if slot.attributes.has_get() {
+                                                return None;
+                                            }
+                                            let fo = mv.as_object_borrowed()?;
+                                            if !std::ptr::fn_addr_eq(
+                                                fo.vtable().__call__,
+                                                native_call,
+                                            ) {
+                                                return None;
+                                            }
+                                            let nf = fo.downcast_ref::<
+                                                crate::native_function::NativeFunctionObject,
+                                            >()?;
+                                            if nf.constructor.is_some() {
+                                                return None;
+                                            }
+                                            nf.f.as_fn_ptr()
+                                        })
+                                        .flatten()?;
+                                    let array_push: crate::native_function::NativeFunctionPointer =
+                                        crate::builtins::Array::push;
+                                    if std::ptr::fn_addr_eq(fn_ptr, array_push)
+                                        && borrowed.extensible
+                                        && borrowed.shape().to_addr_usize() == default_array_shape
+                                        && crate::builtins::Array::array_proto_chain_has_no_indices(
+                                            ctx,
+                                        )
+                                    {
+                                        let props = borrowed.properties_mut();
+                                        let cur_len = props.storage[0]
+                                            .as_i32()
+                                            .and_then(|n| u32::try_from(n).ok())?;
+                                        if props.indexed_properties.dense_len()
+                                            == Some(cur_len as usize)
+                                            && let Some(new_len) = cur_len.checked_add(1)
+                                            && props
+                                                .indexed_properties
+                                                .push_dense(unsafe { stack.get_unchecked(arg_idx) })
+                                        {
+                                            props.storage[0] = new_len.into();
+                                            return Some(JsValue::from(new_len));
+                                        }
+                                    }
+                                    None
+                                } else {
+                                    let borrowed = obj_ref.borrow();
+                                    let fn_ptr = ic
+                                        .with_value_ref(&borrowed, |slot, mv| {
+                                            if slot.attributes.has_get() {
+                                                return None;
+                                            }
+                                            let fo = mv.as_object_borrowed()?;
+                                            if !std::ptr::fn_addr_eq(
+                                                fo.vtable().__call__,
+                                                native_call,
+                                            ) {
+                                                return None;
+                                            }
+                                            let nf = fo.downcast_ref::<
+                                                crate::native_function::NativeFunctionObject,
+                                            >()?;
+                                            if nf.constructor.is_some() {
+                                                return None;
+                                            }
+                                            nf.f.as_fn_ptr()
+                                        })
+                                        .flatten()?;
+                                    drop(borrowed);
+                                    let map_get: crate::native_function::NativeFunctionPointer =
+                                        crate::builtins::Map::get;
+                                    let map_has: crate::native_function::NativeFunctionPointer =
+                                        crate::builtins::Map::has;
+                                    let set_has: crate::native_function::NativeFunctionPointer =
+                                        crate::builtins::Set::has;
+                                    let set_add: crate::native_function::NativeFunctionPointer =
+                                        crate::builtins::Set::add;
+                                    if std::ptr::fn_addr_eq(fn_ptr, map_get) {
+                                        let map = obj_ref.downcast_ref::<
+                                            crate::builtins::map::ordered_map::OrderedMap<JsValue>,
+                                        >()?;
+                                        return Some(
+                                            map.get(unsafe { stack.get_unchecked(arg_idx) })
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                        );
+                                    }
+                                    if std::ptr::fn_addr_eq(fn_ptr, map_has) {
+                                        let map = obj_ref.downcast_ref::<
+                                            crate::builtins::map::ordered_map::OrderedMap<JsValue>,
+                                        >()?;
+                                        return Some(JsValue::from(map.contains_key(unsafe {
+                                            stack.get_unchecked(arg_idx)
+                                        })));
+                                    }
+                                    if std::ptr::fn_addr_eq(fn_ptr, set_has) {
+                                        let set = obj_ref.downcast_ref::<
+                                            crate::builtins::set::ordered_set::OrderedSet,
+                                        >()?;
+                                        return Some(JsValue::from(
+                                            set.contains(unsafe { stack.get_unchecked(arg_idx) }),
+                                        ));
+                                    }
+                                    if std::ptr::fn_addr_eq(fn_ptr, set_add) {
+                                        let mut set = obj_ref.downcast_mut::<
+                                            crate::builtins::set::ordered_set::OrderedSet,
+                                        >()?;
+                                        let raw = unsafe { stack.get_unchecked(arg_idx).clone() };
+                                        let val = if raw.as_i32().is_some() {
+                                            raw
+                                        } else {
+                                            crate::builtins::canonicalize_keyed_collection_key(raw)
+                                        };
+                                        set.add(val);
+                                        drop(set);
+                                        return Some(unsafe {
+                                            stack.get_unchecked(obj_idx).clone()
+                                        });
+                                    }
+                                    None
+                                }
+                            }
+                            if let Some(res_val) = exec_call_method1_fast(
+                                self,
+                                code_block_ptr,
+                                ic_idx,
+                                rp + obj_r,
+                                rp + arg_r,
+                            ) {
+                                unsafe {
+                                    *self.vm.stack.stack.get_unchecked_mut(rp + dst) = res_val;
+                                }
+                                pc += 17;
+                                continue;
+                            }
+                        }
+                        Opcode::GetPropertyByValue | Opcode::GetPropertyByValuePush => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let key_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let obj_r = read_u32!(bytes_ptr, pc + 13) as usize;
+                            if let Some(idx_i32) =
+                                unsafe { self.vm.stack.stack.get_unchecked(rp + key_r).as_i32() }
+                                && idx_i32 >= 0
+                            {
+                                let idx = idx_i32 as u32;
+                                let fast_val = {
+                                    let base_ref =
+                                        unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
+                                    if let Some(obj_ref) = base_ref.as_object_borrowed() {
+                                        if obj_ref.is_array() {
+                                            let borrowed = obj_ref.borrow();
+                                            match borrowed
+                                                .properties()
+                                                .get_fast_indexed_property(idx, false)
+                                            {
+                                                Some(v) => Some(v),
+                                                None => {
+                                                    let default_array_shape = self
+                                                        .vm
+                                                        .frame()
+                                                        .realm
+                                                        .intrinsics()
+                                                        .templates()
+                                                        .array()
+                                                        .shape()
+                                                        .to_addr_usize();
+                                                    if borrowed.shape().to_addr_usize()
+                                                        == default_array_shape
+                                                        && crate::builtins::Array::array_proto_chain_has_no_indices(self)
+                                                    {
+                                                        borrowed
+                                                            .properties()
+                                                            .get_fast_indexed_property(idx, true)
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            obj_ref
+                                                .downcast_ref::<crate::builtins::typed_array::TypedArray>()
+                                                .map(|ta| ta.get_element_fast_u32(idx))
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(element) = fast_val {
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = element;
+                                    }
+                                    pc += 17;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::SetPropertyByValue => {
+                            let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let key_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let recv_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let obj_r = read_u32!(bytes_ptr, pc + 13) as usize;
+                            let stack = &self.vm.stack.stack;
+                            if let Some(idx_i32) =
+                                unsafe { stack.get_unchecked(rp + key_r).as_i32() }
+                                && idx_i32 >= 0
+                            {
+                                let idx = idx_i32 as u32;
+                                let obj_val = unsafe { stack.get_unchecked(rp + obj_r) };
+                                if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                                    let same_receiver = obj_r == recv_r
+                                        || unsafe { stack.get_unchecked(rp + recv_r) }
+                                            .as_object_borrowed()
+                                            .is_some_and(|r| JsObject::equals(&obj_ref, &r));
+                                    if same_receiver {
+                                        let val_ref = unsafe { stack.get_unchecked(rp + val_r) };
+                                        if obj_ref.is_array() {
+                                            let mut borrowed = obj_ref.borrow_mut();
+                                            if borrowed.extensible
+                                                && borrowed
+                                                    .properties_mut()
+                                                    .set_dense_property(idx, val_ref)
+                                            {
+                                                pc += 17;
+                                                continue;
+                                            }
+                                        } else if let Some(ta) = obj_ref
+                                            .downcast_ref::<crate::builtins::typed_array::TypedArray>()
+                                            && ta.set_element_fast_u32(idx, val_ref)
+                                        {
+                                            pc += 17;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::GetName => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let locator = unsafe { &(*code_block_ptr).bindings[idx] };
+                            if !cur_is_fast
+                                || matches!(
+                                    locator.scope(),
+                                    boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+                                )
+                            {
+                                if let Some(res) = self.get_static_binding(locator) {
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = res;
+                                    }
+                                    pc += 9;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::SetName => {
+                            let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let locator = unsafe { &(*code_block_ptr).bindings[idx] };
+                            if !cur_is_fast
+                                || matches!(
+                                    locator.scope(),
+                                    boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+                                )
+                            {
+                                let val = unsafe {
+                                    self.vm.stack.stack.get_unchecked(rp + val_r).clone()
+                                };
+                                if self.set_static_binding(locator, val).is_ok() {
+                                    pc += 9;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::GetNameGlobal => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let bind_idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let ic_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let locator = unsafe { &(*code_block_ptr).bindings[bind_idx] };
+                            if locator.is_global() {
+                                let frame = self.vm.frame();
+                                let global_env = frame.realm.environment();
+                                let clean_env = if cur_is_fast {
+                                    !global_env.with() && !global_env.poisoned()
+                                } else {
+                                    frame
+                                        .environments
+                                        .current_declarative_ref(global_env)
+                                        .is_some_and(|env| !env.with() && !env.poisoned())
+                                };
+                                if clean_env {
+                                    let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                    if ic.is_absent_from_global_lexical(&frame.realm) {
+                                        let global_obj = frame.realm.global_object();
+                                        let borrowed = global_obj.borrow();
+                                        if let Some((slot, result)) = ic.get_value_with_table(
+                                            &borrowed,
+                                            &self.vm.megamorphic_cache,
+                                        ) && (!slot.attributes.has_get() || !result.is_object())
+                                        {
+                                            drop(borrowed);
+                                            unsafe {
+                                                *self.vm.stack.stack.get_unchecked_mut(rp + dst) =
+                                                    result;
+                                            }
+                                            pc += 13;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::Call => {
+                            let call_args = read_u32!(bytes_ptr, pc + 1) as usize;
+                            safepoint!(safepoint_ticks);
+                            let next_pc = pc + 5;
+                            let stack_len = self.vm.stack.stack.len();
+                            let base = stack_len - call_args - 2;
+                            let caller_realm_addr = self.vm.frame().realm.addr() as usize;
+                            let fast_callee = extract_fast_ordinary(
+                                unsafe { self.vm.stack.stack.get_unchecked(base + 1) },
+                                caller_realm_addr,
+                            );
+
+                            if let Some(info) = fast_callee {
+                                let depth = (self.vm.frames.len() - 1)
+                                    + fast_frames.len()
+                                    + usize::from(cur_is_fast)
+                                    + self.vm.host_call_depth;
+                                if depth < self.vm.runtime_limits.recursion_limit()
+                                    && stack_len + info.reg_count as usize
+                                        <= self.vm.runtime_limits.stack_size_limit()
+                                    && (!cur_is_fast || !fast_frames.is_full())
+                                {
+                                    let callee_flags = if info.is_lexical {
+                                        Some(CallFrameFlags::empty())
+                                    } else if info.is_strict {
+                                        Some(CallFrameFlags::THIS_VALUE_CACHED)
+                                    } else {
+                                        let this_val =
+                                            unsafe { self.vm.stack.stack.get_unchecked(base) };
+                                        if this_val.is_object() {
+                                            Some(CallFrameFlags::THIS_VALUE_CACHED)
+                                        } else if this_val.is_null_or_undefined() {
+                                            // Lazy `this`: leave `stack[base]` untouched and
+                                            // materialize `global_this` only if `Opcode::This` runs.
+                                            Some(CallFrameFlags::empty())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(new_flags) = callee_flags {
+                                        let callee_ret_dst =
+                                            peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                        if cur_is_fast {
+                                            // SAFETY: checked `!fast_frames.is_full()` above.
+                                            unsafe {
+                                                fast_frames.push_unchecked(FastFrame {
+                                                    fp: fp as u32,
+                                                    rp: rp as u32,
+                                                    arg_count: arg_count as u32,
+                                                    pc: next_pc as u32,
+                                                    ret_dst,
+                                                    loop_iteration_count: loop_iter,
+                                                    code_block: code_block_ptr,
+                                                    flags,
+                                                });
+                                            }
+                                        } else {
+                                            let caller = unsafe {
+                                                self.vm.frames.last_mut().unwrap_unchecked()
+                                            };
+                                            caller.pc = next_pc as u32;
+                                            caller.loop_iteration_count = loop_iter;
+                                            cur_is_fast = true;
+                                        }
+                                        self.vm.return_value = JsValue::undefined();
+                                        let new_rp = stack_len;
+                                        fast_push_undefineds(
+                                            &mut self.vm.stack.stack,
+                                            info.reg_count as usize,
+                                        );
+                                        let param_count = info.simple_param_count as usize;
+                                        let entry_pc = if param_count > 0 {
+                                            let n = call_args.min(param_count);
+                                            let stack_ptr = self.vm.stack.stack.as_mut_ptr();
+                                            for i in 0..n {
+                                                let r = info.simple_param_regs[i] as usize;
+                                                unsafe {
+                                                    let arg = std::mem::replace(
+                                                        &mut *stack_ptr.add(base + 2 + i),
+                                                        JsValue::undefined(),
+                                                    );
+                                                    std::ptr::write(stack_ptr.add(new_rp + r), arg);
+                                                }
+                                            }
+                                            param_count * 9
+                                        } else {
+                                            0
+                                        };
+                                        fp = base;
+                                        rp = new_rp;
+                                        arg_count = call_args;
+                                        pc = entry_pc;
+                                        ret_dst = callee_ret_dst;
+                                        loop_iter = 0;
+                                        flags = new_flags;
+                                        code_block_ptr = info.code_block;
+                                        let bytes = unsafe { &(*info.code_block).bytecode.bytes };
+                                        bytes_ptr = bytes.as_ptr();
+                                        bytes_len = bytes.len();
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            if let Some(res) = opcode::Call::try_fast_native_call(call_args, self) {
+                                match res {
+                                    Ok(()) => {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        if cur_is_fast {
+                                            materialize_fast_frames(
+                                                &mut self.vm,
+                                                &mut fast_frames,
+                                                FastFrame {
+                                                    fp: fp as u32,
+                                                    rp: rp as u32,
+                                                    arg_count: arg_count as u32,
+                                                    pc: next_pc as u32,
+                                                    ret_dst,
+                                                    loop_iteration_count: loop_iter,
+                                                    code_block: code_block_ptr,
+                                                    flags,
+                                                },
+                                            );
+                                        } else {
+                                            let caller = unsafe {
+                                                self.vm.frames.last_mut().unwrap_unchecked()
+                                            };
+                                            caller.pc = next_pc as u32;
+                                            caller.loop_iteration_count = loop_iter;
+                                        }
+                                        if let ControlFlow::Break(val) = self.handle_error(err) {
+                                            return val;
+                                        }
+                                        continue 'reload_frame;
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::New => {
+                            let call_args = read_u32!(bytes_ptr, pc + 1) as usize;
+                            safepoint!(safepoint_ticks);
+                            let next_pc = pc + 5;
+                            let stack_len = self.vm.stack.stack.len();
+                            let base = stack_len - call_args - 2;
+                            let caller_realm_addr = self.vm.frame().realm.addr() as usize;
+
+                            // Fast path 1: `new Array()` with 0 arguments.
+                            if call_args == 0 {
+                                let is_array_ctor =
+                                    unsafe { self.vm.stack.stack.get_unchecked(base + 1) }
+                                        .as_object_borrowed()
+                                        .is_some_and(|ctor_obj| {
+                                            let arr_ctor = self
+                                                .vm
+                                                .frame()
+                                                .realm
+                                                .intrinsics()
+                                                .constructors()
+                                                .array()
+                                                .constructor();
+                                            JsObject::equals(&ctor_obj, &arr_ctor)
+                                        });
+                                if is_array_ctor {
+                                    let arr: JsValue = self
+                                        .vm
+                                        .frame()
+                                        .realm
+                                        .intrinsics()
+                                        .templates()
+                                        .array()
+                                        .create(
+                                            crate::builtins::Array,
+                                            Vec::from([JsValue::new(0)]),
+                                        )
+                                        .into();
+                                    let rd = peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                    if rd < RET_DISCARD {
+                                        unsafe {
+                                            *self
+                                                .vm
+                                                .stack
+                                                .stack
+                                                .get_unchecked_mut(rp + rd as usize) = arr;
+                                            fast_truncate_stack(&mut self.vm.stack.stack, base);
+                                        }
+                                        pc = next_pc + 5;
+                                    } else if rd == RET_DISCARD {
+                                        unsafe {
+                                            fast_truncate_stack(&mut self.vm.stack.stack, base);
+                                        }
+                                        pc = next_pc + 1;
+                                    } else {
+                                        unsafe {
+                                            *self.vm.stack.stack.get_unchecked_mut(base) = arr;
+                                            fast_truncate_stack(&mut self.vm.stack.stack, base + 1);
+                                        }
+                                        pc = next_pc;
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            // Fast path 2: OrdinaryFunction constructor with cached instance shape.
+                            let fast_ctor: Option<(
+                                *const CodeBlock,
+                                u32,
+                                crate::object::shape::Shape,
+                            )> = {
+                                let ctor_val =
+                                    unsafe { self.vm.stack.stack.get_unchecked(base + 1) };
+                                ctor_val.as_object_borrowed().and_then(|ctor_obj| {
+                                    let ordinary_construct: fn(
+                                        &JsObject,
+                                        usize,
+                                        &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+                                    ) -> JsResult<crate::object::internal_methods::CallValue> =
+                                        crate::builtins::function::function_construct;
+                                    if !std::ptr::fn_addr_eq(
+                                        ctor_obj.vtable().__construct__,
+                                        ordinary_construct,
+                                    ) {
+                                        return None;
+                                    }
+                                    let function = ctor_obj.downcast_ref::<
+                                        crate::builtins::function::OrdinaryFunction,
+                                    >()?;
+                                    if function.code.is_lazy()
+                                        || function.code.is_derived_constructor()
+                                        || function.code.has_binding_identifier()
+                                        || function.code.has_function_scope()
+                                        || !function.environments.is_empty()
+                                        || function.has_instance_elements()
+                                        || function.realm().addr() as usize != caller_realm_addr
+                                    {
+                                        return None;
+                                    }
+                                    let shape = function.cached_instance_shape_for(&ctor_obj)?;
+                                    let cb_ptr: *const CodeBlock = &*function.code;
+                                    Some((cb_ptr, function.code.register_count, shape))
+                                })
+                            };
+
+                            if let Some((callee_cb, reg_count, shape)) = fast_ctor {
+                                let depth = (self.vm.frames.len() - 1)
+                                    + fast_frames.len()
+                                    + usize::from(cur_is_fast)
+                                    + self.vm.host_call_depth;
+                                if depth < self.vm.runtime_limits.recursion_limit()
+                                    && stack_len + reg_count as usize
+                                        <= self.vm.runtime_limits.stack_size_limit()
+                                    && (!cur_is_fast || !fast_frames.is_full())
+                                {
+                                    let callee_ret_dst =
+                                        peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                    let this_obj = JsObject::from_shape_and_data(
+                                        shape,
+                                        crate::builtins::OrdinaryObject,
+                                    )
+                                    .upcast();
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(base) =
+                                            this_obj.into();
+                                    }
+                                    if cur_is_fast {
+                                        unsafe {
+                                            fast_frames.push_unchecked(FastFrame {
+                                                fp: fp as u32,
+                                                rp: rp as u32,
+                                                arg_count: arg_count as u32,
+                                                pc: next_pc as u32,
+                                                ret_dst,
+                                                loop_iteration_count: loop_iter,
+                                                code_block: code_block_ptr,
+                                                flags,
+                                            });
+                                        }
+                                    } else {
+                                        let caller =
+                                            unsafe { self.vm.frames.last_mut().unwrap_unchecked() };
+                                        caller.pc = next_pc as u32;
+                                        caller.loop_iteration_count = loop_iter;
+                                        cur_is_fast = true;
+                                    }
+                                    self.vm.return_value = JsValue::undefined();
+                                    let new_rp = stack_len;
+                                    fast_push_undefineds(
+                                        &mut self.vm.stack.stack,
+                                        reg_count as usize,
+                                    );
+                                    fp = base;
+                                    rp = new_rp;
+                                    arg_count = call_args;
+                                    pc = 0;
+                                    ret_dst = callee_ret_dst;
+                                    loop_iter = 0;
+                                    flags = CallFrameFlags::CONSTRUCT
+                                        | CallFrameFlags::THIS_VALUE_CACHED;
+                                    code_block_ptr = callee_cb;
+                                    let bytes = unsafe { &(*callee_cb).bytecode.bytes };
+                                    bytes_ptr = bytes.as_ptr();
+                                    bytes_len = bytes.len();
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::CheckReturn => {
+                            if !flags.contains(CallFrameFlags::CONSTRUCT) {
+                                if cur_is_fast
+                                    && pc + 1 < bytes_len
+                                    && unsafe { *bytes_ptr.add(pc + 1) } == Opcode::Return as u8
+                                {
+                                    let result = self.vm.take_return_value();
+                                    let cur_fp = fp;
+                                    let cur_ret_dst = ret_dst;
+                                    if let Some(prev) = fast_frames.pop() {
+                                        fp = prev.fp as usize;
+                                        rp = prev.rp as usize;
+                                        arg_count = prev.arg_count as usize;
+                                        pc = prev.pc as usize;
+                                        ret_dst = prev.ret_dst;
+                                        loop_iter = prev.loop_iteration_count;
+                                        flags = prev.flags;
+                                        code_block_ptr = prev.code_block;
+                                        let bytes = unsafe { &(*code_block_ptr).bytecode.bytes };
+                                        bytes_ptr = bytes.as_ptr();
+                                        bytes_len = bytes.len();
+                                    } else {
+                                        cur_is_fast = false;
+                                        ret_dst = RET_TO_STACK;
+                                        let frame = self.vm.frame();
+                                        fp = frame.fp as usize;
+                                        rp = frame.rp as usize;
+                                        arg_count = frame.argument_count as usize;
+                                        pc = frame.pc as usize;
+                                        loop_iter = frame.loop_iteration_count;
+                                        flags = frame.flags;
+                                        code_block_ptr = &*frame.code_block;
+                                        let bytes = &frame.code_block.bytecode.bytes;
+                                        bytes_ptr = bytes.as_ptr();
+                                        bytes_len = bytes.len();
+                                    }
+                                    if cur_ret_dst < RET_DISCARD {
+                                        unsafe {
+                                            *self
+                                                .vm
+                                                .stack
+                                                .stack
+                                                .get_unchecked_mut(rp + cur_ret_dst as usize) =
+                                                result;
+                                            fast_truncate_stack(&mut self.vm.stack.stack, cur_fp);
+                                        }
+                                        pc += 5;
+                                    } else if cur_ret_dst == RET_DISCARD {
+                                        drop(result);
+                                        unsafe {
+                                            fast_truncate_stack(&mut self.vm.stack.stack, cur_fp);
+                                        }
+                                        pc += 1;
+                                    } else {
+                                        unsafe {
+                                            *self.vm.stack.stack.get_unchecked_mut(cur_fp) = result;
+                                            fast_truncate_stack(
+                                                &mut self.vm.stack.stack,
+                                                cur_fp + 1,
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                pc += 1;
+                                continue;
+                            } else if cur_is_fast {
+                                // FastFrame constructors are always non-derived with `THIS_VALUE_CACHED`.
+                                if pc + 1 < bytes_len
+                                    && unsafe { *bytes_ptr.add(pc + 1) } == Opcode::Return as u8
+                                {
+                                    let rv = self.vm.take_return_value();
+                                    let result = if rv.is_object() {
+                                        rv
+                                    } else {
+                                        std::mem::take(unsafe {
+                                            self.vm.stack.stack.get_unchecked_mut(fp)
+                                        })
+                                    };
+                                    let cur_fp = fp;
+                                    let cur_ret_dst = ret_dst;
+                                    if let Some(prev) = fast_frames.pop() {
+                                        fp = prev.fp as usize;
+                                        rp = prev.rp as usize;
+                                        arg_count = prev.arg_count as usize;
+                                        pc = prev.pc as usize;
+                                        ret_dst = prev.ret_dst;
+                                        loop_iter = prev.loop_iteration_count;
+                                        flags = prev.flags;
+                                        code_block_ptr = prev.code_block;
+                                        let bytes = unsafe { &(*code_block_ptr).bytecode.bytes };
+                                        bytes_ptr = bytes.as_ptr();
+                                        bytes_len = bytes.len();
+                                    } else {
+                                        cur_is_fast = false;
+                                        ret_dst = RET_TO_STACK;
+                                        let frame = self.vm.frame();
+                                        fp = frame.fp as usize;
+                                        rp = frame.rp as usize;
+                                        arg_count = frame.argument_count as usize;
+                                        pc = frame.pc as usize;
+                                        loop_iter = frame.loop_iteration_count;
+                                        flags = frame.flags;
+                                        code_block_ptr = &*frame.code_block;
+                                        let bytes = &frame.code_block.bytecode.bytes;
+                                        bytes_ptr = bytes.as_ptr();
+                                        bytes_len = bytes.len();
+                                    }
+                                    if cur_ret_dst < RET_DISCARD {
+                                        unsafe {
+                                            *self
+                                                .vm
+                                                .stack
+                                                .stack
+                                                .get_unchecked_mut(rp + cur_ret_dst as usize) =
+                                                result;
+                                            fast_truncate_stack(&mut self.vm.stack.stack, cur_fp);
+                                        }
+                                        pc += 5;
+                                    } else if cur_ret_dst == RET_DISCARD {
+                                        drop(result);
+                                        unsafe {
+                                            fast_truncate_stack(&mut self.vm.stack.stack, cur_fp);
+                                        }
+                                        pc += 1;
+                                    } else {
+                                        unsafe {
+                                            *self.vm.stack.stack.get_unchecked_mut(cur_fp) = result;
+                                            fast_truncate_stack(
+                                                &mut self.vm.stack.stack,
+                                                cur_fp + 1,
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if !self.vm.return_value.is_object() {
+                                    self.vm.return_value =
+                                        unsafe { self.vm.stack.stack.get_unchecked(fp).clone() };
+                                }
+                                pc += 1;
+                                continue;
+                            }
+                        }
+                        Opcode::ReturnValue => {
+                            let src = read_u32!(bytes_ptr, pc + 1) as usize;
+                            if cur_is_fast {
+                                let mut result = std::mem::take(unsafe {
+                                    self.vm.stack.stack.get_unchecked_mut(rp + src)
+                                });
+                                if flags.contains(CallFrameFlags::CONSTRUCT) && !result.is_object()
+                                {
+                                    result = std::mem::take(unsafe {
+                                        self.vm.stack.stack.get_unchecked_mut(fp)
+                                    });
+                                }
+                                let cur_fp = fp;
+                                let cur_ret_dst = ret_dst;
+                                if let Some(prev) = fast_frames.pop() {
+                                    fp = prev.fp as usize;
+                                    rp = prev.rp as usize;
+                                    arg_count = prev.arg_count as usize;
+                                    pc = prev.pc as usize;
+                                    ret_dst = prev.ret_dst;
+                                    loop_iter = prev.loop_iteration_count;
+                                    flags = prev.flags;
+                                    code_block_ptr = prev.code_block;
+                                    let bytes = unsafe { &(*code_block_ptr).bytecode.bytes };
+                                    bytes_ptr = bytes.as_ptr();
+                                    bytes_len = bytes.len();
+                                } else {
+                                    cur_is_fast = false;
+                                    ret_dst = RET_TO_STACK;
+                                    let frame = self.vm.frame();
+                                    fp = frame.fp as usize;
+                                    rp = frame.rp as usize;
+                                    arg_count = frame.argument_count as usize;
+                                    pc = frame.pc as usize;
+                                    loop_iter = frame.loop_iteration_count;
+                                    flags = frame.flags;
+                                    code_block_ptr = &*frame.code_block;
+                                    let bytes = &frame.code_block.bytecode.bytes;
+                                    bytes_ptr = bytes.as_ptr();
+                                    bytes_len = bytes.len();
+                                }
+                                if cur_ret_dst < RET_DISCARD {
+                                    unsafe {
+                                        *self
+                                            .vm
+                                            .stack
+                                            .stack
+                                            .get_unchecked_mut(rp + cur_ret_dst as usize) = result;
+                                        fast_truncate_stack(&mut self.vm.stack.stack, cur_fp);
+                                    }
+                                    pc += 5;
+                                } else if cur_ret_dst == RET_DISCARD {
+                                    drop(result);
+                                    unsafe {
+                                        fast_truncate_stack(&mut self.vm.stack.stack, cur_fp);
+                                    }
+                                    pc += 1;
+                                } else {
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(cur_fp) = result;
+                                        fast_truncate_stack(&mut self.vm.stack.stack, cur_fp + 1);
+                                    }
+                                }
+                                continue;
+                            } else if !flags.intersects(
+                                CallFrameFlags::CONSTRUCT
+                                    | CallFrameFlags::EXIT_EARLY
+                                    | CallFrameFlags::REUSE_ON_RETURN,
+                            ) {
+                                let result = std::mem::take(unsafe {
+                                    self.vm.stack.stack.get_unchecked_mut(rp + src)
+                                });
+                                unsafe {
+                                    *self.vm.stack.stack.get_unchecked_mut(fp) = result;
+                                    fast_truncate_stack(&mut self.vm.stack.stack, fp + 1);
+                                }
+                                self.vm.frames.pop();
+                                let frame = self.vm.frame();
+                                fp = frame.fp as usize;
+                                rp = frame.rp as usize;
+                                arg_count = frame.argument_count as usize;
+                                pc = frame.pc as usize;
+                                loop_iter = frame.loop_iteration_count;
+                                flags = frame.flags;
+                                code_block_ptr = &*frame.code_block;
+                                let bytes = &frame.code_block.bytecode.bytes;
+                                bytes_ptr = bytes.as_ptr();
+                                bytes_len = bytes.len();
+                                continue;
+                            }
+                        }
+                        Opcode::Return => {
+                            if cur_is_fast {
+                                let result = self.vm.take_return_value();
+                                let cur_fp = fp;
+                                let cur_ret_dst = ret_dst;
+                                if let Some(prev) = fast_frames.pop() {
+                                    fp = prev.fp as usize;
+                                    rp = prev.rp as usize;
+                                    arg_count = prev.arg_count as usize;
+                                    pc = prev.pc as usize;
+                                    ret_dst = prev.ret_dst;
+                                    loop_iter = prev.loop_iteration_count;
+                                    flags = prev.flags;
+                                    code_block_ptr = prev.code_block;
+                                    let bytes = unsafe { &(*code_block_ptr).bytecode.bytes };
+                                    bytes_ptr = bytes.as_ptr();
+                                    bytes_len = bytes.len();
+                                } else {
+                                    cur_is_fast = false;
+                                    ret_dst = RET_TO_STACK;
+                                    let frame = self.vm.frame();
+                                    fp = frame.fp as usize;
+                                    rp = frame.rp as usize;
+                                    arg_count = frame.argument_count as usize;
+                                    pc = frame.pc as usize;
+                                    loop_iter = frame.loop_iteration_count;
+                                    flags = frame.flags;
+                                    code_block_ptr = &*frame.code_block;
+                                    let bytes = &frame.code_block.bytecode.bytes;
+                                    bytes_ptr = bytes.as_ptr();
+                                    bytes_len = bytes.len();
+                                }
+                                if cur_ret_dst < RET_DISCARD {
+                                    unsafe {
+                                        *self
+                                            .vm
+                                            .stack
+                                            .stack
+                                            .get_unchecked_mut(rp + cur_ret_dst as usize) = result;
+                                        fast_truncate_stack(&mut self.vm.stack.stack, cur_fp);
+                                    }
+                                    pc += 5;
+                                } else if cur_ret_dst == RET_DISCARD {
+                                    drop(result);
+                                    unsafe {
+                                        fast_truncate_stack(&mut self.vm.stack.stack, cur_fp);
+                                    }
+                                    pc += 1;
+                                } else {
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(cur_fp) = result;
+                                        fast_truncate_stack(&mut self.vm.stack.stack, cur_fp + 1);
+                                    }
+                                }
+                                continue;
+                            } else if !flags.intersects(
+                                CallFrameFlags::EXIT_EARLY | CallFrameFlags::REUSE_ON_RETURN,
+                            ) {
+                                let result = self.vm.take_return_value();
+                                unsafe {
+                                    *self.vm.stack.stack.get_unchecked_mut(fp) = result;
+                                    fast_truncate_stack(&mut self.vm.stack.stack, fp + 1);
+                                }
+                                self.vm.frames.pop();
+                                let frame = self.vm.frame();
+                                fp = frame.fp as usize;
+                                rp = frame.rp as usize;
+                                arg_count = frame.argument_count as usize;
+                                pc = frame.pc as usize;
+                                loop_iter = frame.loop_iteration_count;
+                                flags = frame.flags;
+                                code_block_ptr = &*frame.code_block;
+                                let bytes = &frame.code_block.bytecode.bytes;
+                                bytes_ptr = bytes.as_ptr();
+                                bytes_len = bytes.len();
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    safepoint!(safepoint_ticks);
+                    if cur_is_fast {
+                        materialize_fast_frames(
+                            &mut self.vm,
+                            &mut fast_frames,
+                            FastFrame {
+                                fp: fp as u32,
+                                rp: rp as u32,
+                                arg_count: arg_count as u32,
+                                pc: pc as u32,
+                                ret_dst,
+                                loop_iteration_count: loop_iter,
+                                code_block: code_block_ptr,
+                                flags,
+                            },
+                        );
+                    } else {
+                        let frame = unsafe { self.vm.frames.last_mut().unwrap_unchecked() };
+                        frame.pc = pc as u32;
+                        frame.loop_iteration_count = loop_iter;
+                    }
+                    let flow = OPCODE_HANDLERS[byte as usize](self, pc);
+                    if let ControlFlow::Break(value) = flow {
+                        return value;
+                    }
+                    continue 'reload_frame;
+                }
             }
         }
-
-        CompletionRecord::Throw(JsError::from_native(JsNativeError::error()))
     }
 
     /// Tight inner dispatch loop taking pre-cached frame metadata from [`OrdinaryCallbackRunner`]
@@ -1136,8 +4843,8 @@ impl Context {
                     let byte = unsafe { *bytes_ptr.add(pc) };
                     let stack = &mut self.vm.stack.stack;
 
-                    match byte {
-                        b if b == Opcode::GetArgument as u8 => {
+                    match Opcode::decode(byte) {
+                        Opcode::GetArgument => {
                             // SAFETY: bytecode emitter guarantees valid 8-byte operands and in-bounds register.
                             let (idx, dst) = unsafe {
                                 (
@@ -1158,7 +4865,7 @@ impl Context {
                             pc += 9;
                             continue;
                         }
-                        b if b == Opcode::Move as u8 => {
+                        Opcode::Move => {
                             // SAFETY: bytecode emitter guarantees valid 8-byte register operands.
                             let (dst, src) = unsafe {
                                 (
@@ -1174,7 +4881,7 @@ impl Context {
                             pc += 9;
                             continue;
                         }
-                        b if b == Opcode::StoreZero as u8 => {
+                        Opcode::StoreZero => {
                             // SAFETY: valid 4-byte register operand emitted by bytecode compiler.
                             let dst = unsafe {
                                 bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize
@@ -1186,7 +4893,7 @@ impl Context {
                             pc += 5;
                             continue;
                         }
-                        b if b == Opcode::StoreOne as u8 => {
+                        Opcode::StoreOne => {
                             // SAFETY: valid 4-byte register operand emitted by bytecode compiler.
                             let dst = unsafe {
                                 bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize
@@ -1198,7 +4905,7 @@ impl Context {
                             pc += 5;
                             continue;
                         }
-                        b if b == Opcode::StoreInt8 as u8 => {
+                        Opcode::StoreInt8 => {
                             // SAFETY: valid 5-byte operands emitted by bytecode compiler.
                             let (dst, val) = unsafe {
                                 (
@@ -1213,7 +4920,7 @@ impl Context {
                             pc += 6;
                             continue;
                         }
-                        b if b == Opcode::Add as u8 => {
+                        Opcode::Add => {
                             // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
                             let (dst, lhs_r, rhs_r) = unsafe {
                                 (
@@ -1252,7 +4959,7 @@ impl Context {
                                 continue;
                             }
                         }
-                        b if b == Opcode::Sub as u8 => {
+                        Opcode::Sub => {
                             // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
                             let (dst, lhs_r, rhs_r) = unsafe {
                                 (
@@ -1291,7 +4998,7 @@ impl Context {
                                 continue;
                             }
                         }
-                        b if b == Opcode::Mul as u8 => {
+                        Opcode::Mul => {
                             // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
                             let (dst, lhs_r, rhs_r) = unsafe {
                                 (
@@ -1330,7 +5037,7 @@ impl Context {
                                 continue;
                             }
                         }
-                        b if b == Opcode::Mod as u8 => {
+                        Opcode::Mod => {
                             // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
                             let (dst, lhs_r, rhs_r) = unsafe {
                                 (
@@ -1375,7 +5082,7 @@ impl Context {
                                 continue;
                             }
                         }
-                        b if b == Opcode::StrictEq as u8 => {
+                        Opcode::StrictEq => {
                             // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
                             let (dst, lhs_r, rhs_r) = unsafe {
                                 (
@@ -1397,7 +5104,7 @@ impl Context {
                             pc += 13;
                             continue;
                         }
-                        b if b == Opcode::StrictNotEq as u8 => {
+                        Opcode::StrictNotEq => {
                             // SAFETY: valid 12-byte register operands emitted by bytecode compiler.
                             let (dst, lhs_r, rhs_r) = unsafe {
                                 (
@@ -1419,7 +5126,7 @@ impl Context {
                             pc += 13;
                             continue;
                         }
-                        b if b == Opcode::ReturnValue as u8 && fast_return => {
+                        Opcode::ReturnValue if fast_return => {
                             // SAFETY: valid 4-byte register operand emitted by bytecode compiler.
                             let src = unsafe {
                                 bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize

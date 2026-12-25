@@ -233,6 +233,69 @@ impl Operation for SetPropertyByName {
     const COST: u8 = 4;
 }
 
+/// `SetThisPropertyByName` implements the Opcode Operation for `Opcode::SetThisPropertyByName`.
+///
+/// Operation:
+///  - Sets a property by name directly on the current frame's `this` binding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SetThisPropertyByName;
+
+impl SetThisPropertyByName {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (value, index): (RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        if context.vm.frame().has_this_value_cached() {
+            let fp = context.vm.frame().fp as usize;
+            let obj_val = &context.vm.stack.stack[fp];
+            if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+                let object_borrowed = obj_ref.borrow();
+                if let Some(slot) = ic
+                    .get_with_table::<true>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+                    && !slot.attributes.is_accessor_descriptor()
+                {
+                    let val = context.vm.get_register(value.into()).clone();
+                    let slot_idx = slot.index as usize;
+                    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                        object_borrowed.shape().with_prototype(|prototype| {
+                            let mut prototype =
+                                prototype.expect("prototype should have value").borrow_mut();
+                            prototype.properties_mut().storage[slot_idx] = val;
+                        });
+                    } else {
+                        drop(object_borrowed);
+                        obj_ref.borrow_mut().properties_mut().storage[slot_idx] = val;
+                    }
+                    return Ok(());
+                } else if object_borrowed.extensible
+                    && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
+                    && let Some((to_shape, expected_len)) =
+                        ic.get_transition(object_borrowed.shape())
+                    && object_borrowed.properties().storage.len() == expected_len
+                {
+                    let val = context.vm.get_register(value.into()).clone();
+                    drop(object_borrowed);
+                    let mut obj_mut = obj_ref.borrow_mut();
+                    let props = obj_mut.properties_mut();
+                    props.shape = to_shape;
+                    props.storage.push(val);
+                    return Ok(());
+                }
+            }
+        }
+        let this = crate::vm::opcode::This::resolve_value(context)?;
+        set_by_name(value, &this, &this, index, context)
+    }
+}
+
+impl Operation for SetThisPropertyByName {
+    const NAME: &'static str = "SetThisPropertyByName";
+    const INSTRUCTION: &'static str = "INST - SetThisPropertyByName";
+    const COST: u8 = 4;
+}
+
 /// `SetPropertyByValue` implements the Opcode Operation for `Opcode::SetPropertyByValue`
 ///
 /// Operation:
@@ -251,6 +314,41 @@ impl SetPropertyByValue {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
+        // Fast path for non-negative Integer32 indices on dense Arrays and TypedArrays:
+        // avoids cloning value/key/receiver/object and converting key to PropertyKey.
+        let key_ref = context.vm.get_register(key.into());
+        if let Some(idx_i32) = key_ref.as_i32()
+            && idx_i32 >= 0
+        {
+            let idx = idx_i32 as u32;
+            let obj_val = context.vm.get_register(object.into());
+            if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                let recv_val = context.vm.get_register(receiver.into());
+                let same_receiver = std::ptr::eq(obj_val, recv_val)
+                    || recv_val
+                        .as_object_borrowed()
+                        .is_some_and(|r| crate::JsObject::equals(&obj_ref, &r));
+                if same_receiver {
+                    let val_ref = context.vm.get_register(value.into());
+                    if obj_ref.is_array() {
+                        let mut object_borrowed = obj_ref.borrow_mut();
+                        if object_borrowed.extensible
+                            && object_borrowed
+                                .properties_mut()
+                                .set_dense_property(idx, val_ref)
+                        {
+                            return Ok(());
+                        }
+                    } else if let Some(ta) =
+                        obj_ref.downcast_ref::<crate::builtins::typed_array::TypedArray>()
+                        && ta.set_element_fast_u32(idx, val_ref)
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let value = context.vm.get_register(value.into()).clone();
         let key = context.vm.get_register(key.into()).clone();
         let receiver = context.vm.get_register(receiver.into()).clone();

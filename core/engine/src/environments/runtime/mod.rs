@@ -118,6 +118,12 @@ impl EnvironmentStack {
         self.depth as usize
     }
 
+    /// Returns `true` when there are no local or private environments on this stack.
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.depth == 0 && self.private_stack.is_empty()
+    }
+
     /// Get the environment at the given absolute index (0-based from root).
     ///
     /// Index 0 is the deepest (first pushed) environment in the chain.

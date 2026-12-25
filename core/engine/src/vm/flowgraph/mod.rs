@@ -209,6 +209,11 @@ impl CodeBlock {
                 | Instruction::GetLengthProperty { .. }
                 | Instruction::GetPropertyByName { .. }
                 | Instruction::PushMethodByName { .. }
+                | Instruction::PushThisMethodByName { .. }
+                | Instruction::GetThisPropertyByName { .. }
+                | Instruction::SetThisPropertyByName { .. }
+                | Instruction::PushGlobalFunc { .. }
+                | Instruction::ToInt32 { .. }
                 | Instruction::CallMethod1 { .. }
                 | Instruction::GetPropertyByValue { .. }
                 | Instruction::GetPropertyByValuePush { .. }
@@ -425,11 +430,6 @@ impl CodeBlock {
                 | Instruction::Reserved34
                 | Instruction::Reserved35
                 | Instruction::Reserved36
-                | Instruction::Reserved37
-                | Instruction::Reserved38
-                | Instruction::Reserved39
-                | Instruction::Reserved40
-                | Instruction::Reserved41
                 | Instruction::Reserved42
                 | Instruction::Reserved43
                 | Instruction::Reserved44

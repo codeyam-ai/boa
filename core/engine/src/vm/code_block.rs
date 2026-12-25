@@ -65,11 +65,42 @@ bitflags! {
 }
 
 impl CodeBlockFlags {
+    /// Mask of flags that disqualify a [`CodeBlock`] from the fast inline-frame call path.
+    pub(crate) const SLOW_CALL_MASK: Self = Self::IS_LAZY
+        .union(Self::IS_CLASS_CONSTRUCTOR)
+        .union(Self::HAS_BINDING_IDENTIFIER)
+        .union(Self::HAS_FUNCTION_SCOPE);
+
     /// Check if the [`CodeBlock`] has a function scope.
     #[must_use]
     pub(crate) fn has_function_scope(self) -> bool {
         self.contains(Self::HAS_FUNCTION_SCOPE)
     }
+}
+
+/// Precomputed zero-frame fast path for trivial leaf JS functions/methods.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LeafFastPath {
+    #[default]
+    None,
+    ReturnBool(bool),
+    ReturnNull,
+    ReturnUndefined,
+    ReturnI32(i32),
+    /// Body is `GetThisPropertyByName r, ic_idx; ReturnValue r;` (reads `this.<prop>`).
+    ReturnThisProp(u32),
+    /// Body is `GetThisPropertyByName r0, ic_idx; GetLengthProperty r1, r0, _; ReturnValue r1;`
+    /// (reads `this.<prop>.length` on an Array property).
+    ReturnThisPropLength(u32),
+    /// Body is `GetArgument 0, r_i; GetThisPropertyByName r0, ic_idx; GetPropertyByValue r1, r_i, r0, r0; ReturnValue r1;`
+    /// (reads `this.<prop>[arg0]` on a dense Array property).
+    ReturnThisPropAt(u32),
+    /// Body is `StoreFalse/StoreTrue r0; SetThisPropertyByName r0, ic_idx; CheckReturn; Return;`
+    /// (sets a boolean field on `this` and returns `undefined`).
+    SetThisPropBool(u32, bool),
+    /// Body is `GetArgument 0, r_a; GetThisPropertyByName r0, prop_ic; CallMethod1 _, r0, push_ic, r_a; CheckReturn; Return;`
+    /// (forwards a single-arg `.push(arg0)` onto an Array field on `this`).
+    ThisPropArrayPush(u32, u32),
 }
 
 // SAFETY: Nothing in CodeBlockFlags needs tracing, so this is safe.
@@ -141,6 +172,19 @@ pub struct CodeBlock {
     pub(crate) parameter_length: u32,
 
     pub(crate) register_count: u32,
+
+    /// Count (`0..=4`) of consecutive leading `GetArgument i, r_i` instructions that can be
+    /// skipped on fast-frame entry by placing arguments directly into `r_i`.
+    #[unsafe_ignore_trace]
+    pub(crate) simple_param_count: u8,
+
+    /// Destination register indices for the leading `simple_param_count` parameters.
+    #[unsafe_ignore_trace]
+    pub(crate) simple_param_regs: [u8; 4],
+
+    /// Optional zero-frame leaf execution pattern recognized at compile time.
+    #[unsafe_ignore_trace]
+    pub(crate) leaf_fast_path: LeafFastPath,
 
     /// `[[ThisMode]]`
     pub(crate) this_mode: ThisMode,
@@ -223,6 +267,9 @@ impl CodeBlock {
             flags: Cell::new(flags),
             length,
             register_count: 0,
+            simple_param_count: 0,
+            simple_param_regs: [0; 4],
+            leaf_fast_path: LeafFastPath::None,
             this_mode: ThisMode::Global,
             mapped_arguments_binding_indices: ThinVec::new(),
             parameter_length: 0,
@@ -845,6 +892,28 @@ impl CodeBlock {
                 let ic = &self.ic[u32::from(*ic_index) as usize];
                 format!("value:{value}, ic:{ic}")
             }
+            Instruction::PushGlobalFunc {
+                binding_index,
+                ic_index,
+            } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("binding:{binding_index}, ic:{ic}")
+            }
+            Instruction::GetThisPropertyByName { dst, ic_index } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("dst:{dst}, ic:{ic}")
+            }
+            Instruction::SetThisPropertyByName { value, ic_index } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("value:{value}, ic:{ic}")
+            }
+            Instruction::PushThisMethodByName { ic_index } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("ic:{ic}")
+            }
+            Instruction::ToInt32 { dst, src } => {
+                format!("dst:{dst}, src:{src}")
+            }
             Instruction::CallMethod1 {
                 dst,
                 object,
@@ -1126,11 +1195,6 @@ impl CodeBlock {
             | Instruction::Reserved34
             | Instruction::Reserved35
             | Instruction::Reserved36
-            | Instruction::Reserved37
-            | Instruction::Reserved38
-            | Instruction::Reserved39
-            | Instruction::Reserved40
-            | Instruction::Reserved41
             | Instruction::Reserved42 => unreachable!("Reserved opcodes are unreachable"),
         }
     }

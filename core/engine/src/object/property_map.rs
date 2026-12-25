@@ -477,6 +477,17 @@ impl IndexedProperties {
         }
     }
 
+    /// Pops the last element from dense indexed storage without converting to sparse.
+    #[inline]
+    pub(crate) fn pop_dense(&mut self) -> Option<JsValue> {
+        match self {
+            Self::DenseI32(vec) => vec.pop().map(JsValue::from),
+            Self::DenseF64(vec) => vec.pop().map(JsValue::from),
+            Self::DenseElement(vec) => vec.pop(),
+            Self::SparseElement(_) | Self::SparseProperty(_) => None,
+        }
+    }
+
     /// Transform this array into a sparse array if it isn't so already.
     pub(crate) fn transform_to_sparse(&mut self) {
         match &*self {
@@ -801,6 +812,42 @@ impl PropertyMap {
         }
     }
 
+    /// Fast indexed read for both dense and sparse value-only storage.
+    ///
+    /// When `proto_has_no_indices` is `true`, missing elements (holes or out-of-bounds
+    /// indices) resolve directly to `undefined` without walking the prototype chain.
+    #[inline]
+    pub(crate) fn get_fast_indexed_property(
+        &self,
+        index: u32,
+        proto_has_no_indices: bool,
+    ) -> Option<JsValue> {
+        let idx = index as usize;
+        match &self.indexed_properties {
+            IndexedProperties::DenseI32(properties) => match properties.get(idx) {
+                Some(&v) => Some(JsValue::from(v)),
+                None if proto_has_no_indices => Some(JsValue::undefined()),
+                None => None,
+            },
+            IndexedProperties::DenseF64(properties) => match properties.get(idx) {
+                Some(&v) => Some(JsValue::from(v)),
+                None if proto_has_no_indices => Some(JsValue::undefined()),
+                None => None,
+            },
+            IndexedProperties::DenseElement(properties) => match properties.get(idx) {
+                Some(v) => Some(v.clone()),
+                None if proto_has_no_indices => Some(JsValue::undefined()),
+                None => None,
+            },
+            IndexedProperties::SparseElement(map) => match map.get(&index) {
+                Some(v) => Some(v.clone()),
+                None if proto_has_no_indices => Some(JsValue::undefined()),
+                None => None,
+            },
+            IndexedProperties::SparseProperty(_) => None,
+        }
+    }
+
     pub(crate) fn set_dense_property(&mut self, index: u32, value: &JsValue) -> bool {
         let index = index as usize;
 
@@ -809,6 +856,10 @@ impl PropertyMap {
                 let Some(element) = properties.get_mut(index) else {
                     return false;
                 };
+                if let Some(n) = value.as_i32() {
+                    *element = n;
+                    return true;
+                }
 
                 // If it can fit in a i32 and the truncated version is
                 // equal to the original then it is an integer.

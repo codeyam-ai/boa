@@ -39,6 +39,7 @@ const BORROWFLAG_INIT: BorrowFlag = BorrowFlag(UNUSED);
 
 impl BorrowFlag {
     /// Check the current `BorrowState` of `BorrowFlag`.
+    #[inline(always)]
     const fn borrowed(self) -> BorrowState {
         match self.0 {
             UNUSED => BorrowState::Unused,
@@ -47,37 +48,49 @@ impl BorrowFlag {
         }
     }
 
-    /// Set the `BorrowFlag`'s state to writing.
-    const fn set_writing(self) -> Self {
-        Self(self.0 | WRITING)
-    }
-
     /// Increments the counter for a new borrow.
     ///
     /// # Panic
     ///  - This method will panic if the current `BorrowState` is writing.
     ///  - This method will panic after incrementing if the borrow count overflows.
-    #[inline]
+    #[inline(always)]
     fn add_reading(self) -> Self {
-        assert_ne!(self.borrowed(), BorrowState::Writing);
-        let flags = Self(self.0 + 1);
-
-        // This will fail if the borrow count overflows, which shouldn't happen,
-        // but let's be safe
-        {
-            assert_eq!(flags.borrowed(), BorrowState::Reading);
+        let next = self.0.wrapping_add(1);
+        if next == 0 || next == WRITING {
+            panic_borrow_overflow();
         }
-        flags
+        Self(next)
     }
 
     /// Decrements the counter to remove a borrow.
     ///
     /// # Panic
     ///  - This method will panic if the current `BorrowState` is not reading.
+    #[inline(always)]
     fn sub_reading(self) -> Self {
-        assert_eq!(self.borrowed(), BorrowState::Reading);
+        debug_assert_eq!(self.borrowed(), BorrowState::Reading);
         Self(self.0 - 1)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn panic_borrow_overflow() -> ! {
+    panic!("GcCell<T> borrow flag overflow or already mutably borrowed")
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_borrow_error(e: BorrowError) -> ! {
+    panic!("{e}")
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_borrow_mut_error(e: BorrowMutError) -> ! {
+    panic!("{e}")
 }
 
 impl Debug for BorrowFlag {
@@ -121,10 +134,11 @@ impl<T: ?Sized> GcRefCell<T> {
     /// # Panics
     ///
     /// Panics if the value is currently mutably borrowed.
+    #[inline(always)]
     pub fn borrow(&self) -> GcRef<'_, T> {
         match self.try_borrow() {
             Ok(value) => value,
-            Err(e) => panic!("{}", e),
+            Err(e) => panic_borrow_error(e),
         }
     }
 
@@ -137,10 +151,11 @@ impl<T: ?Sized> GcRefCell<T> {
     ///
     /// Panics if the value is currently borrowed.
     #[track_caller]
+    #[inline(always)]
     pub fn borrow_mut(&self) -> GcRefMut<'_, T> {
         match self.try_borrow_mut() {
             Ok(value) => value,
-            Err(e) => panic!("{}", e),
+            Err(e) => panic_borrow_mut_error(e),
         }
     }
 
@@ -155,11 +170,17 @@ impl<T: ?Sized> GcRefCell<T> {
     /// # Errors
     ///
     /// Returns an `Err` if the value is currently mutably borrowed.
+    #[inline(always)]
     pub fn try_borrow(&self) -> Result<GcRef<'_, T>, BorrowError> {
-        if self.borrow.get().borrowed() == BorrowState::Writing {
+        let cur = self.borrow.get().0;
+        let next = cur.wrapping_add(1);
+        if next == 0 {
             return Err(BorrowError);
         }
-        self.borrow.set(self.borrow.get().add_reading());
+        if next == WRITING {
+            panic_borrow_overflow();
+        }
+        self.borrow.set(BorrowFlag(next));
 
         // SAFETY: calling value on a rooted value may cause Undefined Behavior
         unsafe {
@@ -182,11 +203,12 @@ impl<T: ?Sized> GcRefCell<T> {
     /// # Errors
     ///
     /// Returns an `Err` if the value is currently borrowed.
+    #[inline(always)]
     pub fn try_borrow_mut(&self) -> Result<GcRefMut<'_, T>, BorrowMutError> {
-        if self.borrow.get().borrowed() != BorrowState::Unused {
+        if self.borrow.get().0 != UNUSED {
             return Err(BorrowMutError);
         }
-        self.borrow.set(self.borrow.get().set_writing());
+        self.borrow.set(BorrowFlag(WRITING));
 
         // SAFETY: This is safe as the value is rooted if it was not previously rooted,
         // so it cannot be dropped.
@@ -286,8 +308,8 @@ struct BorrowGcRef<'a> {
 }
 
 impl Drop for BorrowGcRef<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
-        debug_assert_eq!(self.borrow.get().borrowed(), BorrowState::Reading);
         self.borrow.set(self.borrow.get().sub_reading());
     }
 }
@@ -436,6 +458,7 @@ struct BorrowGcRefMut<'a> {
 }
 
 impl Drop for BorrowGcRefMut<'_> {
+    #[inline(always)]
     fn drop(&mut self) {
         debug_assert_eq!(self.borrow.get().borrowed(), BorrowState::Writing);
         self.borrow.set(BorrowFlag(UNUSED));

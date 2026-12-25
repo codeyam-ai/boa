@@ -56,11 +56,9 @@ pub(crate) struct This;
 
 impl This {
     #[inline(always)]
-    pub(super) fn operation(dst: RegisterOperand, context: &mut Context) -> JsResult<()> {
+    pub(crate) fn resolve_value(context: &mut Context) -> JsResult<JsValue> {
         if context.vm.frame().has_this_value_cached() {
-            let this = context.vm.stack.get_this(context.vm.frame());
-            context.vm.set_register(dst.into(), this);
-            return Ok(());
+            return Ok(context.vm.stack.get_this(context.vm.frame()));
         }
 
         let this = context
@@ -74,6 +72,12 @@ impl This {
             context.vm.frames.last().js_expect("frame must exist")?,
             this.clone(),
         );
+        Ok(this)
+    }
+
+    #[inline(always)]
+    pub(super) fn operation(dst: RegisterOperand, context: &mut Context) -> JsResult<()> {
+        let this = Self::resolve_value(context)?;
         context.vm.set_register(dst.into(), this);
         Ok(())
     }

@@ -2227,16 +2227,32 @@ generate_opcodes! {
     Reserved35 => Reserved,
     /// Reserved [`Opcode`].
     Reserved36 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved37 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved38 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved39 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved40 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved41 => Reserved,
+    /// Push `undefined` (`this`) and look up a global binding, pushing its value onto the stack
+    /// for a function call.
+    PushGlobalFunc {
+        binding_index: IndexOperand,
+        ic_index: IndexOperand
+    },
+    /// Read a property by name directly from the current frame's `this` binding.
+    GetThisPropertyByName {
+        dst: RegisterOperand,
+        ic_index: IndexOperand
+    },
+    /// Set a property by name directly on the current frame's `this` binding.
+    SetThisPropertyByName {
+        value: RegisterOperand,
+        ic_index: IndexOperand
+    },
+    /// Look up a method property by name on the current frame's `this` binding and push `this`
+    /// followed by the method onto the stack for a method call.
+    PushThisMethodByName {
+        ic_index: IndexOperand
+    },
+    /// Convert `src` via ECMAScript `ToInt32` and store the `i32` result in `dst`.
+    ToInt32 {
+        dst: RegisterOperand,
+        src: RegisterOperand
+    },
     /// Reserved [`Opcode`].
     Reserved42 => Reserved,
     /// Register-based 1-argument method call `dst = object.<ic>(arg)` for hot collection methods.

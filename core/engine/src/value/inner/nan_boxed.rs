@@ -189,6 +189,16 @@ mod bits {
     // The constant `-0` value.
     pub(super) const VALUE_NEGATIVE_ZERO: u64 = (-0f64).to_bits();
 
+    /// Checks that a value is a heap-allocated pointer (`Object`, `String`, `Symbol`, or `BigInt`).
+    ///
+    /// All four pointer tags occupy `0x7FFC..=0x7FFF` in the top 16 bits, while every non-pointer
+    /// value (`Float64` with canonical qNaN `0x7FF8`, `Integer32` `0x7FF9`, `Boolean` `0x7FFA`,
+    /// `Null`/`Undefined` `0x7FFB`) has `(value >> 50) != 0x1FFF`.
+    #[inline(always)]
+    pub(super) const fn is_pointer(value: u64) -> bool {
+        (value >> 50) == 0x1FFF
+    }
+
     /// Checks that a value is a valid boolean (either true or false).
     #[inline(always)]
     pub(super) const fn is_bool(value: u64) -> bool {
@@ -395,16 +405,11 @@ unsafe impl Trace for NanBoxedValue {
     }}
 }
 
-impl Clone for NanBoxedValue {
-    #[inline(always)]
-    fn clone(&self) -> Self {
-        // This way of inlining ensures the compiler
-        // knows it can convert the match into a
-        // jump table.
-        match self.value() & bits::MASK_KIND {
-            bits::MASK_OBJECT => unsafe {
-                mem::forget((*self.as_object_unchecked()).clone());
-            },
+impl NanBoxedValue {
+    #[cold]
+    #[inline(never)]
+    fn clone_non_object_pointer(&self, bits: u64) {
+        match bits & bits::MASK_KIND {
             bits::MASK_STRING => unsafe {
                 mem::forget((*self.as_string_unchecked()).clone());
             },
@@ -414,8 +419,39 @@ impl Clone for NanBoxedValue {
             bits::MASK_BIGINT => unsafe {
                 mem::forget((*self.as_bigint_unchecked()).clone());
             },
-            _ => {
-                // Rest of the variants don't need additional handling.
+            _ => unreachable!(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_non_object_pointer(&mut self, bits: u64) {
+        match bits & bits::MASK_KIND {
+            bits::MASK_STRING => {
+                unsafe { ManuallyDrop::into_inner(self.as_string_unchecked()) };
+            }
+            bits::MASK_SYMBOL => {
+                unsafe { ManuallyDrop::into_inner(self.as_symbol_unchecked()) };
+            }
+            bits::MASK_BIGINT => {
+                unsafe { ManuallyDrop::into_inner(self.as_bigint_unchecked()) };
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Clone for NanBoxedValue {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        let bits = self.value();
+        if bits::is_pointer(bits) {
+            if (bits & bits::MASK_KIND) == bits::MASK_OBJECT {
+                unsafe {
+                    mem::forget((*self.as_object_unchecked()).clone());
+                }
+            } else {
+                self.clone_non_object_pointer(bits);
             }
         }
 
@@ -590,6 +626,13 @@ impl NanBoxedValue {
     #[inline(always)]
     pub(crate) fn is_bigint(&self) -> bool {
         bits::is_bigint(self.value())
+    }
+
+    /// Returns true if a value is a heap-allocated pointer (`Object`, `String`, `Symbol`, `BigInt`).
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn is_pointer(&self) -> bool {
+        bits::is_pointer(self.value())
     }
 
     /// Returns true if a value is a boxed Object.
@@ -906,20 +949,13 @@ impl NanBoxedValue {
 impl Drop for NanBoxedValue {
     #[inline(always)]
     fn drop(&mut self) {
-        match self.value() & bits::MASK_KIND {
-            bits::MASK_OBJECT => {
+        let bits = self.value();
+        if bits::is_pointer(bits) {
+            if (bits & bits::MASK_KIND) == bits::MASK_OBJECT {
                 unsafe { ManuallyDrop::into_inner(self.as_object_unchecked()) };
+            } else {
+                self.drop_non_object_pointer(bits);
             }
-            bits::MASK_STRING => {
-                unsafe { ManuallyDrop::into_inner(self.as_string_unchecked()) };
-            }
-            bits::MASK_SYMBOL => {
-                unsafe { ManuallyDrop::into_inner(self.as_symbol_unchecked()) };
-            }
-            bits::MASK_BIGINT => {
-                unsafe { ManuallyDrop::into_inner(self.as_bigint_unchecked()) };
-            }
-            _ => {}
         }
     }
 }

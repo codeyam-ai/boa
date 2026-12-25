@@ -57,6 +57,35 @@ impl GetNameGlobal {
         (dst, index, ic_index): (RegisterOperand, IndexOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        // Fast path: when the binding is global and there are no dynamic `with`/eval
+        // environments or shadowing global lexical declarations, probe the global object's
+        // IC directly without cloning `BindingLocator` or `JsObject`.
+        {
+            let frame = context.vm.frame();
+            let locator = &frame.code_block.bindings[usize::from(index)];
+            if locator.is_global() {
+                let global_env = frame.realm.environment();
+                if let Some(env) = frame.environments.current_declarative_ref(global_env)
+                    && !env.with()
+                    && !env.poisoned()
+                {
+                    let ic = &frame.code_block.ic[usize::from(ic_index)];
+                    if ic.is_absent_from_global_lexical(&frame.realm) {
+                        let global_obj = frame.realm.global_object();
+                        let object_borrowed = global_obj.borrow();
+                        if let Some((slot, result)) =
+                            ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
+                            && (!slot.attributes.has_get() || !result.is_object())
+                        {
+                            drop(object_borrowed);
+                            context.vm.set_register(dst.into(), result);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
         let mut binding_locator =
             context.vm.frame().code_block.bindings[usize::from(index)].clone();
         context.find_runtime_binding(&mut binding_locator)?;
@@ -129,6 +158,121 @@ impl GetNameGlobal {
 impl Operation for GetNameGlobal {
     const NAME: &'static str = "GetNameGlobal";
     const INSTRUCTION: &'static str = "INST - GetNameGlobal";
+    const COST: u8 = 4;
+}
+
+/// `PushGlobalFunc` implements the Opcode Operation for `Opcode::PushGlobalFunc`
+///
+/// Operation:
+///  - Push `undefined` (`this`) and look up a global binding, pushing its value onto the stack
+///    for a function call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PushGlobalFunc;
+
+impl PushGlobalFunc {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (index, ic_index): (IndexOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        {
+            let frame = context.vm.frame();
+            let locator = &frame.code_block.bindings[usize::from(index)];
+            if locator.is_global() {
+                let global_env = frame.realm.environment();
+                if let Some(env) = frame.environments.current_declarative_ref(global_env)
+                    && !env.with()
+                    && !env.poisoned()
+                {
+                    let ic = &frame.code_block.ic[usize::from(ic_index)];
+                    if ic.is_absent_from_global_lexical(&frame.realm) {
+                        let global_obj = frame.realm.global_object();
+                        let object_borrowed = global_obj.borrow();
+                        if let Some((slot, result)) =
+                            ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
+                            && (!slot.attributes.has_get() || !result.is_object())
+                        {
+                            drop(object_borrowed);
+                            context.vm.stack.push(JsValue::undefined());
+                            context.vm.stack.push(result);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut binding_locator =
+            context.vm.frame().code_block.bindings[usize::from(index)].clone();
+        context.find_runtime_binding(&mut binding_locator)?;
+
+        if binding_locator.is_global() {
+            let object = context.global_object();
+            let ic = &context.vm.frame().code_block().ic[usize::from(ic_index)];
+            let object_borrowed = object.borrow();
+            if let Some(slot) = ic.get(object_borrowed.shape()) {
+                let mut result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                    let prototype = object_borrowed
+                        .shape()
+                        .prototype()
+                        .expect("prototype should have value");
+                    let prototype = prototype.borrow();
+                    prototype.properties().storage[slot.index as usize].clone()
+                } else {
+                    object_borrowed.properties().storage[slot.index as usize].clone()
+                };
+
+                drop(object_borrowed);
+                if slot.attributes.has_get() && result.is_object() {
+                    result = result.as_object().expect("should contain getter").call(
+                        &object.clone().into(),
+                        &[],
+                        context,
+                    )?;
+                }
+                context.vm.stack.push(JsValue::undefined());
+                context.vm.stack.push(result);
+                return Ok(());
+            }
+
+            drop(object_borrowed);
+
+            let key: PropertyKey = ic.name.clone().into();
+            let context = &mut InternalMethodPropertyContext::new(context);
+            let Some(result) = object.__try_get__(&key, object.clone().into(), context)? else {
+                let name = binding_locator.name().to_std_string_escaped();
+                return Err(JsNativeError::reference()
+                    .with_message(format!("{name} is not defined"))
+                    .into());
+            };
+
+            let slot = *context.slot();
+            if slot.is_cacheable() {
+                let ic = &context.vm.frame().code_block.ic[usize::from(ic_index)];
+                let object_borrowed = object.borrow();
+                let shape = object_borrowed.shape();
+                ic.set(shape, slot);
+            }
+
+            context.vm.stack.push(JsValue::undefined());
+            context.vm.stack.push(result);
+            return Ok(());
+        }
+
+        let result = context.get_binding(&binding_locator)?.ok_or_else(|| {
+            let name = binding_locator.name().to_std_string_escaped();
+            JsNativeError::reference().with_message(format!("{name} is not defined"))
+        })?;
+
+        context.vm.stack.push(JsValue::undefined());
+        context.vm.stack.push(result);
+        Ok(())
+    }
+}
+
+impl Operation for PushGlobalFunc {
+    const NAME: &'static str = "PushGlobalFunc";
+    const INSTRUCTION: &'static str = "INST - PushGlobalFunc";
     const COST: u8 = 4;
 }
 

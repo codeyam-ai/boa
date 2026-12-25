@@ -85,7 +85,7 @@ pub(crate) fn get_by_name_value<const LENGTH: bool>(
     let context = &mut InternalMethodPropertyContext::new(context);
     let result = object.__get__(&key, receiver.clone(), context)?;
 
-    // Cache the property.
+    // Cache the property (own, direct prototype, or multi-hop ordinary prototype up to depth 4).
     let slot = *context.slot();
     if slot.is_cacheable() {
         let vm = &mut context.vm;
@@ -93,6 +93,17 @@ pub(crate) fn get_by_name_value<const LENGTH: bool>(
         let object_borrowed = object.borrow();
         let shape = object_borrowed.shape();
         ic.set_with_table::<false>(shape, slot, &mut vm.megamorphic_cache);
+    } else if slot
+        .attributes
+        .contains(SlotAttributes::PROTOTYPE | SlotAttributes::FOUND)
+        && let Some((proto_shapes, holder_slot)) =
+            crate::vm::inline_cache::collect_holder_proto_chain(&object, &key)
+    {
+        let vm = &mut context.vm;
+        let ic = &vm.frames.last().expect("frame").code_block.ic[usize::from(index)];
+        let object_borrowed = object.borrow();
+        let shape = object_borrowed.shape();
+        ic.set_proto_chain_with_table(shape, &proto_shapes, holder_slot, &mut vm.megamorphic_cache);
     }
 
     Ok(result)
@@ -116,6 +127,40 @@ fn get_by_value<const PUSH_KEY: bool>(
     ),
     context: &mut Context,
 ) -> JsResult<()> {
+    // Fast path for non-negative Integer32 indices: avoids cloning base/key/receiver,
+    // calling `base_class()`, and allocating a `PropertyKey` on dense Arrays, TypedArrays,
+    // and Strings.
+    let key_ref = context.vm.get_register(key.into());
+    if let Some(idx_i32) = key_ref.as_i32()
+        && idx_i32 >= 0
+    {
+        let idx = idx_i32 as u32;
+        let fast_val = {
+            let base_ref = context.vm.get_register(object.into());
+            if let Some(obj_ref) = base_ref.as_object_borrowed() {
+                if obj_ref.is_array() {
+                    obj_ref.borrow().properties().get_dense_property(idx)
+                } else {
+                    obj_ref
+                        .downcast_ref::<crate::builtins::typed_array::TypedArray>()
+                        .map(|ta| ta.get_element_fast_u32(idx))
+                }
+            } else {
+                base_ref.as_string().map(|string| {
+                    string
+                        .code_unit_at(idx as usize)
+                        .map_or_else(JsValue::undefined, |char| {
+                            js_string!([char].as_slice()).into()
+                        })
+                })
+            }
+        };
+        if let Some(element) = fast_val {
+            context.vm.set_register(dst.into(), element);
+            return Ok(());
+        }
+    }
+
     let key_value = context.vm.get_register(key.into()).clone();
     let base = context.vm.get_register(object.into()).clone();
     let object = base.base_class(context)?;
@@ -318,6 +363,93 @@ impl PushMethodByName {
 impl Operation for PushMethodByName {
     const NAME: &'static str = "PushMethodByName";
     const INSTRUCTION: &'static str = "INST - PushMethodByName";
+    const COST: u8 = 4;
+}
+
+/// `GetThisPropertyByName` implements the Opcode Operation for `Opcode::GetThisPropertyByName`.
+///
+/// Operation:
+///  - Read a property by name directly from the current frame's `this` binding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GetThisPropertyByName;
+
+impl GetThisPropertyByName {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, index): (RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        if context.vm.frame().has_this_value_cached() {
+            let fp = context.vm.frame().fp as usize;
+            let obj_val = &context.vm.stack.stack[fp];
+            if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+                let object_borrowed = obj_ref.borrow();
+                if let Some((slot, result)) =
+                    ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
+                {
+                    drop(object_borrowed);
+                    if !slot.attributes.has_get() || !result.is_object() {
+                        drop(obj_ref);
+                        context.vm.set_register(dst.into(), result);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let this = crate::vm::opcode::This::resolve_value(context)?;
+        get_by_name::<false>((dst, &this, &this, index), context)
+    }
+}
+
+impl Operation for GetThisPropertyByName {
+    const NAME: &'static str = "GetThisPropertyByName";
+    const INSTRUCTION: &'static str = "INST - GetThisPropertyByName";
+    const COST: u8 = 4;
+}
+
+/// `PushThisMethodByName` implements the Opcode Operation for `Opcode::PushThisMethodByName`.
+///
+/// Operation:
+///  - Look up a property by name on the current frame's `this` binding and push `this`
+///    followed by the property value onto the stack for a method call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PushThisMethodByName;
+
+impl PushThisMethodByName {
+    #[inline(always)]
+    pub(crate) fn operation(index: IndexOperand, context: &mut Context) -> JsResult<()> {
+        if context.vm.frame().has_this_value_cached() {
+            let fp = context.vm.frame().fp as usize;
+            let obj_val = &context.vm.stack.stack[fp];
+            if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+                let object_borrowed = obj_ref.borrow();
+                if let Some((slot, result)) =
+                    ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
+                {
+                    drop(object_borrowed);
+                    if !slot.attributes.has_get() || !result.is_object() {
+                        let this_val = obj_val.clone();
+                        drop(obj_ref);
+                        context.vm.stack.push(this_val);
+                        context.vm.stack.push(result);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let this = crate::vm::opcode::This::resolve_value(context)?;
+        let result = get_by_name_value::<false>(&this, &this, index, context)?;
+        context.vm.stack.push(this);
+        context.vm.stack.push(result);
+        Ok(())
+    }
+}
+
+impl Operation for PushThisMethodByName {
+    const NAME: &'static str = "PushThisMethodByName";
+    const INSTRUCTION: &'static str = "INST - PushThisMethodByName";
     const COST: u8 = 4;
 }
 
