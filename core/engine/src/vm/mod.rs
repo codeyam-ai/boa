@@ -1412,22 +1412,40 @@ impl Context {
                 }
             }
 
+            #[inline(always)]
+            fn is_push_reg_opcode(byte: u8) -> bool {
+                byte == Opcode::PushFromRegister as u8 || byte == Opcode::PushFromRegisterTake as u8
+            }
+
+            #[inline(always)]
+            unsafe fn read_or_take_reg(stack: &mut [JsValue], idx: usize, take: bool) -> JsValue {
+                if take {
+                    unsafe { std::ptr::replace(stack.as_mut_ptr().add(idx), JsValue::undefined()) }
+                } else {
+                    unsafe { stack.get_unchecked(idx).clone() }
+                }
+            }
+
             #[inline]
-            fn fast_set_prop_by_name(
-                stack: &[JsValue],
+            fn fast_set_prop_by_name<const TAKE: bool>(
+                stack: &mut [JsValue],
                 obj_idx: usize,
                 val_idx: usize,
                 ic: &InlineCache,
                 mega: &inline_cache::MegamorphicCache,
             ) -> bool {
-                let obj_val = unsafe { stack.get_unchecked(obj_idx) };
-                let Some(obj_ref) = obj_val.as_object_borrowed() else {
+                let base = stack.as_mut_ptr();
+                let Some(obj_ref) = (unsafe { (&*base.add(obj_idx)).as_object_borrowed() }) else {
                     return false;
                 };
                 let borrowed = obj_ref.borrow();
                 if let Some(slot) = ic.get_with_table::<true>(borrowed.shape(), mega) {
                     if !slot.attributes.is_accessor_descriptor() {
-                        let val = unsafe { stack.get_unchecked(val_idx).clone() };
+                        let val = if TAKE {
+                            unsafe { std::ptr::replace(base.add(val_idx), JsValue::undefined()) }
+                        } else {
+                            unsafe { (&*base.add(val_idx)).clone() }
+                        };
                         let slot_idx = slot.index as usize;
                         if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
                             borrowed.shape().with_prototype(|prototype| {
@@ -1446,7 +1464,11 @@ impl Context {
                     && let Some((to_shape, expected_len)) = ic.get_transition(borrowed.shape())
                     && borrowed.properties().storage.len() == expected_len
                 {
-                    let val = unsafe { stack.get_unchecked(val_idx).clone() };
+                    let val = if TAKE {
+                        unsafe { std::ptr::replace(base.add(val_idx), JsValue::undefined()) }
+                    } else {
+                        unsafe { (&*base.add(val_idx)).clone() }
+                    };
                     drop(borrowed);
                     let mut obj_mut = obj_ref.borrow_mut();
                     let props = obj_mut.properties_mut();
@@ -1644,6 +1666,18 @@ impl Context {
                             pc += 9;
                             continue;
                         }
+                        Opcode::MoveTake => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let src = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let base = self.vm.stack.stack.as_mut_ptr();
+                            unsafe {
+                                let val =
+                                    std::ptr::replace(base.add(rp + src), JsValue::undefined());
+                                write_reg_cold(base.add(rp + dst), val);
+                            }
+                            pc += 9;
+                            continue;
+                        }
                         Opcode::StoreZero => {
                             let dst = read_u32!(bytes_ptr, pc + 1) as usize;
                             unsafe {
@@ -1828,6 +1862,18 @@ impl Context {
                             pc += 5;
                             continue;
                         }
+                        Opcode::SetAccumulatorTake => {
+                            let src = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val = unsafe {
+                                std::ptr::replace(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + src),
+                                    JsValue::undefined(),
+                                )
+                            };
+                            self.vm.return_value = val;
+                            pc += 5;
+                            continue;
+                        }
                         Opcode::GetArgument => {
                             let idx = read_u32!(bytes_ptr, pc + 1) as usize;
                             let dst = read_u32!(bytes_ptr, pc + 5) as usize;
@@ -1870,6 +1916,18 @@ impl Context {
                             let src = read_u32!(bytes_ptr, pc + 1) as usize;
                             let val =
                                 unsafe { self.vm.stack.stack.get_unchecked(rp + src).clone() };
+                            self.vm.stack.stack.push(val);
+                            pc += 5;
+                            continue;
+                        }
+                        Opcode::PushFromRegisterTake => {
+                            let src = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val = unsafe {
+                                std::ptr::replace(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + src),
+                                    JsValue::undefined(),
+                                )
+                            };
                             self.vm.stack.stack.push(val);
                             pc += 5;
                             continue;
@@ -2693,8 +2751,25 @@ impl Context {
                                 let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
                                 let ic_idx = read_u32!(bytes_ptr, pc + 5) as usize;
                                 let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
-                                if fast_set_prop_by_name(
-                                    &self.vm.stack.stack,
+                                if fast_set_prop_by_name::<false>(
+                                    &mut self.vm.stack.stack,
+                                    fp,
+                                    rp + val_r,
+                                    ic,
+                                    &self.vm.megamorphic_cache,
+                                ) {
+                                    pc += 9;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::SetThisPropertyByNameTake => {
+                            if flags.contains(CallFrameFlags::THIS_VALUE_CACHED) {
+                                let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                                let ic_idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                                let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                                if fast_set_prop_by_name::<true>(
+                                    &mut self.vm.stack.stack,
                                     fp,
                                     rp + val_r,
                                     ic,
@@ -2716,46 +2791,64 @@ impl Context {
                                         .get_value_with_table(&borrowed, &self.vm.megamorphic_cache)
                                         && (!slot.attributes.has_get() || !result.is_object())
                                     {
-                                        let fused_info: Option<(usize, usize, usize, usize)> =
+                                        let fused_info: Option<(usize, usize, usize, u8, usize)> =
                                             if pc + 10 <= bytes_len
                                                 && unsafe { *bytes_ptr.add(pc + 5) }
                                                     == Opcode::Call as u8
                                                 && read_u32!(bytes_ptr, pc + 6) == 0
                                             {
-                                                Some((0, 0, 0, pc + 10))
+                                                Some((0, 0, 0, 0, pc + 10))
                                             } else if pc + 15 <= bytes_len
-                                                && unsafe { *bytes_ptr.add(pc + 5) }
-                                                    == Opcode::PushFromRegister as u8
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 5)
+                                                })
                                                 && unsafe { *bytes_ptr.add(pc + 10) }
                                                     == Opcode::Call as u8
                                                 && read_u32!(bytes_ptr, pc + 11) == 1
                                             {
+                                                let take_mask = u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 5) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                );
                                                 Some((
                                                     1,
                                                     read_u32!(bytes_ptr, pc + 6) as usize,
                                                     0,
+                                                    take_mask,
                                                     pc + 15,
                                                 ))
                                             } else if pc + 20 <= bytes_len
-                                                && unsafe { *bytes_ptr.add(pc + 5) }
-                                                    == Opcode::PushFromRegister as u8
-                                                && unsafe { *bytes_ptr.add(pc + 10) }
-                                                    == Opcode::PushFromRegister as u8
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 5)
+                                                })
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 10)
+                                                })
                                                 && unsafe { *bytes_ptr.add(pc + 15) }
                                                     == Opcode::Call as u8
                                                 && read_u32!(bytes_ptr, pc + 16) == 2
                                             {
+                                                let take_mask = u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 5) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                ) | (u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 10) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                ) << 1);
                                                 Some((
                                                     2,
                                                     read_u32!(bytes_ptr, pc + 6) as usize,
                                                     read_u32!(bytes_ptr, pc + 11) as usize,
+                                                    take_mask,
                                                     pc + 20,
                                                 ))
                                             } else {
                                                 None
                                             };
 
-                                        if let Some((argc, a0_r, a1_r, next_pc)) = fused_info {
+                                        if let Some((argc, a0_r, a1_r, take_mask, next_pc)) =
+                                            fused_info
+                                        {
                                             let caller_realm_addr =
                                                 self.vm.frame().realm.addr() as usize;
                                             if let Some(info) =
@@ -2830,11 +2923,11 @@ impl Context {
                                                         ),
                                                         1 => {
                                                             let mut args = [unsafe {
-                                                                self.vm
-                                                                    .stack
-                                                                    .stack
-                                                                    .get_unchecked(rp + a0_r)
-                                                                    .clone()
+                                                                read_or_take_reg(
+                                                                    &mut self.vm.stack.stack,
+                                                                    rp + a0_r,
+                                                                    (take_mask & 1) != 0,
+                                                                )
                                                             }];
                                                             push_call_frame_slots(
                                                                 &mut self.vm.stack.stack,
@@ -2845,22 +2938,21 @@ impl Context {
                                                             )
                                                         }
                                                         _ => {
-                                                            let mut args = [
-                                                                unsafe {
-                                                                    self.vm
-                                                                        .stack
-                                                                        .stack
-                                                                        .get_unchecked(rp + a0_r)
-                                                                        .clone()
-                                                                },
-                                                                unsafe {
-                                                                    self.vm
-                                                                        .stack
-                                                                        .stack
-                                                                        .get_unchecked(rp + a1_r)
-                                                                        .clone()
-                                                                },
-                                                            ];
+                                                            let a0 = unsafe {
+                                                                read_or_take_reg(
+                                                                    &mut self.vm.stack.stack,
+                                                                    rp + a0_r,
+                                                                    (take_mask & 1) != 0,
+                                                                )
+                                                            };
+                                                            let a1 = unsafe {
+                                                                read_or_take_reg(
+                                                                    &mut self.vm.stack.stack,
+                                                                    rp + a1_r,
+                                                                    (take_mask & 2) != 0,
+                                                                )
+                                                            };
+                                                            let mut args = [a0, a1];
                                                             push_call_frame_slots(
                                                                 &mut self.vm.stack.stack,
                                                                 this_val,
@@ -2975,8 +3067,24 @@ impl Context {
                             let obj_r = read_u32!(bytes_ptr, pc + 5) as usize;
                             let ic_idx = read_u32!(bytes_ptr, pc + 9) as usize;
                             let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
-                            if fast_set_prop_by_name(
-                                &self.vm.stack.stack,
+                            if fast_set_prop_by_name::<false>(
+                                &mut self.vm.stack.stack,
+                                rp + obj_r,
+                                rp + val_r,
+                                ic,
+                                &self.vm.megamorphic_cache,
+                            ) {
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::SetPropertyByNameTake => {
+                            let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let obj_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let ic_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
+                            if fast_set_prop_by_name::<true>(
+                                &mut self.vm.stack.stack,
                                 rp + obj_r,
                                 rp + val_r,
                                 ic,
@@ -2997,44 +3105,55 @@ impl Context {
                                     ic.get_value_with_table(&borrowed, &self.vm.megamorphic_cache)
                                     && (!slot.attributes.has_get() || !result.is_object())
                                 {
-                                    let fused_info: Option<(usize, usize, usize, usize)> = if pc
+                                    let fused_info: Option<(usize, usize, usize, u8, usize)> = if pc
                                         + 14
                                         <= bytes_len
                                         && unsafe { *bytes_ptr.add(pc + 9) } == Opcode::Call as u8
                                         && read_u32!(bytes_ptr, pc + 10) == 0
                                     {
-                                        Some((0, 0, 0, pc + 14))
+                                        Some((0, 0, 0, 0, pc + 14))
                                     } else if pc + 19 <= bytes_len
-                                        && unsafe { *bytes_ptr.add(pc + 9) }
-                                            == Opcode::PushFromRegister as u8
+                                        && is_push_reg_opcode(unsafe { *bytes_ptr.add(pc + 9) })
                                         && unsafe { *bytes_ptr.add(pc + 14) } == Opcode::Call as u8
                                         && read_u32!(bytes_ptr, pc + 15) == 1
                                     {
+                                        let take_mask = u8::from(
+                                            unsafe { *bytes_ptr.add(pc + 9) }
+                                                == Opcode::PushFromRegisterTake as u8,
+                                        );
                                         Some((
                                             1,
                                             read_u32!(bytes_ptr, pc + 10) as usize,
                                             0,
+                                            take_mask,
                                             pc + 19,
                                         ))
                                     } else if pc + 24 <= bytes_len
-                                        && unsafe { *bytes_ptr.add(pc + 9) }
-                                            == Opcode::PushFromRegister as u8
-                                        && unsafe { *bytes_ptr.add(pc + 14) }
-                                            == Opcode::PushFromRegister as u8
+                                        && is_push_reg_opcode(unsafe { *bytes_ptr.add(pc + 9) })
+                                        && is_push_reg_opcode(unsafe { *bytes_ptr.add(pc + 14) })
                                         && unsafe { *bytes_ptr.add(pc + 19) } == Opcode::Call as u8
                                         && read_u32!(bytes_ptr, pc + 20) == 2
                                     {
+                                        let take_mask = u8::from(
+                                            unsafe { *bytes_ptr.add(pc + 9) }
+                                                == Opcode::PushFromRegisterTake as u8,
+                                        ) | (u8::from(
+                                            unsafe { *bytes_ptr.add(pc + 14) }
+                                                == Opcode::PushFromRegisterTake as u8,
+                                        ) << 1);
                                         Some((
                                             2,
                                             read_u32!(bytes_ptr, pc + 10) as usize,
                                             read_u32!(bytes_ptr, pc + 15) as usize,
+                                            take_mask,
                                             pc + 24,
                                         ))
                                     } else {
                                         None
                                     };
 
-                                    if let Some((argc, a0_r, a1_r, next_pc)) = fused_info {
+                                    if let Some((argc, a0_r, a1_r, take_mask, next_pc)) = fused_info
+                                    {
                                         let caller_realm_addr =
                                             self.vm.frame().realm.addr() as usize;
                                         if let Some(info) =
@@ -3108,11 +3227,11 @@ impl Context {
                                                     ),
                                                     1 => {
                                                         let mut args = [unsafe {
-                                                            self.vm
-                                                                .stack
-                                                                .stack
-                                                                .get_unchecked(rp + a0_r)
-                                                                .clone()
+                                                            read_or_take_reg(
+                                                                &mut self.vm.stack.stack,
+                                                                rp + a0_r,
+                                                                (take_mask & 1) != 0,
+                                                            )
                                                         }];
                                                         push_call_frame_slots(
                                                             &mut self.vm.stack.stack,
@@ -3123,22 +3242,21 @@ impl Context {
                                                         )
                                                     }
                                                     _ => {
-                                                        let mut args = [
-                                                            unsafe {
-                                                                self.vm
-                                                                    .stack
-                                                                    .stack
-                                                                    .get_unchecked(rp + a0_r)
-                                                                    .clone()
-                                                            },
-                                                            unsafe {
-                                                                self.vm
-                                                                    .stack
-                                                                    .stack
-                                                                    .get_unchecked(rp + a1_r)
-                                                                    .clone()
-                                                            },
-                                                        ];
+                                                        let a0 = unsafe {
+                                                            read_or_take_reg(
+                                                                &mut self.vm.stack.stack,
+                                                                rp + a0_r,
+                                                                (take_mask & 1) != 0,
+                                                            )
+                                                        };
+                                                        let a1 = unsafe {
+                                                            read_or_take_reg(
+                                                                &mut self.vm.stack.stack,
+                                                                rp + a1_r,
+                                                                (take_mask & 2) != 0,
+                                                            )
+                                                        };
+                                                        let mut args = [a0, a1];
                                                         push_call_frame_slots(
                                                             &mut self.vm.stack.stack,
                                                             this_val,
@@ -3390,14 +3508,14 @@ impl Context {
                                             drop(borrowed);
 
                                             // Fuse `PushGlobalFunc` + argument pushes + `Call(0..4)`,
-                                            // including `(PushFromRegister + StoreInt8 + PushFromRegister + Call(2))`.
+                                            // including `(PushFromRegister[Take] + StoreInt8 + PushFromRegister[Take] + Call(2))`.
                                             enum FusedGlobalArgs {
                                                 Zero(usize),
-                                                One(usize, usize),
-                                                Two(usize, usize, usize),
-                                                RegAndInt8(usize, usize, i8, usize),
-                                                Three(usize, usize, usize, usize),
-                                                Four(usize, usize, usize, usize, usize),
+                                                One(usize, u8, usize),
+                                                Two(usize, usize, u8, usize),
+                                                RegAndInt8(usize, usize, i8, u8, usize),
+                                                Three(usize, usize, usize, u8, usize),
+                                                Four(usize, usize, usize, usize, u8, usize),
                                             }
                                             let fused = if pc + 14 <= bytes_len
                                                 && unsafe { *bytes_ptr.add(pc + 9) }
@@ -3406,37 +3524,55 @@ impl Context {
                                             {
                                                 Some(FusedGlobalArgs::Zero(pc + 14))
                                             } else if pc + 19 <= bytes_len
-                                                && unsafe { *bytes_ptr.add(pc + 9) }
-                                                    == Opcode::PushFromRegister as u8
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 9)
+                                                })
                                                 && unsafe { *bytes_ptr.add(pc + 14) }
                                                     == Opcode::Call as u8
                                                 && read_u32!(bytes_ptr, pc + 15) == 1
                                             {
+                                                let tm = u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 9) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                );
                                                 Some(FusedGlobalArgs::One(
                                                     read_u32!(bytes_ptr, pc + 10) as usize,
+                                                    tm,
                                                     pc + 19,
                                                 ))
                                             } else if pc + 24 <= bytes_len
-                                                && unsafe { *bytes_ptr.add(pc + 9) }
-                                                    == Opcode::PushFromRegister as u8
-                                                && unsafe { *bytes_ptr.add(pc + 14) }
-                                                    == Opcode::PushFromRegister as u8
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 9)
+                                                })
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 14)
+                                                })
                                                 && unsafe { *bytes_ptr.add(pc + 19) }
                                                     == Opcode::Call as u8
                                                 && read_u32!(bytes_ptr, pc + 20) == 2
                                             {
+                                                let tm = u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 9) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                ) | (u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 14) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                ) << 1);
                                                 Some(FusedGlobalArgs::Two(
                                                     read_u32!(bytes_ptr, pc + 10) as usize,
                                                     read_u32!(bytes_ptr, pc + 15) as usize,
+                                                    tm,
                                                     pc + 24,
                                                 ))
                                             } else if pc + 30 <= bytes_len
-                                                && unsafe { *bytes_ptr.add(pc + 9) }
-                                                    == Opcode::PushFromRegister as u8
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 9)
+                                                })
                                                 && unsafe { *bytes_ptr.add(pc + 14) }
                                                     == Opcode::StoreInt8 as u8
-                                                && unsafe { *bytes_ptr.add(pc + 20) }
-                                                    == Opcode::PushFromRegister as u8
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 20)
+                                                })
                                                 && read_u32!(bytes_ptr, pc + 15)
                                                     == read_u32!(bytes_ptr, pc + 21)
                                                 && unsafe { *bytes_ptr.add(pc + 25) }
@@ -3449,47 +3585,87 @@ impl Context {
                                                         .cast::<i8>()
                                                         .read_unaligned()
                                                 };
+                                                let tm = u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 9) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                );
                                                 Some(FusedGlobalArgs::RegAndInt8(
                                                     read_u32!(bytes_ptr, pc + 10) as usize,
                                                     read_u32!(bytes_ptr, pc + 15) as usize,
                                                     imm,
+                                                    tm,
                                                     pc + 30,
                                                 ))
                                             } else if pc + 29 <= bytes_len
-                                                && unsafe { *bytes_ptr.add(pc + 9) }
-                                                    == Opcode::PushFromRegister as u8
-                                                && unsafe { *bytes_ptr.add(pc + 14) }
-                                                    == Opcode::PushFromRegister as u8
-                                                && unsafe { *bytes_ptr.add(pc + 19) }
-                                                    == Opcode::PushFromRegister as u8
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 9)
+                                                })
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 14)
+                                                })
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 19)
+                                                })
                                                 && unsafe { *bytes_ptr.add(pc + 24) }
                                                     == Opcode::Call as u8
                                                 && read_u32!(bytes_ptr, pc + 25) == 3
                                             {
+                                                let tm = u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 9) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                ) | (u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 14) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                ) << 1)
+                                                    | (u8::from(
+                                                        unsafe { *bytes_ptr.add(pc + 19) }
+                                                            == Opcode::PushFromRegisterTake as u8,
+                                                    ) << 2);
                                                 Some(FusedGlobalArgs::Three(
                                                     read_u32!(bytes_ptr, pc + 10) as usize,
                                                     read_u32!(bytes_ptr, pc + 15) as usize,
                                                     read_u32!(bytes_ptr, pc + 20) as usize,
+                                                    tm,
                                                     pc + 29,
                                                 ))
                                             } else if pc + 34 <= bytes_len
-                                                && unsafe { *bytes_ptr.add(pc + 9) }
-                                                    == Opcode::PushFromRegister as u8
-                                                && unsafe { *bytes_ptr.add(pc + 14) }
-                                                    == Opcode::PushFromRegister as u8
-                                                && unsafe { *bytes_ptr.add(pc + 19) }
-                                                    == Opcode::PushFromRegister as u8
-                                                && unsafe { *bytes_ptr.add(pc + 24) }
-                                                    == Opcode::PushFromRegister as u8
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 9)
+                                                })
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 14)
+                                                })
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 19)
+                                                })
+                                                && is_push_reg_opcode(unsafe {
+                                                    *bytes_ptr.add(pc + 24)
+                                                })
                                                 && unsafe { *bytes_ptr.add(pc + 29) }
                                                     == Opcode::Call as u8
                                                 && read_u32!(bytes_ptr, pc + 30) == 4
                                             {
+                                                let tm = u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 9) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                ) | (u8::from(
+                                                    unsafe { *bytes_ptr.add(pc + 14) }
+                                                        == Opcode::PushFromRegisterTake as u8,
+                                                ) << 1)
+                                                    | (u8::from(
+                                                        unsafe { *bytes_ptr.add(pc + 19) }
+                                                            == Opcode::PushFromRegisterTake as u8,
+                                                    ) << 2)
+                                                    | (u8::from(
+                                                        unsafe { *bytes_ptr.add(pc + 24) }
+                                                            == Opcode::PushFromRegisterTake as u8,
+                                                    ) << 3);
                                                 Some(FusedGlobalArgs::Four(
                                                     read_u32!(bytes_ptr, pc + 10) as usize,
                                                     read_u32!(bytes_ptr, pc + 15) as usize,
                                                     read_u32!(bytes_ptr, pc + 20) as usize,
                                                     read_u32!(bytes_ptr, pc + 25) as usize,
+                                                    tm,
                                                     pc + 34,
                                                 ))
                                             } else {
@@ -3499,13 +3675,15 @@ impl Context {
                                             if let Some(fused_args) = fused {
                                                 let (argc, next_pc) = match fused_args {
                                                     FusedGlobalArgs::Zero(np) => (0, np),
-                                                    FusedGlobalArgs::One(_, np) => (1, np),
-                                                    FusedGlobalArgs::Two(_, _, np)
-                                                    | FusedGlobalArgs::RegAndInt8(_, _, _, np) => {
+                                                    FusedGlobalArgs::One(_, _, np) => (1, np),
+                                                    FusedGlobalArgs::Two(_, _, _, np)
+                                                    | FusedGlobalArgs::RegAndInt8(_, _, _, _, np) => {
                                                         (2, np)
                                                     }
-                                                    FusedGlobalArgs::Three(_, _, _, np) => (3, np),
-                                                    FusedGlobalArgs::Four(_, _, _, _, np) => {
+                                                    FusedGlobalArgs::Three(_, _, _, _, np) => {
+                                                        (3, np)
+                                                    }
+                                                    FusedGlobalArgs::Four(_, _, _, _, _, np) => {
                                                         (4, np)
                                                     }
                                                 };
@@ -3553,15 +3731,20 @@ impl Context {
                                                                         info,
                                                                     )
                                                                 }
-                                                                FusedGlobalArgs::One(a0_r, _) => {
+                                                                FusedGlobalArgs::One(
+                                                                    a0_r,
+                                                                    tm,
+                                                                    _,
+                                                                ) => {
                                                                     let mut args = [unsafe {
-                                                                        self.vm
-                                                                            .stack
-                                                                            .stack
-                                                                            .get_unchecked(
-                                                                                rp + a0_r,
-                                                                            )
-                                                                            .clone()
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
+                                                                                .stack
+                                                                                .stack,
+                                                                            rp + a0_r,
+                                                                            (tm & 1) != 0,
+                                                                        )
                                                                     }];
                                                                     push_call_frame_slots(
                                                                         &mut self.vm.stack.stack,
@@ -3574,28 +3757,30 @@ impl Context {
                                                                 FusedGlobalArgs::Two(
                                                                     a0_r,
                                                                     a1_r,
+                                                                    tm,
                                                                     _,
                                                                 ) => {
-                                                                    let mut args = [
-                                                                        unsafe {
-                                                                            self.vm
+                                                                    let a0 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
+                                                                                .stack,
+                                                                            rp + a0_r,
+                                                                            (tm & 1) != 0,
+                                                                        )
+                                                                    };
+                                                                    let a1 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a0_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                        unsafe {
-                                                                            self.vm
-                                                                                .stack
-                                                                                .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a1_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                    ];
+                                                                                .stack,
+                                                                            rp + a1_r,
+                                                                            (tm & 2) != 0,
+                                                                        )
+                                                                    };
+                                                                    let mut args = [a0, a1];
                                                                     push_call_frame_slots(
                                                                         &mut self.vm.stack.stack,
                                                                         JsValue::undefined(),
@@ -3608,8 +3793,19 @@ impl Context {
                                                                     a0_r,
                                                                     tmp_r,
                                                                     imm,
+                                                                    tm,
                                                                     _,
                                                                 ) => {
+                                                                    let a0 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
+                                                                                .stack
+                                                                                .stack,
+                                                                            rp + a0_r,
+                                                                            (tm & 1) != 0,
+                                                                        )
+                                                                    };
                                                                     let imm_val = JsValue::new(
                                                                         i32::from(imm),
                                                                     );
@@ -3623,18 +3819,7 @@ impl Context {
                                                                             imm_val.clone(),
                                                                         );
                                                                     }
-                                                                    let mut args = [
-                                                                        unsafe {
-                                                                            self.vm
-                                                                                .stack
-                                                                                .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a0_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                        imm_val,
-                                                                    ];
+                                                                    let mut args = [a0, imm_val];
                                                                     push_call_frame_slots(
                                                                         &mut self.vm.stack.stack,
                                                                         JsValue::undefined(),
@@ -3647,37 +3832,40 @@ impl Context {
                                                                     a0_r,
                                                                     a1_r,
                                                                     a2_r,
+                                                                    tm,
                                                                     _,
                                                                 ) => {
-                                                                    let mut args = [
-                                                                        unsafe {
-                                                                            self.vm
+                                                                    let a0 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
+                                                                                .stack,
+                                                                            rp + a0_r,
+                                                                            (tm & 1) != 0,
+                                                                        )
+                                                                    };
+                                                                    let a1 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a0_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                        unsafe {
-                                                                            self.vm
+                                                                                .stack,
+                                                                            rp + a1_r,
+                                                                            (tm & 2) != 0,
+                                                                        )
+                                                                    };
+                                                                    let a2 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
-                                                                                .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a1_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                        unsafe {
-                                                                            self.vm
-                                                                                .stack
-                                                                                .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a2_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                    ];
+                                                                                .stack,
+                                                                            rp + a2_r,
+                                                                            (tm & 4) != 0,
+                                                                        )
+                                                                    };
+                                                                    let mut args = [a0, a1, a2];
                                                                     push_call_frame_slots(
                                                                         &mut self.vm.stack.stack,
                                                                         JsValue::undefined(),
@@ -3691,46 +3879,50 @@ impl Context {
                                                                     a1_r,
                                                                     a2_r,
                                                                     a3_r,
+                                                                    tm,
                                                                     _,
                                                                 ) => {
-                                                                    let mut args = [
-                                                                        unsafe {
-                                                                            self.vm
+                                                                    let a0 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
+                                                                                .stack,
+                                                                            rp + a0_r,
+                                                                            (tm & 1) != 0,
+                                                                        )
+                                                                    };
+                                                                    let a1 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a0_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                        unsafe {
-                                                                            self.vm
+                                                                                .stack,
+                                                                            rp + a1_r,
+                                                                            (tm & 2) != 0,
+                                                                        )
+                                                                    };
+                                                                    let a2 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
+                                                                                .stack,
+                                                                            rp + a2_r,
+                                                                            (tm & 4) != 0,
+                                                                        )
+                                                                    };
+                                                                    let a3 = unsafe {
+                                                                        read_or_take_reg(
+                                                                            &mut self
+                                                                                .vm
                                                                                 .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a1_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                        unsafe {
-                                                                            self.vm
-                                                                                .stack
-                                                                                .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a2_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                        unsafe {
-                                                                            self.vm
-                                                                                .stack
-                                                                                .stack
-                                                                                .get_unchecked(
-                                                                                    rp + a3_r,
-                                                                                )
-                                                                                .clone()
-                                                                        },
-                                                                    ];
+                                                                                .stack,
+                                                                            rp + a3_r,
+                                                                            (tm & 8) != 0,
+                                                                        )
+                                                                    };
+                                                                    let mut args = [a0, a1, a2, a3];
                                                                     push_call_frame_slots(
                                                                         &mut self.vm.stack.stack,
                                                                         JsValue::undefined(),
@@ -4104,6 +4296,33 @@ impl Context {
                                 if self.set_static_binding(locator, val).is_ok() {
                                     pc += 9;
                                     continue;
+                                }
+                            }
+                        }
+                        Opcode::SetNameTake => {
+                            let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let locator = unsafe { &(*code_block_ptr).bindings[idx] };
+                            if !cur_is_fast
+                                || matches!(
+                                    locator.scope(),
+                                    boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+                                )
+                            {
+                                let val = unsafe {
+                                    std::ptr::replace(
+                                        self.vm.stack.stack.as_mut_ptr().add(rp + val_r),
+                                        JsValue::undefined(),
+                                    )
+                                };
+                                match self.set_static_binding(locator, val) {
+                                    Ok(()) => {
+                                        pc += 9;
+                                        continue;
+                                    }
+                                    Err(val) => unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + val_r) = val;
+                                    },
                                 }
                             }
                         }
@@ -4875,6 +5094,27 @@ impl Context {
                             };
                             // SAFETY: `rp + src` and `rp + dst` are within the frame's register window.
                             let val = unsafe { stack.get_unchecked(rp + src).clone() };
+                            unsafe {
+                                *stack.get_unchecked_mut(rp + dst) = val;
+                            }
+                            pc += 9;
+                            continue;
+                        }
+                        Opcode::MoveTake => {
+                            // SAFETY: bytecode emitter guarantees valid 8-byte register operands.
+                            let (dst, src) = unsafe {
+                                (
+                                    bytes_ptr.add(pc + 1).cast::<u32>().read_unaligned() as usize,
+                                    bytes_ptr.add(pc + 5).cast::<u32>().read_unaligned() as usize,
+                                )
+                            };
+                            // SAFETY: `rp + src` and `rp + dst` are within the frame's register window.
+                            let val = unsafe {
+                                std::ptr::replace(
+                                    stack.as_mut_ptr().add(rp + src),
+                                    JsValue::undefined(),
+                                )
+                            };
                             unsafe {
                                 *stack.get_unchecked_mut(rp + dst) = val;
                             }

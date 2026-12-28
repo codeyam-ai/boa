@@ -2155,18 +2155,59 @@ generate_opcodes! {
     ///   - Output: dst
     CreateUnmappedArgumentsObject { dst: RegisterOperand },
 
-    /// Reserved [`Opcode`].
-    Reserved1 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved2 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved3 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved4 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved5 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved6 => Reserved,
+    /// Move value from a dead source register `src` to `dst` (replacing `src` with `undefined`)
+    /// without ref-count traffic.
+    ///
+    /// - Registers:
+    ///   - Input: src
+    ///   - Output: dst
+    MoveTake { dst: RegisterOperand, src: RegisterOperand },
+    /// Move value from a dead register `src` onto the stack (replacing `src` with `undefined`)
+    /// without ref-count traffic.
+    ///
+    /// - Registers:
+    ///   - Input: src
+    PushFromRegisterTake { src: RegisterOperand },
+    /// Move value from a dead register `src` into the accumulator (replacing `src` with
+    /// `undefined`) without ref-count traffic.
+    ///
+    /// - Registers:
+    ///   - Input: src
+    SetAccumulatorTake { src: RegisterOperand },
+    /// Set a property by name on an object, moving `value` out of a dead register without
+    /// ref-count traffic.
+    ///
+    /// - Operands:
+    ///   - ic_index: `IndexOperand`
+    /// - Registers:
+    ///   - Input: value, object
+    SetPropertyByNameTake {
+        value: RegisterOperand,
+        object: RegisterOperand,
+        ic_index: IndexOperand
+    },
+    /// Set a property by name on `this`, moving `value` out of a dead register without
+    /// ref-count traffic.
+    ///
+    /// - Operands:
+    ///   - ic_index: `IndexOperand`
+    /// - Registers:
+    ///   - Input: value
+    SetThisPropertyByNameTake {
+        value: RegisterOperand,
+        ic_index: IndexOperand
+    },
+    /// Assign a binding on the environment chain, moving `src` out of a dead register without
+    /// ref-count traffic.
+    ///
+    /// - Operands:
+    ///   - binding_index: `IndexOperand`
+    /// - Registers:
+    ///   - Input: src
+    SetNameTake {
+        src: RegisterOperand,
+        binding_index: IndexOperand
+    },
     /// Reserved [`Opcode`].
     Reserved7 => Reserved,
     /// Reserved [`Opcode`].

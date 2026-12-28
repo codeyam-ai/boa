@@ -85,6 +85,52 @@ impl Operation for SetName {
     const COST: u8 = 4;
 }
 
+/// `SetNameTake` implements the Opcode Operation for `Opcode::SetNameTake`.
+///
+/// Operation:
+///  - Moves a value from a dead register into the named binding without ref-count churn.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SetNameTake;
+
+impl SetNameTake {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (value, index): (RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let value = context.vm.take_register(value.into());
+        let code_block = context.vm.frame().code_block();
+
+        let Err(value) =
+            context.set_static_binding(&code_block.bindings[usize::from(index)], value)
+        else {
+            return Ok(());
+        };
+
+        let code_block = context.vm.frame().code_block();
+        let mut binding_locator = code_block.bindings[usize::from(index)].clone();
+        let strict = code_block.strict();
+
+        context.find_runtime_binding(&mut binding_locator)?;
+
+        let Err(value) = context.set_global_object_binding_fast(&binding_locator, value) else {
+            return Ok(());
+        };
+
+        verify_initialized(&binding_locator, context)?;
+
+        context.set_binding(&binding_locator, value, strict)?;
+
+        Ok(())
+    }
+}
+
+impl Operation for SetNameTake {
+    const NAME: &'static str = "SetNameTake";
+    const INSTRUCTION: &'static str = "INST - SetNameTake";
+    const COST: u8 = 4;
+}
+
 /// `SetNameByLocator` implements the Opcode Operation for `Opcode::SetNameByLocator`
 ///
 /// Operation:

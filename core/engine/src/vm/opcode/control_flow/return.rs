@@ -137,10 +137,31 @@ impl Operation for SetAccumulator {
     const COST: u8 = 2;
 }
 
+/// `SetAccumulatorTake` implements the Opcode Operation for `Opcode::SetAccumulatorTake`.
+///
+/// Operation:
+///  - Moves the value out of a dead register into the accumulator, avoiding ref-count churn.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SetAccumulatorTake;
+
+impl SetAccumulatorTake {
+    #[inline(always)]
+    pub(crate) fn operation(register: RegisterOperand, context: &mut Context) {
+        let value = context.vm.take_register(register.into());
+        context.vm.set_return_value(value);
+    }
+}
+
+impl Operation for SetAccumulatorTake {
+    const NAME: &'static str = "SetAccumulatorTake";
+    const INSTRUCTION: &'static str = "INST - SetAccumulatorTake";
+    const COST: u8 = 2;
+}
+
 /// `Move` implements the Opcode Operation for `Opcode::Move`
 ///
 /// Operation:
-///  - Sets the accumulator value, which is the implicit return value of a function.
+///  - Copies a value from register `src` to register `dst`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Move;
 
@@ -155,6 +176,28 @@ impl Move {
 impl Operation for Move {
     const NAME: &'static str = "Move";
     const INSTRUCTION: &'static str = "INST - Move";
+    const COST: u8 = 2;
+}
+
+/// `MoveTake` implements the Opcode Operation for `Opcode::MoveTake`.
+///
+/// Operation:
+///  - Moves a value from a dead source register `src` to `dst` (replacing `src` with `undefined`)
+///    without incrementing or decrementing ref-counts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoveTake;
+
+impl MoveTake {
+    #[inline(always)]
+    pub(crate) fn operation((dst, src): (RegisterOperand, RegisterOperand), context: &mut Context) {
+        let value = context.vm.take_register(src.into());
+        context.vm.set_register(dst.into(), value);
+    }
+}
+
+impl Operation for MoveTake {
+    const NAME: &'static str = "MoveTake";
+    const INSTRUCTION: &'static str = "INST - MoveTake";
     const COST: u8 = 2;
 }
 
@@ -197,6 +240,28 @@ impl PushFromRegister {
 impl Operation for PushFromRegister {
     const NAME: &'static str = "PushFromRegister";
     const INSTRUCTION: &'static str = "INST - PushFromRegister";
+    const COST: u8 = 2;
+}
+
+/// `PushFromRegisterTake` implements the Opcode Operation for `Opcode::PushFromRegisterTake`.
+///
+/// Operation:
+///  - Move a value from a dead register onto the stack (replacing the register with `undefined`)
+///    without ref-count churn.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PushFromRegisterTake;
+
+impl PushFromRegisterTake {
+    #[inline(always)]
+    pub(crate) fn operation(src: RegisterOperand, context: &mut Context) {
+        let value = context.vm.take_register(src.into());
+        context.vm.stack.push(value);
+    }
+}
+
+impl Operation for PushFromRegisterTake {
+    const NAME: &'static str = "PushFromRegisterTake";
+    const INSTRUCTION: &'static str = "INST - PushFromRegisterTake";
     const COST: u8 = 2;
 }
 

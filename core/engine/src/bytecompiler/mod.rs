@@ -28,6 +28,7 @@ mod expression;
 mod function;
 mod generator;
 mod jump_control;
+mod liveness;
 mod module;
 mod register;
 mod statement;
@@ -3078,7 +3079,7 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         let source_map_entries = self.source_map_builder.build(final_bytecode_len.as_u32());
 
-        let bytecode = self.bytecode.into_bytecode();
+        let mut bytecode = self.bytecode.into_bytecode();
         let bindings = self.bindings.into_boxed_slice();
         let ic = self.ic.into_boxed_slice();
         let ext_bytes = CodeBlock::estimate_external_bytes(
@@ -3269,6 +3270,13 @@ impl<'ctx> ByteCompiler<'ctx> {
 
             (param_count, param_regs, leaf)
         };
+
+        liveness::rewrite_last_use_moves(
+            &mut bytecode,
+            register_count,
+            &self.handlers,
+            self.code_block_flags,
+        );
 
         CodeBlock {
             length: self.length,

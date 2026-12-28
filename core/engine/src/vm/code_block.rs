@@ -607,6 +607,7 @@ impl CodeBlock {
             Instruction::Inc { src, dst }
             | Instruction::Dec { src, dst }
             | Instruction::Move { src, dst }
+            | Instruction::MoveTake { src, dst }
             | Instruction::ToPropertyKey { src, dst } => {
                 format!("src:{src}, dst:{dst}")
             }
@@ -750,7 +751,8 @@ impl CodeBlock {
             | Instruction::GetLocator { binding_index } => format!("binding_index:{binding_index}"),
             Instruction::DefInitVar { src, binding_index }
             | Instruction::PutLexicalValue { src, binding_index }
-            | Instruction::SetName { src, binding_index } => {
+            | Instruction::SetName { src, binding_index }
+            | Instruction::SetNameTake { src, binding_index } => {
                 format!("src:{src}, binding_index:{binding_index}")
             }
             Instruction::GetName { dst, binding_index }
@@ -903,7 +905,8 @@ impl CodeBlock {
                 let ic = &self.ic[u32::from(*ic_index) as usize];
                 format!("dst:{dst}, ic:{ic}")
             }
-            Instruction::SetThisPropertyByName { value, ic_index } => {
+            Instruction::SetThisPropertyByName { value, ic_index }
+            | Instruction::SetThisPropertyByNameTake { value, ic_index } => {
                 let ic = &self.ic[u32::from(*ic_index) as usize];
                 format!("value:{value}, ic:{ic}")
             }
@@ -933,6 +936,11 @@ impl CodeBlock {
                 format!("dst:{dst}, receiver:{receiver}, value:{value}, ic:{ic}")
             }
             Instruction::SetPropertyByName {
+                value,
+                object,
+                ic_index,
+            }
+            | Instruction::SetPropertyByNameTake {
                 value,
                 object,
                 ic_index,
@@ -1077,7 +1085,9 @@ impl CodeBlock {
                 format!("has_exception:{has_exception}, exception:{exception}")
             }
             Instruction::SetAccumulator { src }
+            | Instruction::SetAccumulatorTake { src }
             | Instruction::PushFromRegister { src }
+            | Instruction::PushFromRegisterTake { src }
             | Instruction::Throw { src }
             | Instruction::SetNameByLocator { src }
             | Instruction::PushObjectEnvironment { src }
@@ -1159,13 +1169,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved1
-            | Instruction::Reserved2
-            | Instruction::Reserved3
-            | Instruction::Reserved4
-            | Instruction::Reserved5
-            | Instruction::Reserved6
-            | Instruction::Reserved7
+            Instruction::Reserved7
             | Instruction::Reserved8
             | Instruction::Reserved9
             | Instruction::Reserved10

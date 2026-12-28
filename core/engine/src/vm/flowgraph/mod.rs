@@ -44,8 +44,10 @@ impl CodeBlock {
                 | Instruction::StrictNotEq { .. }
                 | Instruction::SetRegisterFromAccumulator { .. }
                 | Instruction::Move { .. }
+                | Instruction::MoveTake { .. }
                 | Instruction::PopIntoRegister { .. }
                 | Instruction::PushFromRegister { .. }
+                | Instruction::PushFromRegisterTake { .. }
                 | Instruction::Add { .. }
                 | Instruction::Sub { .. }
                 | Instruction::Div { .. }
@@ -68,6 +70,7 @@ impl CodeBlock {
                 | Instruction::LessThanOrEq { .. }
                 | Instruction::InstanceOf { .. }
                 | Instruction::SetAccumulator { .. }
+                | Instruction::SetAccumulatorTake { .. }
                 | Instruction::SetFunctionName { .. }
                 | Instruction::Inc { .. }
                 | Instruction::Dec { .. }
@@ -201,6 +204,7 @@ impl CodeBlock {
                 | Instruction::GetNameAndLocator { .. }
                 | Instruction::GetNameOrUndefined { .. }
                 | Instruction::SetName { .. }
+                | Instruction::SetNameTake { .. }
                 | Instruction::DeleteName { .. } => {
                     graph.add_node(previous_pc, NodeShape::None, label.into(), Color::None);
                     graph.add_edge(previous_pc, pc, None, Color::None, EdgeStyle::Line);
@@ -212,12 +216,14 @@ impl CodeBlock {
                 | Instruction::PushThisMethodByName { .. }
                 | Instruction::GetThisPropertyByName { .. }
                 | Instruction::SetThisPropertyByName { .. }
+                | Instruction::SetThisPropertyByNameTake { .. }
                 | Instruction::PushGlobalFunc { .. }
                 | Instruction::ToInt32 { .. }
                 | Instruction::CallMethod1 { .. }
                 | Instruction::GetPropertyByValue { .. }
                 | Instruction::GetPropertyByValuePush { .. }
                 | Instruction::SetPropertyByName { .. }
+                | Instruction::SetPropertyByNameTake { .. }
                 | Instruction::SetPropertyByNameWithThis { .. }
                 | Instruction::DefineOwnPropertyByName { .. }
                 | Instruction::DefineClassStaticMethodByName { .. }
@@ -394,13 +400,7 @@ impl CodeBlock {
                 Instruction::Return | Instruction::ReturnValue { .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::Red);
                 }
-                Instruction::Reserved1
-                | Instruction::Reserved2
-                | Instruction::Reserved3
-                | Instruction::Reserved4
-                | Instruction::Reserved5
-                | Instruction::Reserved6
-                | Instruction::Reserved7
+                Instruction::Reserved7
                 | Instruction::Reserved8
                 | Instruction::Reserved9
                 | Instruction::Reserved10

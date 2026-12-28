@@ -11,15 +11,13 @@ use crate::{
 };
 use boa_macros::js_str;
 
-fn set_by_name(
-    value: RegisterOperand,
+fn set_by_name_value(
+    value: JsValue,
     value_object: &JsValue,
     receiver: &JsValue,
     index: IndexOperand,
     context: &mut Context,
 ) -> JsResult<()> {
-    let value = context.vm.get_register(value.into()).clone();
-
     // Fast path for object receivers: avoid cloning/dropping `JsObject` on IC or transition hit.
     if let Some(obj_ref) = value_object.as_object_borrowed() {
         let same_receiver = std::ptr::eq(value_object, receiver)
@@ -193,8 +191,71 @@ impl SetPropertyByName {
             }
         }
         let object = context.vm.get_register(object.into()).clone();
-        set_by_name(value, &object, &object, index, context)
+        let value = context.vm.get_register(value.into()).clone();
+        set_by_name_value(value, &object, &object, index, context)
     }
+}
+
+/// `SetPropertyByNameTake` implements `Opcode::SetPropertyByNameTake`, moving a dead
+/// value register into the property without ref-count churn.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SetPropertyByNameTake;
+
+impl SetPropertyByNameTake {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (value, object, index): (RegisterOperand, RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let obj_val = context.vm.get_register(object.into());
+        if let Some(obj_ref) = obj_val.as_object_borrowed() {
+            let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+            let object_borrowed = obj_ref.borrow();
+            if let Some(slot) =
+                ic.get_with_table::<true>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+            {
+                if !slot.attributes.is_accessor_descriptor() {
+                    let slot_index = slot.index as usize;
+                    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                        let proto = object_borrowed
+                            .shape()
+                            .with_prototype(|p| p.expect("prototype should have value").clone());
+                        drop(object_borrowed);
+                        let val = context.vm.take_register(value.into());
+                        proto.borrow_mut().properties_mut().storage[slot_index] = val;
+                    } else {
+                        drop(object_borrowed);
+                        let obj = (*obj_ref).clone();
+                        let val = context.vm.take_register(value.into());
+                        obj.borrow_mut().properties_mut().storage[slot_index] = val;
+                    }
+                    return Ok(());
+                }
+            } else if object_borrowed.extensible
+                && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
+                && let Some((to_shape, expected_len)) = ic.get_transition(object_borrowed.shape())
+                && object_borrowed.properties().storage.len() == expected_len
+            {
+                drop(object_borrowed);
+                let obj = (*obj_ref).clone();
+                let val = context.vm.take_register(value.into());
+                let mut object_borrowed = obj.borrow_mut();
+                let props = object_borrowed.properties_mut();
+                props.shape = to_shape;
+                props.storage.push(val);
+                return Ok(());
+            }
+        }
+        let object = context.vm.get_register(object.into()).clone();
+        let val = context.vm.take_register(value.into());
+        set_by_name_value(val, &object, &object, index, context)
+    }
+}
+
+impl Operation for SetPropertyByNameTake {
+    const NAME: &'static str = "SetPropertyByNameTake";
+    const INSTRUCTION: &'static str = "INST - SetPropertyByNameTake";
+    const COST: u8 = 4;
 }
 
 impl Operation for SetPropertyByNameWithThis {
@@ -223,7 +284,8 @@ impl SetPropertyByNameWithThis {
     ) -> JsResult<()> {
         let value_object = context.vm.get_register(object.into()).clone();
         let receiver = context.vm.get_register(receiver.into()).clone();
-        set_by_name(value, &value_object, &receiver, index, context)
+        let value = context.vm.get_register(value.into()).clone();
+        set_by_name_value(value, &value_object, &receiver, index, context)
     }
 }
 
@@ -286,13 +348,79 @@ impl SetThisPropertyByName {
             }
         }
         let this = crate::vm::opcode::This::resolve_value(context)?;
-        set_by_name(value, &this, &this, index, context)
+        let value = context.vm.get_register(value.into()).clone();
+        set_by_name_value(value, &this, &this, index, context)
     }
 }
 
 impl Operation for SetThisPropertyByName {
     const NAME: &'static str = "SetThisPropertyByName";
     const INSTRUCTION: &'static str = "INST - SetThisPropertyByName";
+    const COST: u8 = 4;
+}
+
+/// `SetThisPropertyByNameTake` implements `Opcode::SetThisPropertyByNameTake`, moving a dead
+/// value register into `this.<name>` without ref-count churn.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SetThisPropertyByNameTake;
+
+impl SetThisPropertyByNameTake {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (value, index): (RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        if context.vm.frame().has_this_value_cached() {
+            let fp = context.vm.frame().fp as usize;
+            let obj_val = &context.vm.stack.stack[fp];
+            if let Some(obj_ref) = obj_val.as_object_borrowed() {
+                let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+                let object_borrowed = obj_ref.borrow();
+                if let Some(slot) = ic
+                    .get_with_table::<true>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+                    && !slot.attributes.is_accessor_descriptor()
+                {
+                    let slot_idx = slot.index as usize;
+                    if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
+                        let proto = object_borrowed
+                            .shape()
+                            .with_prototype(|p| p.expect("prototype should have value").clone());
+                        drop(object_borrowed);
+                        let val = context.vm.take_register(value.into());
+                        proto.borrow_mut().properties_mut().storage[slot_idx] = val;
+                    } else {
+                        drop(object_borrowed);
+                        let obj = (*obj_ref).clone();
+                        let val = context.vm.take_register(value.into());
+                        obj.borrow_mut().properties_mut().storage[slot_idx] = val;
+                    }
+                    return Ok(());
+                } else if object_borrowed.extensible
+                    && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
+                    && let Some((to_shape, expected_len)) =
+                        ic.get_transition(object_borrowed.shape())
+                    && object_borrowed.properties().storage.len() == expected_len
+                {
+                    drop(object_borrowed);
+                    let obj = (*obj_ref).clone();
+                    let val = context.vm.take_register(value.into());
+                    let mut obj_mut = obj.borrow_mut();
+                    let props = obj_mut.properties_mut();
+                    props.shape = to_shape;
+                    props.storage.push(val);
+                    return Ok(());
+                }
+            }
+        }
+        let this = crate::vm::opcode::This::resolve_value(context)?;
+        let val = context.vm.take_register(value.into());
+        set_by_name_value(val, &this, &this, index, context)
+    }
+}
+
+impl Operation for SetThisPropertyByNameTake {
+    const NAME: &'static str = "SetThisPropertyByNameTake";
+    const INSTRUCTION: &'static str = "INST - SetThisPropertyByNameTake";
     const COST: u8 = 4;
 }
 
