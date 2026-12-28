@@ -1220,6 +1220,8 @@ impl BindingCollectorVisitor<'_> {
             scope.create_immutable_binding(name, strict);
             *name_scope = Some(scope.clone());
             Scope::new(scope, true)
+        } else if arrow {
+            Scope::new_arrow(self.scope.clone())
         } else {
             Scope::new(self.scope.clone(), true)
         };

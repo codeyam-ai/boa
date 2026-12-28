@@ -103,6 +103,7 @@ pub(crate) struct Inner {
     index: Cell<u32>,
     bindings: RefCell<Vec<Binding>>,
     function: bool,
+    arrow: bool,
     // Has the `this` been accessed/escaped outside the function environment boundary.
     this_escaped: Cell<bool>,
 
@@ -120,6 +121,7 @@ impl Scope {
                 index: Cell::default(),
                 bindings: RefCell::default(),
                 function: true,
+                arrow: false,
                 this_escaped: Cell::new(false),
                 context: Rc::default(),
             }),
@@ -135,11 +137,35 @@ impl Scope {
                 index: Cell::new(parent.inner.index.get() + 1),
                 bindings: RefCell::default(),
                 function,
+                arrow: false,
                 this_escaped: Cell::new(false),
                 context: parent.inner.context.clone(),
                 outer: Some(parent),
             }),
         }
+    }
+
+    /// Creates a new arrow-function scope (lexical `this`, no own `this` binding).
+    #[must_use]
+    pub fn new_arrow(parent: Self) -> Self {
+        Self {
+            inner: Rc::new(Inner {
+                unique_id: parent.inner.context.next_unique_id(),
+                index: Cell::new(parent.inner.index.get() + 1),
+                bindings: RefCell::default(),
+                function: true,
+                arrow: true,
+                this_escaped: Cell::new(false),
+                context: parent.inner.context.clone(),
+                outer: Some(parent),
+            }),
+        }
+    }
+
+    /// Returns `true` if this scope belongs to an arrow function.
+    #[must_use]
+    pub fn is_arrow(&self) -> bool {
+        self.inner.arrow
     }
 
     /// Checks if the scope has only local bindings.
@@ -370,13 +396,13 @@ impl Scope {
         }
     }
 
-    /// Escape enclosing function environment's `this`.
+    /// Escape enclosing non-arrow function environment's `this`.
     pub fn escape_this_in_enclosing_function_scope(&self) {
         let mut current = self;
         let mut crossed_function_border = false;
 
         loop {
-            if crossed_function_border && current.is_function() {
+            if crossed_function_border && current.is_function() && !current.is_arrow() {
                 current.inner.this_escaped.set(true);
                 return;
             }
