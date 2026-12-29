@@ -993,3 +993,26 @@ fn array_prototype_find_edge_cases() {
         "#}),
     ]);
 }
+
+#[test]
+fn array_sort_length_at_most_one_does_not_access_index_zero() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        let lengthReadCount = 0;
+        let accessCount = 0;
+        const obj = {
+            get length() {
+                lengthReadCount += 1;
+                return 1;
+            },
+            get 0() {
+                accessCount += 1;
+                return 0;
+            },
+            set 0(_v) {
+                accessCount += 1;
+            },
+        };
+        const result = Array.prototype.sort.call(obj);
+        result === obj && lengthReadCount === 1 && accessCount === 0
+    "#})]);
+}
