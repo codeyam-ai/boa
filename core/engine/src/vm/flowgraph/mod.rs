@@ -49,6 +49,13 @@ impl CodeBlock {
                 | Instruction::PushFromRegister { .. }
                 | Instruction::PushFromRegisterTake { .. }
                 | Instruction::Add { .. }
+                | Instruction::AddMul { .. }
+                | Instruction::MulAdd { .. }
+                | Instruction::SubMul { .. }
+                | Instruction::AddImm { .. }
+                | Instruction::BitAndImm { .. }
+                | Instruction::ShiftRightImm { .. }
+                | Instruction::ShiftLeftImm { .. }
                 | Instruction::Sub { .. }
                 | Instruction::Div { .. }
                 | Instruction::Mul { .. }
@@ -400,14 +407,7 @@ impl CodeBlock {
                 Instruction::Return | Instruction::ReturnValue { .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::Red);
                 }
-                Instruction::Reserved7
-                | Instruction::Reserved8
-                | Instruction::Reserved9
-                | Instruction::Reserved10
-                | Instruction::Reserved11
-                | Instruction::Reserved12
-                | Instruction::Reserved13
-                | Instruction::Reserved14
+                Instruction::Reserved14
                 | Instruction::Reserved15
                 | Instruction::Reserved16
                 | Instruction::Reserved17

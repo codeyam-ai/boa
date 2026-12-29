@@ -265,7 +265,7 @@ impl ByteCompiler<'_> {
         let counter_binding = self
             .lexical_scope
             .get_identifier_reference(counter_name.clone());
-        if !counter_binding.is_lexical()
+        if !(counter_binding.is_lexical() || counter_binding.local())
             || self
                 .lexical_scope
                 .set_mutable_binding(counter_name)

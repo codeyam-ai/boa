@@ -228,7 +228,10 @@ impl JsObject {
 
     /// Creates a new object directly with a pre-resolved [`Shape`] and object data.
     #[inline]
-    pub(crate) fn from_shape_and_data<T: NativeObject>(shape: super::Shape, data: T) -> JsObject<T> {
+    pub(crate) fn from_shape_and_data<T: NativeObject>(
+        shape: super::Shape,
+        data: T,
+    ) -> JsObject<T> {
         let internal_methods = data.internal_methods();
         let inner = Gc::new(VTableObject {
             object: GcRefCell::new(Object {
@@ -471,6 +474,16 @@ impl JsObject {
     #[track_caller]
     pub fn is_array(&self) -> bool {
         std::ptr::eq(self.vtable(), &raw const ARRAY_EXOTIC_INTERNAL_METHODS)
+    }
+
+    /// Checks if it's a `TypedArray` exotic object via a single vtable pointer check.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_typed_array(&self) -> bool {
+        std::ptr::eq(
+            self.vtable(),
+            &raw const crate::builtins::typed_array::TYPED_ARRAY_INTERNAL_METHODS,
+        )
     }
 
     /// The inner implementation of `deep_strict_equals`, which keeps a list of values we've

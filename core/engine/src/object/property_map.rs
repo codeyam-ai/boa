@@ -798,6 +798,7 @@ impl PropertyMap {
         self.indexed_properties = IndexedProperties::DenseElement(properties);
     }
 
+    #[inline]
     pub(crate) fn get_dense_property(&self, index: u32) -> Option<JsValue> {
         let index = index as usize;
         match &self.indexed_properties {
@@ -848,10 +849,30 @@ impl PropertyMap {
         }
     }
 
+    #[inline]
     pub(crate) fn set_dense_property(&mut self, index: u32, value: &JsValue) -> bool {
         let index = index as usize;
 
         match &mut self.indexed_properties {
+            IndexedProperties::DenseF64(properties) => {
+                let Some(element) = properties.get_mut(index) else {
+                    return false;
+                };
+
+                let Some(num) = value.as_number_cheap() else {
+                    let mut properties = properties
+                        .iter()
+                        .copied()
+                        .map(JsValue::from)
+                        .collect::<ThinVec<_>>();
+                    properties[index] = value.clone();
+                    self.indexed_properties = IndexedProperties::DenseElement(properties);
+                    return true;
+                };
+
+                *element = num;
+                true
+            }
             IndexedProperties::DenseI32(properties) => {
                 let Some(element) = properties.get_mut(index) else {
                     return false;
@@ -890,25 +911,6 @@ impl PropertyMap {
 
                         return true;
                     }
-                };
-
-                *element = value;
-                true
-            }
-            IndexedProperties::DenseF64(properties) => {
-                let Some(element) = properties.get_mut(index) else {
-                    return false;
-                };
-
-                let Some(value) = value.as_number() else {
-                    let mut properties = properties
-                        .iter()
-                        .copied()
-                        .map(JsValue::from)
-                        .collect::<ThinVec<_>>();
-                    properties[index] = value.clone();
-                    self.indexed_properties = IndexedProperties::DenseElement(properties);
-                    return true;
                 };
 
                 *element = value;

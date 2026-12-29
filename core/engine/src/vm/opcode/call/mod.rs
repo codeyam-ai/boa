@@ -566,6 +566,59 @@ impl Call {
                 }
             }
 
+            if argument_count == 1
+                && let Some(n) = context.vm.stack.stack[base + 2].as_number_cheap()
+            {
+                let math_sqrt: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::sqrt;
+                let math_exp: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::exp;
+                let math_abs: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::abs;
+                let math_floor: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::floor;
+                let math_ceil: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::ceil;
+                let math_trunc: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::trunc;
+                let math_fround: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::fround;
+                let math_sin: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::sin;
+                let math_cos: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::cos;
+                let math_log: crate::native_function::NativeFunctionPointer =
+                    crate::builtins::Math::log;
+                let math_res = if std::ptr::fn_addr_eq(fn_ptr, math_sqrt) {
+                    Some(n.sqrt())
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_exp) {
+                    Some(n.exp())
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_abs) {
+                    Some(n.abs())
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_floor) {
+                    Some(n.floor())
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_ceil) {
+                    Some(n.ceil())
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_trunc) {
+                    Some(n.trunc())
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_fround) {
+                    Some(f64::from(n as f32))
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_sin) {
+                    Some(n.sin())
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_cos) {
+                    Some(n.cos())
+                } else if std::ptr::fn_addr_eq(fn_ptr, math_log) {
+                    Some(n.ln())
+                } else {
+                    None
+                };
+                if let Some(val) = math_res {
+                    context.vm.stack.stack[base] = JsValue::new(val);
+                    context.vm.stack.stack.truncate(base + 1);
+                    return Some(Ok(()));
+                }
+            }
+
             None
         }
     }

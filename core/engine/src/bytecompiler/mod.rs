@@ -1027,11 +1027,11 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
     }
 
-    fn emit_get_property_by_name(
+    pub(crate) fn emit_get_property_by_name_op(
         &mut self,
-        dst: &Register,
-        receiver: Option<&Register>,
-        value: &Register,
+        dst: RegisterOperand,
+        receiver: Option<RegisterOperand>,
+        value: RegisterOperand,
         ident: Sym,
     ) {
         let ic_index = self.ic.len() as u32;
@@ -1044,24 +1044,33 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         if let Some(receiver) = receiver {
             self.bytecode.emit_get_property_by_name_with_this(
-                dst.variable(),
-                receiver.variable(),
-                value.variable(),
+                dst,
+                receiver,
+                value,
                 ic_index.into(),
             );
         } else if name == &StaticJsStrings::LENGTH {
-            self.bytecode.emit_get_length_property(
-                dst.variable(),
-                value.variable(),
-                ic_index.into(),
-            );
+            self.bytecode
+                .emit_get_length_property(dst, value, ic_index.into());
         } else {
-            self.bytecode.emit_get_property_by_name(
-                dst.variable(),
-                value.variable(),
-                ic_index.into(),
-            );
+            self.bytecode
+                .emit_get_property_by_name(dst, value, ic_index.into());
         }
+    }
+
+    fn emit_get_property_by_name(
+        &mut self,
+        dst: &Register,
+        receiver: Option<&Register>,
+        value: &Register,
+        ident: Sym,
+    ) {
+        self.emit_get_property_by_name_op(
+            dst.variable(),
+            receiver.map(Register::variable),
+            value.variable(),
+            ident,
+        );
     }
 
     fn emit_push_method_by_name(&mut self, value: RegisterOperand, ident: Sym) {
@@ -1124,11 +1133,11 @@ impl<'ctx> ByteCompiler<'ctx> {
             .emit_call_method1(dst, object, ic_index.into(), arg);
     }
 
-    fn emit_set_property_by_name(
+    pub(crate) fn emit_set_property_by_name_op(
         &mut self,
-        value: &Register,
-        receiver: Option<&Register>,
-        object: &Register,
+        value: RegisterOperand,
+        receiver: Option<RegisterOperand>,
+        object: RegisterOperand,
         ident: Sym,
     ) {
         let ic_index = self.ic.len() as u32;
@@ -1141,18 +1150,30 @@ impl<'ctx> ByteCompiler<'ctx> {
 
         if let Some(receiver) = receiver {
             self.bytecode.emit_set_property_by_name_with_this(
-                value.variable(),
-                receiver.variable(),
-                object.variable(),
+                value,
+                receiver,
+                object,
                 ic_index.into(),
             );
         } else {
-            self.bytecode.emit_set_property_by_name(
-                value.variable(),
-                object.variable(),
-                ic_index.into(),
-            );
+            self.bytecode
+                .emit_set_property_by_name(value, object, ic_index.into());
         }
+    }
+
+    fn emit_set_property_by_name(
+        &mut self,
+        value: &Register,
+        receiver: Option<&Register>,
+        object: &Register,
+        ident: Sym,
+    ) {
+        self.emit_set_property_by_name_op(
+            value.variable(),
+            receiver.map(Register::variable),
+            object.variable(),
+            ident,
+        );
     }
 
     fn emit_type_error(&mut self, message: &str) {
@@ -1571,26 +1592,80 @@ impl<'ctx> ByteCompiler<'ctx> {
                         return;
                     }
 
-                    let object = compiler.register_allocator.alloc();
-                    compiler.compile_expr(access.target(), &object);
-
                     match access.field() {
                         PropertyAccessField::Const(ident) => {
-                            compiler.emit_get_property_by_name(dst, None, &object, ident.sym());
+                            compiler.compile_expr_operand(access.target(), |compiler, obj_op| {
+                                compiler.emit_get_property_by_name_op(
+                                    dst.variable(),
+                                    None,
+                                    obj_op,
+                                    ident.sym(),
+                                );
+                            });
                         }
                         PropertyAccessField::Expr(expr) => {
-                            let key = compiler.register_allocator.alloc();
-                            compiler.compile_expr(expr, &key);
-                            compiler.bytecode.emit_get_property_by_value(
-                                dst.variable(),
-                                key.variable(),
-                                object.variable(),
-                                object.variable(),
-                            );
-                            compiler.register_allocator.dealloc(key);
+                            let local_target = compiler.try_local_reg(access.target());
+                            let can_borrow_target = local_target.is_some_and(|(sym_opt, _)| {
+                                sym_opt.is_none_or(|sym| !Self::expr_mutates_sym(expr, sym))
+                            });
+                            if can_borrow_target {
+                                let (_, obj_op) = local_target.expect("checked above");
+                                if let Some((_, key_op, is_inc)) =
+                                    compiler.try_pre_update_local(expr)
+                                {
+                                    if is_inc {
+                                        compiler.bytecode.emit_inc(key_op, key_op);
+                                    } else {
+                                        compiler.bytecode.emit_dec(key_op, key_op);
+                                    }
+                                    compiler.bytecode.emit_get_property_by_value(
+                                        dst.variable(),
+                                        key_op,
+                                        obj_op,
+                                        obj_op,
+                                    );
+                                } else {
+                                    compiler.compile_expr_operand(expr, |compiler, key_op| {
+                                        compiler.bytecode.emit_get_property_by_value(
+                                            dst.variable(),
+                                            key_op,
+                                            obj_op,
+                                            obj_op,
+                                        );
+                                    });
+                                }
+                            } else {
+                                let object = compiler.register_allocator.alloc();
+                                compiler.compile_expr(access.target(), &object);
+                                let obj_op = object.variable();
+                                if let Some((_, key_op, is_inc)) =
+                                    compiler.try_pre_update_local(expr)
+                                {
+                                    if is_inc {
+                                        compiler.bytecode.emit_inc(key_op, key_op);
+                                    } else {
+                                        compiler.bytecode.emit_dec(key_op, key_op);
+                                    }
+                                    compiler.bytecode.emit_get_property_by_value(
+                                        dst.variable(),
+                                        key_op,
+                                        obj_op,
+                                        obj_op,
+                                    );
+                                } else {
+                                    compiler.compile_expr_operand(expr, |compiler, key_op| {
+                                        compiler.bytecode.emit_get_property_by_value(
+                                            dst.variable(),
+                                            key_op,
+                                            obj_op,
+                                            obj_op,
+                                        );
+                                    });
+                                }
+                                compiler.register_allocator.dealloc(object);
+                            }
                         }
                     }
-                    compiler.register_allocator.dealloc(object);
                 }
                 PropertyAccess::Private(access) => {
                     let mut compiler = self.position_guard(access.field());
@@ -2038,6 +2113,147 @@ impl<'ctx> ByteCompiler<'ctx> {
         }
     }
 
+    /// Returns `true` if `expr` may assign to or update the local identifier `sym`.
+    ///
+    /// Because a `binding.local()` variable cannot be captured by closures or accessed
+    /// through `eval`/`with`, only direct AST assignments/updates to `sym` within the
+    /// same function can mutate its register. Unknown/complex expression forms return
+    /// `true` conservatively.
+    pub(crate) fn expr_mutates_sym(expr: &Expression, sym: Sym) -> bool {
+        use boa_ast::expression::operator::{assign::AssignTarget, update::UpdateTarget};
+
+        match expr {
+            Expression::Literal(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::Identifier(_)
+            | Expression::This(_)
+            | Expression::FunctionExpression(_)
+            | Expression::ArrowFunction(_)
+            | Expression::AsyncArrowFunction(_)
+            | Expression::GeneratorExpression(_)
+            | Expression::AsyncFunctionExpression(_)
+            | Expression::AsyncGeneratorExpression(_)
+            | Expression::ClassExpression(_) => false,
+            Expression::Parenthesized(p) => Self::expr_mutates_sym(p.expression(), sym),
+            Expression::Unary(u) => Self::expr_mutates_sym(u.target(), sym),
+            Expression::Update(u) => match u.target() {
+                UpdateTarget::Identifier(id) => id.sym() == sym,
+                UpdateTarget::PropertyAccess(pa) => Self::prop_access_mutates_sym(pa, sym),
+            },
+            Expression::Binary(b) => {
+                Self::expr_mutates_sym(b.lhs(), sym) || Self::expr_mutates_sym(b.rhs(), sym)
+            }
+            Expression::BinaryInPrivate(b) => Self::expr_mutates_sym(b.rhs(), sym),
+            Expression::Conditional(c) => {
+                Self::expr_mutates_sym(c.condition(), sym)
+                    || Self::expr_mutates_sym(c.if_true(), sym)
+                    || Self::expr_mutates_sym(c.if_false(), sym)
+            }
+            Expression::PropertyAccess(pa) => Self::prop_access_mutates_sym(pa, sym),
+            Expression::Call(c) => {
+                Self::expr_mutates_sym(c.function(), sym)
+                    || c.args().iter().any(|a| Self::expr_mutates_sym(a, sym))
+            }
+            Expression::New(n) => {
+                Self::expr_mutates_sym(n.call().function(), sym)
+                    || n.call()
+                        .args()
+                        .iter()
+                        .any(|a| Self::expr_mutates_sym(a, sym))
+            }
+            Expression::Assign(a) => {
+                let lhs_mut = match a.lhs() {
+                    AssignTarget::Identifier(id) => id.sym() == sym,
+                    AssignTarget::Access(pa) => Self::prop_access_mutates_sym(pa, sym),
+                    AssignTarget::Pattern(_) => true,
+                };
+                lhs_mut || Self::expr_mutates_sym(a.rhs(), sym)
+            }
+            Expression::ArrayLiteral(a) => a
+                .as_ref()
+                .iter()
+                .any(|e| e.as_ref().is_some_and(|e| Self::expr_mutates_sym(e, sym))),
+            Expression::Spread(s) => Self::expr_mutates_sym(s.target(), sym),
+            _ => true,
+        }
+    }
+
+    fn prop_access_mutates_sym(pa: &PropertyAccess, sym: Sym) -> bool {
+        match pa {
+            PropertyAccess::Simple(s) => {
+                Self::expr_mutates_sym(s.target(), sym)
+                    || matches!(s.field(), PropertyAccessField::Expr(e) if Self::expr_mutates_sym(e, sym))
+            }
+            PropertyAccess::Private(p) => Self::expr_mutates_sym(p.target(), sym),
+            PropertyAccess::Super(s) => {
+                matches!(s.field(), PropertyAccessField::Expr(e) if Self::expr_mutates_sym(e, sym))
+            }
+        }
+    }
+
+    /// If `expr` is an identifier resolving to a persistent local register or a cached
+    /// immutable `const` register, returns `(Some(sym_if_mutable), reg_operand)`.
+    pub(crate) fn try_local_reg(
+        &mut self,
+        expr: &Expression,
+    ) -> Option<(Option<Sym>, RegisterOperand)> {
+        if let Expression::Identifier(name) = expr.flatten() {
+            let sym = name.sym();
+            let name_str = self.resolve_identifier_expect(*name);
+            let binding = self.lexical_scope.get_identifier_reference(name_str);
+            let index = self.get_binding(&binding);
+            if let BindingKind::Local(Some(local_reg)) = &index {
+                return Some((Some(sym), RegisterOperand::from(*local_reg)));
+            }
+            if !self.in_with
+                && let Some(&cached_reg) = self.const_binding_cache.get(&binding.locator())
+            {
+                return Some((None, cached_reg.into()));
+            }
+        }
+        None
+    }
+
+    /// If `expr` is a prefix `++local` or `--local` on a mutable local register, returns
+    /// `(sym, reg_operand, is_increment)`.
+    pub(crate) fn try_pre_update_local(
+        &mut self,
+        expr: &Expression,
+    ) -> Option<(Sym, RegisterOperand, bool)> {
+        use boa_ast::expression::operator::update::{UpdateOp, UpdateTarget};
+
+        if self.in_with {
+            return None;
+        }
+        let Expression::Update(update) = expr.flatten() else {
+            return None;
+        };
+        let is_inc = match update.op() {
+            UpdateOp::IncrementPre => true,
+            UpdateOp::DecrementPre => false,
+            _ => return None,
+        };
+        let UpdateTarget::Identifier(ident) = update.target() else {
+            return None;
+        };
+        let sym = ident.sym();
+        let name_str = ident.to_js_string(self.interner());
+        let binding = self
+            .lexical_scope
+            .get_identifier_reference(name_str.clone());
+        if !(binding.is_lexical() || binding.local()) {
+            return None;
+        }
+        if self.lexical_scope.set_mutable_binding(name_str).is_err() {
+            return None;
+        }
+        if let BindingKind::Local(Some(local_reg)) = self.get_binding(&binding) {
+            Some((sym, RegisterOperand::from(local_reg), is_inc))
+        } else {
+            None
+        }
+    }
+
     /// Compile an expression and return the operand where the result lives.
     ///
     /// For local variable references, this returns the local's persistent register
@@ -2050,20 +2266,9 @@ impl<'ctx> ByteCompiler<'ctx> {
         expr: &Expression,
         inner_fn: impl FnOnce(&mut Self, RegisterOperand),
     ) {
-        if let Expression::Identifier(name) = expr {
-            let name = self.resolve_identifier_expect(*name);
-            let binding = self.lexical_scope.get_identifier_reference(name);
-            let index = self.get_binding(&binding);
-            if let BindingKind::Local(Some(local_reg)) = &index {
-                inner_fn(self, RegisterOperand::from(*local_reg));
-                return;
-            }
-            if !self.in_with
-                && let Some(&cached_reg) = self.const_binding_cache.get(&binding.locator())
-            {
-                inner_fn(self, cached_reg.into());
-                return;
-            }
+        if let Some((_, reg_op)) = self.try_local_reg(expr) {
+            inner_fn(self, reg_op);
+            return;
         }
         let reg = self.register_allocator.alloc();
         self.compile_expr(expr, &reg);

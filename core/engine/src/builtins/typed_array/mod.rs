@@ -39,6 +39,7 @@ pub(crate) use builtin_uint8::BuiltinUint8Array;
 #[cfg(feature = "float16")]
 pub(crate) use element::Float16;
 pub(crate) use element::{Atomic, ClampedU8, Element};
+pub(crate) use object::TYPED_ARRAY_INTERNAL_METHODS;
 pub use object::TypedArray;
 
 pub(crate) trait TypedArrayMarker {

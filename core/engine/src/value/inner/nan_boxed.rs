@@ -150,8 +150,6 @@ mod bits {
     pub(super) const MASK_KIND: u64 = MASK_NAN | 0xF_0000_0000_0000;
 
     // The tag bits for the different kinds of values.
-    const TAG_INF: u64 = 0x0_0000_0000_0000;
-    const TAG_NAN: u64 = 0x8_0000_0000_0000;
     const TAG_INT32: u64 = 0x9_0000_0000_0000;
     const TAG_BOOLEAN: u64 = 0xA_0000_0000_0000;
     const TAG_OTHER: u64 = 0xB_0000_0000_0000;
@@ -206,11 +204,13 @@ mod bits {
     }
 
     /// Checks that a value is a valid float, not a tagged nan boxed value.
+    ///
+    /// Non-float tags occupy the contiguous range `0x7FF9_0000_0000_0000..=0x7FFF_FFFF_FFFF_FFFF`.
+    /// All valid `Float64` values (including `±0.0`, `±Infinity`, and canonical `qNaN`
+    /// `0x7FF8_0000_0000_0000`) lie outside that range.
     #[inline(always)]
     pub(super) const fn is_float(value: u64) -> bool {
-        (value & MASK_NAN != MASK_NAN)
-            || (value & MASK_KIND) == (MASK_NAN | TAG_INF)
-            || (value & MASK_KIND) == (MASK_NAN | TAG_NAN)
+        value.wrapping_sub(MASK_INT32) >= (0x8000_0000_0000_0000 - MASK_INT32)
     }
 
     /// Checks that a value is a negative zero (`-0`).

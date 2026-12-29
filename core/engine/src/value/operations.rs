@@ -683,27 +683,42 @@ impl JsValue {
 
     /// Converts the value to a number if possible, using fast bit operations. This is
     /// used for the fast operations to allow mixed i32/f64 values.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn as_number_cheap(&self) -> Option<f64> {
-        if let Some(i) = self.0.as_integer32() {
-            Some(f64::from(i))
+        if let Some(f) = self.0.as_float64() {
+            Some(f)
         } else {
-            self.0.as_float64()
+            self.0.as_integer32().map(f64::from)
         }
     }
 
     /// Fast path for the binary `+` operator (numeric and string/i32 concatenation).
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::float_cmp)]
     pub(crate) fn add_fast(&self, other: &Self) -> Option<Self> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(
-                x.checked_add(y)
-                    .map_or_else(|| Self::new(f64::from(x) + f64::from(y)), Self::new),
-            );
+        if let Some(x) = self.0.as_integer32() {
+            if let Some(y) = other.0.as_integer32() {
+                return Some(
+                    x.checked_add(y)
+                        .map_or_else(|| Self::new(f64::from(x) + f64::from(y)), Self::new),
+                );
+            }
+            if let Some(y) = other.0.as_float64() {
+                return Some(Self::new(f64::from(x) + y));
+            }
+            if let Some(y) = other.0.as_string() {
+                return Some(Self::from(JsString::concat_strings(&JsString::from(x), &y)));
+            }
+            return None;
         }
-        if let (Some(x), Some(y)) = (self.as_number_cheap(), other.as_number_cheap()) {
-            return Some(Self::new(x + y));
+        if let Some(x) = self.0.as_float64() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(Self::new(x + y));
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(Self::new(x + f64::from(y)));
+            }
+            return None;
         }
         if let Some(x) = self.0.as_string() {
             if let Some(y) = other.0.as_string() {
@@ -712,59 +727,89 @@ impl JsValue {
             if let Some(y) = other.0.as_integer32() {
                 return Some(Self::from(JsString::concat_strings(&x, &JsString::from(y))));
             }
-            return None;
-        }
-        if let Some(y) = other.0.as_string()
-            && let Some(x) = self.0.as_integer32()
-        {
-            return Some(Self::from(JsString::concat_strings(&JsString::from(x), &y)));
         }
         None
     }
 
     /// Fast path for the binary `-` operator.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn sub_fast(&self, other: &Self) -> Option<Self> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(
-                x.checked_sub(y)
-                    .map_or_else(|| Self::new(f64::from(x) - f64::from(y)), Self::new),
-            );
+        if let Some(x) = self.0.as_integer32() {
+            if let Some(y) = other.0.as_integer32() {
+                return Some(
+                    x.checked_sub(y)
+                        .map_or_else(|| Self::new(f64::from(x) - f64::from(y)), Self::new),
+                );
+            }
+            if let Some(y) = other.0.as_float64() {
+                return Some(Self::new(f64::from(x) - y));
+            }
+            return None;
         }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(Self::new(x - y))
+        if let Some(x) = self.0.as_float64() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(Self::new(x - y));
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(Self::new(x - f64::from(y)));
+            }
+        }
+        None
     }
 
     /// Fast path for the binary `*` operator.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn mul_fast(&self, other: &Self) -> Option<Self> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(
-                x.checked_mul(y)
-                    .filter(|v| *v != 0 || i32::min(x, y) >= 0)
-                    .map_or_else(|| Self::new(f64::from(x) * f64::from(y)), Self::new),
-            );
+        if let Some(x) = self.0.as_float64() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(Self::new(x * y));
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(Self::new(x * f64::from(y)));
+            }
+            return None;
         }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(Self::new(x * y))
+        if let Some(x) = self.0.as_integer32() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(Self::new(f64::from(x) * y));
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(
+                    x.checked_mul(y)
+                        .filter(|v| *v != 0 || i32::min(x, y) >= 0)
+                        .map_or_else(|| Self::new(f64::from(x) * f64::from(y)), Self::new),
+                );
+            }
+        }
+        None
     }
 
     /// Fast path for the binary `/` operator.
-    #[inline]
+    #[inline(always)]
     #[allow(clippy::float_cmp)]
     pub(crate) fn div_fast(&self, other: &Self) -> Option<Self> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(
-                x.checked_div(y)
-                    .filter(|div| y * div == x)
-                    .map_or_else(|| Self::new(f64::from(x) / f64::from(y)), Self::new),
-            );
+        if let Some(x) = self.0.as_float64() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(Self::new(x / y));
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(Self::new(x / f64::from(y)));
+            }
+            return None;
         }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(Self::new(x / y))
+        if let Some(x) = self.0.as_integer32() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(Self::new(f64::from(x) / y));
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(
+                    x.checked_div(y)
+                        .filter(|div| y * div == x)
+                        .map_or_else(|| Self::new(f64::from(x) / f64::from(y)), Self::new),
+                );
+            }
+        }
+        None
     }
 
     /// Fast path for the binary `%` operator.
@@ -865,47 +910,95 @@ impl JsValue {
     }
 
     /// Fast path for the `<` operator.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn lt_fast(&self, other: &Self) -> Option<bool> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(x < y);
+        if let Some(x) = self.0.as_integer32() {
+            if let Some(y) = other.0.as_integer32() {
+                return Some(x < y);
+            }
+            if let Some(y) = other.0.as_float64() {
+                return Some(f64::from(x) < y);
+            }
+            return None;
         }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(x < y)
+        if let Some(x) = self.0.as_float64() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(x < y);
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(x < f64::from(y));
+            }
+        }
+        None
     }
 
     /// Fast path for the `<=` operator.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn le_fast(&self, other: &Self) -> Option<bool> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(x <= y);
+        if let Some(x) = self.0.as_integer32() {
+            if let Some(y) = other.0.as_integer32() {
+                return Some(x <= y);
+            }
+            if let Some(y) = other.0.as_float64() {
+                return Some(f64::from(x) <= y);
+            }
+            return None;
         }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(x <= y)
+        if let Some(x) = self.0.as_float64() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(x <= y);
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(x <= f64::from(y));
+            }
+        }
+        None
     }
 
     /// Fast path for the `>` operator.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn gt_fast(&self, other: &Self) -> Option<bool> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(x > y);
+        if let Some(x) = self.0.as_integer32() {
+            if let Some(y) = other.0.as_integer32() {
+                return Some(x > y);
+            }
+            if let Some(y) = other.0.as_float64() {
+                return Some(f64::from(x) > y);
+            }
+            return None;
         }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(x > y)
+        if let Some(x) = self.0.as_float64() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(x > y);
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(x > f64::from(y));
+            }
+        }
+        None
     }
 
     /// Fast path for the `>=` operator.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn ge_fast(&self, other: &Self) -> Option<bool> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(x >= y);
+        if let Some(x) = self.0.as_integer32() {
+            if let Some(y) = other.0.as_integer32() {
+                return Some(x >= y);
+            }
+            if let Some(y) = other.0.as_float64() {
+                return Some(f64::from(x) >= y);
+            }
+            return None;
         }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(x >= y)
+        if let Some(x) = self.0.as_float64() {
+            if let Some(y) = other.0.as_float64() {
+                return Some(x >= y);
+            }
+            if let Some(y) = other.0.as_integer32() {
+                return Some(x >= f64::from(y));
+            }
+        }
+        None
     }
 
     /// Fast path for the `==` operator (numbers, null/undefined, same-type objects/booleans).

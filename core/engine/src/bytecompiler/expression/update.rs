@@ -43,7 +43,7 @@ impl ByteCompiler<'_> {
                 // so when dst==src the new value wins.
                 //
                 // Skip for const bindings — they must fall through to emit ThrowMutateImmutable.
-                if is_lexical
+                if (is_lexical || binding.local())
                     && compiler
                         .lexical_scope
                         .set_mutable_binding(name.clone())

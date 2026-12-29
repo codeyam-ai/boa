@@ -15,9 +15,121 @@ use boa_ast::{
 };
 
 impl ByteCompiler<'_> {
+    pub(crate) fn compile_operand_checked(
+        &mut self,
+        expr: &Expression,
+        later_exprs: &[&Expression],
+        inner_fn: impl FnOnce(&mut Self, RegisterOperand),
+    ) {
+        if let Some((sym_opt, reg_op)) = self.try_local_reg(expr)
+            && sym_opt.is_none_or(|s| !later_exprs.iter().any(|e| Self::expr_mutates_sym(e, s)))
+        {
+            inner_fn(self, reg_op);
+            return;
+        }
+        let reg = self.register_allocator.alloc();
+        self.compile_expr(expr, &reg);
+        let op = reg.variable();
+        inner_fn(self, op);
+        self.register_allocator.dealloc(reg);
+    }
+
     pub(crate) fn compile_binary(&mut self, binary: &Binary, dst: &Register) {
         match binary.op() {
             BinaryOp::Arithmetic(op) => {
+                // Fused `c + (a * b)` -> `AddMul(dst, c, a, b)`
+                // Fused `(a * b) + c` -> `MulAdd(dst, a, b, c)`
+                // Fused `c - (a * b)` -> `SubMul(dst, c, a, b)`
+                match op {
+                    ArithmeticOp::Add => {
+                        if let Expression::Literal(lit) = binary.rhs().flatten()
+                            && let AstLiteralKind::Int(v) = lit.kind()
+                        {
+                            self.compile_expr_operand(binary.lhs(), |self_, lhs| {
+                                self_.bytecode.emit_add_imm(dst.variable(), lhs, *v);
+                            });
+                            return;
+                        }
+                        if let Expression::Binary(mul) = binary.rhs().flatten()
+                            && mul.op() == BinaryOp::Arithmetic(ArithmeticOp::Mul)
+                        {
+                            self.compile_operand_checked(
+                                binary.lhs(),
+                                &[mul.lhs(), mul.rhs()],
+                                |self_, acc| {
+                                    self_.compile_operand_checked(
+                                        mul.lhs(),
+                                        &[mul.rhs()],
+                                        |self_, a| {
+                                            self_.compile_expr_operand(mul.rhs(), |self_, b| {
+                                                self_.bytecode.emit_add_mul(
+                                                    dst.variable(),
+                                                    acc,
+                                                    a,
+                                                    b,
+                                                );
+                                            });
+                                        },
+                                    );
+                                },
+                            );
+                            return;
+                        }
+                        if let Expression::Binary(mul) = binary.lhs().flatten()
+                            && mul.op() == BinaryOp::Arithmetic(ArithmeticOp::Mul)
+                        {
+                            self.compile_operand_checked(
+                                mul.lhs(),
+                                &[mul.rhs(), binary.rhs()],
+                                |self_, a| {
+                                    self_.compile_operand_checked(
+                                        mul.rhs(),
+                                        &[binary.rhs()],
+                                        |self_, b| {
+                                            self_.compile_expr_operand(binary.rhs(), |self_, c| {
+                                                self_.bytecode.emit_mul_add(
+                                                    dst.variable(),
+                                                    a,
+                                                    b,
+                                                    c,
+                                                );
+                                            });
+                                        },
+                                    );
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    ArithmeticOp::Sub => {
+                        if let Expression::Binary(mul) = binary.rhs().flatten()
+                            && mul.op() == BinaryOp::Arithmetic(ArithmeticOp::Mul)
+                        {
+                            self.compile_operand_checked(
+                                binary.lhs(),
+                                &[mul.lhs(), mul.rhs()],
+                                |self_, acc| {
+                                    self_.compile_operand_checked(
+                                        mul.lhs(),
+                                        &[mul.rhs()],
+                                        |self_, a| {
+                                            self_.compile_expr_operand(mul.rhs(), |self_, b| {
+                                                self_.bytecode.emit_sub_mul(
+                                                    dst.variable(),
+                                                    acc,
+                                                    a,
+                                                    b,
+                                                );
+                                            });
+                                        },
+                                    );
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
                 self.compile_expr_operand(binary.lhs(), |self_, lhs| {
                     self_.compile_binary_arithmetic(op, binary.rhs(), dst, lhs);
                 });
@@ -50,13 +162,42 @@ impl ByteCompiler<'_> {
                     }
                 };
 
-                if let Some(rhs_i32) = literal_i32(binary.rhs())
-                    && is_identity_rhs(op, rhs_i32)
-                {
-                    self.compile_expr_operand(binary.lhs(), |self_, src| {
-                        self_.bytecode.emit_to_int32(dst.variable(), src);
-                    });
-                    return;
+                if let Some(rhs_i32) = literal_i32(binary.rhs()) {
+                    if is_identity_rhs(op, rhs_i32) {
+                        self.compile_expr_operand(binary.lhs(), |self_, src| {
+                            self_.bytecode.emit_to_int32(dst.variable(), src);
+                        });
+                        return;
+                    }
+                    match op {
+                        BitwiseOp::And => {
+                            self.compile_expr_operand(binary.lhs(), |self_, lhs| {
+                                self_
+                                    .bytecode
+                                    .emit_bit_and_imm(dst.variable(), lhs, rhs_i32);
+                            });
+                            return;
+                        }
+                        BitwiseOp::Shr => {
+                            let shift = (rhs_i32 as u32 & 0x1F) as u8;
+                            self.compile_expr_operand(binary.lhs(), |self_, lhs| {
+                                self_
+                                    .bytecode
+                                    .emit_shift_right_imm(dst.variable(), lhs, shift);
+                            });
+                            return;
+                        }
+                        BitwiseOp::Shl => {
+                            let shift = (rhs_i32 as u32 & 0x1F) as u8;
+                            self.compile_expr_operand(binary.lhs(), |self_, lhs| {
+                                self_
+                                    .bytecode
+                                    .emit_shift_left_imm(dst.variable(), lhs, shift);
+                            });
+                            return;
+                        }
+                        _ => {}
+                    }
                 }
                 if let Some(lhs_i32) = literal_i32(binary.lhs())
                     && is_identity_lhs(op, lhs_i32)

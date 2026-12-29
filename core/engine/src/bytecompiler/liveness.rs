@@ -347,6 +347,21 @@ pub(crate) fn rewrite_last_use_moves(
                 push_uses!(lhs, rhs);
                 finish_uses_and_defs!(dst);
             }
+            Instruction::AddMul { dst, acc, a, b } | Instruction::SubMul { dst, acc, a, b } => {
+                push_uses!(acc, a, b);
+                finish_uses_and_defs!(dst);
+            }
+            Instruction::MulAdd { dst, a, b, c } => {
+                push_uses!(a, b, c);
+                finish_uses_and_defs!(dst);
+            }
+            Instruction::AddImm { dst, lhs, .. }
+            | Instruction::BitAndImm { dst, lhs, .. }
+            | Instruction::ShiftRightImm { dst, lhs, .. }
+            | Instruction::ShiftLeftImm { dst, lhs, .. } => {
+                push_uses!(lhs);
+                finish_uses_and_defs!(dst);
+            }
             Instruction::StrictEq { dst, lhs, rhs }
             | Instruction::StrictNotEq { dst, lhs, rhs } => {
                 can_throw = false;
@@ -733,14 +748,7 @@ pub(crate) fn rewrite_last_use_moves(
             | Instruction::PushGlobalFunc { .. }
             | Instruction::PushThisMethodByName { .. } => {}
 
-            Instruction::Reserved7
-            | Instruction::Reserved8
-            | Instruction::Reserved9
-            | Instruction::Reserved10
-            | Instruction::Reserved11
-            | Instruction::Reserved12
-            | Instruction::Reserved13
-            | Instruction::Reserved14
+            Instruction::Reserved14
             | Instruction::Reserved15
             | Instruction::Reserved16
             | Instruction::Reserved17

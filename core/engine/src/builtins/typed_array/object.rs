@@ -36,22 +36,23 @@ pub struct TypedArray {
     array_length: Option<u64>,
 }
 
+/// Internal methods table for `TypedArray` exotic objects.
+pub(crate) static TYPED_ARRAY_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
+    __get_own_property__: typed_array_exotic_get_own_property,
+    __has_property__: typed_array_exotic_has_property,
+    __define_own_property__: typed_array_exotic_define_own_property,
+    __try_get__: typed_array_exotic_try_get,
+    __get__: typed_array_exotic_get,
+    __set__: typed_array_exotic_set,
+    __delete__: typed_array_exotic_delete,
+    __own_property_keys__: typed_array_exotic_own_property_keys,
+    __prevent_extensions__: typed_array_exotic_prevent_extensions,
+    ..ORDINARY_INTERNAL_METHODS
+};
+
 impl JsData for TypedArray {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
-        static METHODS: InternalObjectMethods = InternalObjectMethods {
-            __get_own_property__: typed_array_exotic_get_own_property,
-            __has_property__: typed_array_exotic_has_property,
-            __define_own_property__: typed_array_exotic_define_own_property,
-            __try_get__: typed_array_exotic_try_get,
-            __get__: typed_array_exotic_get,
-            __set__: typed_array_exotic_set,
-            __delete__: typed_array_exotic_delete,
-            __own_property_keys__: typed_array_exotic_own_property_keys,
-            __prevent_extensions__: typed_array_exotic_prevent_extensions,
-            ..ORDINARY_INTERNAL_METHODS
-        };
-
-        &METHODS
+        &TYPED_ARRAY_INTERNAL_METHODS
     }
 }
 
@@ -285,10 +286,77 @@ impl TypedArray {
     ///
     /// Matches ECMAScript `TypedArrayGetElement` (returns `undefined` when out of
     /// bounds or detached).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn get_element_fast_u32(&self, index: u32) -> JsValue {
-        use crate::builtins::array_buffer::utils::SliceRef;
+        if let BufferObject::Buffer(ref buf_obj) = self.viewed_array_buffer {
+            let borrowed = buf_obj.borrow();
+            let Some(slice) = borrowed.data().bytes() else {
+                return JsValue::undefined();
+            };
+            let idx = u64::from(index);
+            let elem_size = self.kind.element_size();
+            let byte_offset = self.byte_offset;
+            let buf_len = slice.len() as u64;
+            let in_bounds = if let Some(arr_len) = self.array_length {
+                idx < arr_len
+                    && byte_offset <= buf_len
+                    && byte_offset + arr_len * elem_size <= buf_len
+            } else {
+                byte_offset <= buf_len && idx < (buf_len - byte_offset) / elem_size
+            };
+            if !in_bounds {
+                return JsValue::undefined();
+            }
+            let byte_index = (byte_offset + idx * elem_size) as usize;
+            let ptr = unsafe { slice.as_ptr().add(byte_index) };
+            match self.kind {
+                TypedArrayKind::Float32 => {
+                    // SAFETY: `in_bounds` guarantees `byte_index + 4 <= slice.len()`.
+                    let v = unsafe { ptr.cast::<f32>().read_unaligned() };
+                    return JsValue::new(f64::from(v));
+                }
+                TypedArrayKind::Float64 => {
+                    // SAFETY: `in_bounds` guarantees `byte_index + 8 <= slice.len()`.
+                    let v = unsafe { ptr.cast::<f64>().read_unaligned() };
+                    return JsValue::new(v);
+                }
+                TypedArrayKind::Uint32 => {
+                    // SAFETY: `in_bounds` guarantees `byte_index + 4 <= slice.len()`.
+                    let v = unsafe { ptr.cast::<u32>().read_unaligned() };
+                    return JsValue::new(v);
+                }
+                TypedArrayKind::Int32 => {
+                    // SAFETY: `in_bounds` guarantees `byte_index + 4 <= slice.len()`.
+                    let v = unsafe { ptr.cast::<i32>().read_unaligned() };
+                    return JsValue::new(v);
+                }
+                TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
+                    // SAFETY: `in_bounds` guarantees `byte_index < slice.len()`.
+                    return JsValue::new(i32::from(unsafe { *ptr }));
+                }
+                TypedArrayKind::Int8 => {
+                    // SAFETY: `in_bounds` guarantees `byte_index < slice.len()`.
+                    return JsValue::new(i32::from(unsafe { *ptr } as i8));
+                }
+                TypedArrayKind::Int16 => {
+                    // SAFETY: `in_bounds` guarantees `byte_index + 2 <= slice.len()`.
+                    let v = unsafe { ptr.cast::<i16>().read_unaligned() };
+                    return JsValue::new(i32::from(v));
+                }
+                TypedArrayKind::Uint16 => {
+                    // SAFETY: `in_bounds` guarantees `byte_index + 2 <= slice.len()`.
+                    let v = unsafe { ptr.cast::<u16>().read_unaligned() };
+                    return JsValue::new(i32::from(v));
+                }
+                _ => {}
+            }
+        }
+        self.get_element_fast_u32_slow(index)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn get_element_fast_u32_slow(&self, index: u32) -> JsValue {
         let buffer = self.viewed_array_buffer.as_buffer();
         let Some(buf) = buffer.bytes(Ordering::Relaxed) else {
             return JsValue::undefined();
@@ -297,51 +365,6 @@ impl TypedArray {
             return JsValue::undefined();
         };
         let byte_index = (valid_idx * self.kind.element_size() + self.byte_offset) as usize;
-        if let SliceRef::Slice(slice) = buf {
-            match self.kind {
-                TypedArrayKind::Int8 => return JsValue::new(i32::from(slice[byte_index] as i8)),
-                TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
-                    return JsValue::new(i32::from(slice[byte_index]));
-                }
-                TypedArrayKind::Int16 => {
-                    let bytes: [u8; 2] = slice[byte_index..byte_index + 2]
-                        .try_into()
-                        .expect("validated bounds");
-                    return JsValue::new(i32::from(i16::from_ne_bytes(bytes)));
-                }
-                TypedArrayKind::Uint16 => {
-                    let bytes: [u8; 2] = slice[byte_index..byte_index + 2]
-                        .try_into()
-                        .expect("validated bounds");
-                    return JsValue::new(i32::from(u16::from_ne_bytes(bytes)));
-                }
-                TypedArrayKind::Int32 => {
-                    let bytes: [u8; 4] = slice[byte_index..byte_index + 4]
-                        .try_into()
-                        .expect("validated bounds");
-                    return JsValue::new(i32::from_ne_bytes(bytes));
-                }
-                TypedArrayKind::Uint32 => {
-                    let bytes: [u8; 4] = slice[byte_index..byte_index + 4]
-                        .try_into()
-                        .expect("validated bounds");
-                    return JsValue::new(u32::from_ne_bytes(bytes));
-                }
-                TypedArrayKind::Float32 => {
-                    let bytes: [u8; 4] = slice[byte_index..byte_index + 4]
-                        .try_into()
-                        .expect("validated bounds");
-                    return JsValue::new(f64::from(f32::from_ne_bytes(bytes)));
-                }
-                TypedArrayKind::Float64 => {
-                    let bytes: [u8; 8] = slice[byte_index..byte_index + 8]
-                        .try_into()
-                        .expect("validated bounds");
-                    return JsValue::new(f64::from_ne_bytes(bytes));
-                }
-                _ => {}
-            }
-        }
         // SAFETY: `validate_index_u64` guarantees alignment and bounds.
         unsafe {
             buf.subslice(byte_index..)
@@ -357,10 +380,14 @@ impl TypedArray {
     /// Returns `true` if the write (or out-of-bounds/detached no-op) was fully
     /// handled per ECMAScript `TypedArraySetElement`, or `false` to fall back
     /// to the slow path.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn set_element_fast_u32(&self, index: u32, value: &JsValue) -> bool {
-        use crate::builtins::array_buffer::utils::SliceRefMut;
-
+        if !value.is_number() {
+            return false;
+        }
+        let BufferObject::Buffer(ref buf_obj) = self.viewed_array_buffer else {
+            return false;
+        };
         if matches!(
             self.kind,
             TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64
@@ -371,30 +398,56 @@ impl TypedArray {
         if matches!(self.kind, TypedArrayKind::Float16) {
             return false;
         }
-        if !value.is_number() {
-            return false;
-        }
 
-        let mut buffer = self.viewed_array_buffer.as_buffer_mut();
-        let Some(buf) = buffer.bytes(Ordering::Relaxed) else {
+        let mut borrowed = buf_obj.borrow_mut();
+        let Some(slice) = borrowed.data_mut().bytes_mut() else {
             return true;
         };
-        let SliceRefMut::Slice(slice) = buf else {
-            return false;
+        let idx = u64::from(index);
+        let elem_size = self.kind.element_size();
+        let byte_offset = self.byte_offset;
+        let buf_len = slice.len() as u64;
+        let in_bounds = if let Some(arr_len) = self.array_length {
+            idx < arr_len && byte_offset <= buf_len && byte_offset + arr_len * elem_size <= buf_len
+        } else {
+            byte_offset <= buf_len && idx < (buf_len - byte_offset) / elem_size
         };
-        let Some(valid_idx) = self.validate_index_u64(u64::from(index), slice.len()) else {
+        if !in_bounds {
             return true;
-        };
-        let byte_index = (valid_idx * self.kind.element_size() + self.byte_offset) as usize;
+        }
+        let byte_index = (byte_offset + idx * elem_size) as usize;
+        let ptr = unsafe { slice.as_mut_ptr().add(byte_index) };
 
         match self.kind {
+            TypedArrayKind::Float32 => {
+                let f = value.as_number_cheap().expect("numeric") as f32;
+                // SAFETY: `in_bounds` guarantees `byte_index + 4 <= slice.len()`.
+                unsafe { ptr.cast::<f32>().write_unaligned(f) };
+            }
+            TypedArrayKind::Float64 => {
+                let f = value.as_number_cheap().expect("numeric");
+                // SAFETY: `in_bounds` guarantees `byte_index + 8 <= slice.len()`.
+                unsafe { ptr.cast::<f64>().write_unaligned(f) };
+            }
+            TypedArrayKind::Uint32 => {
+                let i = value.as_int32_fast().expect("numeric");
+                // SAFETY: `in_bounds` guarantees `byte_index + 4 <= slice.len()`.
+                unsafe { ptr.cast::<u32>().write_unaligned(i as u32) };
+            }
+            TypedArrayKind::Int32 => {
+                let i = value.as_int32_fast().expect("numeric");
+                // SAFETY: `in_bounds` guarantees `byte_index + 4 <= slice.len()`.
+                unsafe { ptr.cast::<i32>().write_unaligned(i) };
+            }
             TypedArrayKind::Int8 => {
                 let i = value.as_int32_fast().expect("numeric");
-                slice[byte_index] = (i as i8) as u8;
+                // SAFETY: `in_bounds` guarantees `byte_index < slice.len()`.
+                unsafe { *ptr = (i as i8) as u8 };
             }
             TypedArrayKind::Uint8 => {
                 let i = value.as_int32_fast().expect("numeric");
-                slice[byte_index] = i as u8;
+                // SAFETY: `in_bounds` guarantees `byte_index < slice.len()`.
+                unsafe { *ptr = i as u8 };
             }
             TypedArrayKind::Uint8Clamped => {
                 let clamped = if let Some(i) = value.as_i32() {
@@ -409,31 +462,18 @@ impl TypedArray {
                         f.round_ties_even() as u8
                     }
                 };
-                slice[byte_index] = clamped;
+                // SAFETY: `in_bounds` guarantees `byte_index < slice.len()`.
+                unsafe { *ptr = clamped };
             }
             TypedArrayKind::Int16 => {
                 let i = value.as_int32_fast().expect("numeric");
-                slice[byte_index..byte_index + 2].copy_from_slice(&(i as i16).to_ne_bytes());
+                // SAFETY: `in_bounds` guarantees `byte_index + 2 <= slice.len()`.
+                unsafe { ptr.cast::<i16>().write_unaligned(i as i16) };
             }
             TypedArrayKind::Uint16 => {
                 let i = value.as_int32_fast().expect("numeric");
-                slice[byte_index..byte_index + 2].copy_from_slice(&(i as u16).to_ne_bytes());
-            }
-            TypedArrayKind::Int32 => {
-                let i = value.as_int32_fast().expect("numeric");
-                slice[byte_index..byte_index + 4].copy_from_slice(&i.to_ne_bytes());
-            }
-            TypedArrayKind::Uint32 => {
-                let i = value.as_int32_fast().expect("numeric");
-                slice[byte_index..byte_index + 4].copy_from_slice(&(i as u32).to_ne_bytes());
-            }
-            TypedArrayKind::Float32 => {
-                let f = value.as_number_cheap().expect("numeric") as f32;
-                slice[byte_index..byte_index + 4].copy_from_slice(&f.to_ne_bytes());
-            }
-            TypedArrayKind::Float64 => {
-                let f = value.as_number_cheap().expect("numeric");
-                slice[byte_index..byte_index + 8].copy_from_slice(&f.to_ne_bytes());
+                // SAFETY: `in_bounds` guarantees `byte_index + 2 <= slice.len()`.
+                unsafe { ptr.cast::<u16>().write_unaligned(i as u16) };
             }
             _ => return false,
         }

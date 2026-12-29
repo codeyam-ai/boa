@@ -601,6 +601,19 @@ impl CodeBlock {
             | Instruction::InstanceOf { lhs, rhs, dst } => {
                 format!("lhs:{lhs}, rhs:{rhs}, dst:{dst}")
             }
+            Instruction::AddMul { dst, acc, a, b } | Instruction::SubMul { dst, acc, a, b } => {
+                format!("dst:{dst}, acc:{acc}, a:{a}, b:{b}")
+            }
+            Instruction::MulAdd { dst, a, b, c } => {
+                format!("dst:{dst}, a:{a}, b:{b}, c:{c}")
+            }
+            Instruction::AddImm { dst, lhs, rhs } | Instruction::BitAndImm { dst, lhs, rhs } => {
+                format!("dst:{dst}, lhs:{lhs}, rhs:{rhs}")
+            }
+            Instruction::ShiftRightImm { dst, lhs, rhs }
+            | Instruction::ShiftLeftImm { dst, lhs, rhs } => {
+                format!("dst:{dst}, lhs:{lhs}, rhs:{rhs}")
+            }
             Instruction::InPrivate { dst, index, rhs } => {
                 format!("rhs:{rhs}, index:{index}, dst:{dst}")
             }
@@ -1169,14 +1182,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved7
-            | Instruction::Reserved8
-            | Instruction::Reserved9
-            | Instruction::Reserved10
-            | Instruction::Reserved11
-            | Instruction::Reserved12
-            | Instruction::Reserved13
-            | Instruction::Reserved14
+            Instruction::Reserved14
             | Instruction::Reserved15
             | Instruction::Reserved16
             | Instruction::Reserved17

@@ -336,12 +336,16 @@ impl std::fmt::Display for IndexOperand {
 }
 
 impl Opcode {
+    #[inline(always)]
     fn encode(self) -> u8 {
         self as u8
     }
 
+    #[inline(always)]
     pub(crate) fn decode(instruction: u8) -> Self {
-        Self::from(instruction)
+        // SAFETY: `Opcode` is `#[repr(u8)]` and covers all 256 `u8` discriminants
+        // exhaustively (verified by `From<u8> for Opcode` having no wildcard arm).
+        unsafe { std::mem::transmute::<u8, Self>(instruction) }
     }
 }
 
@@ -2208,20 +2212,51 @@ generate_opcodes! {
         src: RegisterOperand,
         binding_index: IndexOperand
     },
-    /// Reserved [`Opcode`].
-    Reserved7 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved8 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved9 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved10 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved11 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved12 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved13 => Reserved,
+    /// Fused `dst = acc + (a * b)` numeric multiply-add (non-FMA IEEE-754 rounding).
+    AddMul {
+        dst: RegisterOperand,
+        acc: RegisterOperand,
+        a: RegisterOperand,
+        b: RegisterOperand
+    },
+    /// Fused `dst = (a * b) + c` numeric multiply-add (non-FMA IEEE-754 rounding).
+    MulAdd {
+        dst: RegisterOperand,
+        a: RegisterOperand,
+        b: RegisterOperand,
+        c: RegisterOperand
+    },
+    /// Fused `dst = acc - (a * b)` numeric multiply-subtract (non-FMA IEEE-754 rounding).
+    SubMul {
+        dst: RegisterOperand,
+        acc: RegisterOperand,
+        a: RegisterOperand,
+        b: RegisterOperand
+    },
+    /// Fused `dst = lhs + rhs_i32`.
+    AddImm {
+        dst: RegisterOperand,
+        lhs: RegisterOperand,
+        rhs: i32
+    },
+    /// Fused `dst = lhs & rhs_i32`.
+    BitAndImm {
+        dst: RegisterOperand,
+        lhs: RegisterOperand,
+        rhs: i32
+    },
+    /// Fused `dst = lhs >> rhs_u8`.
+    ShiftRightImm {
+        dst: RegisterOperand,
+        lhs: RegisterOperand,
+        rhs: u8
+    },
+    /// Fused `dst = lhs << rhs_u8`.
+    ShiftLeftImm {
+        dst: RegisterOperand,
+        lhs: RegisterOperand,
+        rhs: u8
+    },
     /// Reserved [`Opcode`].
     Reserved14 => Reserved,
     /// Reserved [`Opcode`].
