@@ -262,3 +262,27 @@ fn regexp_no_panic_on_empty_class_quantifier() {
     // It should return null without panicking.
     run_test_actions([TestAction::assert_eq("/[]*1/u.exec()", JsValue::null())]);
 }
+
+#[test]
+fn regexp_unicode_sets_ignorecase_property_and_string_disjunction() {
+    run_test_actions([
+        // class-string-disjunction-ignorecase.js
+        TestAction::assert_eq(r#"/[\q{a}]/iv.test("A")"#, true),
+        TestAction::assert_eq(r#"/[^\q{a}]/iv.test("A")"#, false),
+        TestAction::assert_eq(r#"/[\p{Any}--\q{K}]/iv.test("k")"#, false),
+        TestAction::assert_eq(r#"/[\p{ASCII}&&\q{K}]/iv.test("k")"#, true),
+        TestAction::assert_eq(r#"/^[\q{sk}--\q{ſK}]$/iv.test("sk")"#, false),
+        TestAction::assert_eq(r#"/^[\q{SK}&&\q{ſK}]$/iv.test("sk")"#, true),
+        TestAction::assert_eq(r#"/^[\q{SK}&&\q{ſK}]$/iv.test("ſK")"#, true),
+        TestAction::assert_eq(r#"/^[\q{sk}--\q{ſK}]$/v.test("sk")"#, true),
+        // property-escape-ignorecase-simple-case-folding.js
+        TestAction::assert_eq(r#"/\p{ASCII}/iv.test("ſ")"#, true),
+        TestAction::assert_eq(r#"/\p{ASCII}/iv.test("K")"#, true),
+        TestAction::assert_eq(r#"/[\p{ASCII}]/iv.test("ſ")"#, true),
+        TestAction::assert_eq(r#"/[\p{ASCII}]/iv.test("K")"#, true),
+        TestAction::assert_eq(r#"/[\p{Any}--\p{ASCII}]/iv.test("ſ")"#, false),
+        TestAction::assert_eq(r#"/[\p{gc=Lu}&&a]/iv.test("a")"#, true),
+        TestAction::assert_eq(r#"/\p{ASCII}/v.test("ſ")"#, false),
+        TestAction::assert_eq(r#"/\p{ASCII}/v.test("K")"#, false),
+    ]);
+}

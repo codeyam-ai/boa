@@ -310,6 +310,7 @@ fn property_icase_delta(prop_expr: &str) -> Option<Vec<u32>> {
     }
 
     let v_flags = Flags {
+        unicode: true,
         unicode_sets: true,
         ..Flags::default()
     };
@@ -438,37 +439,8 @@ impl Rewriter<'_> {
         while let Some(cp) = self.peek() {
             match cp {
                 0x5C /* \ */ => {
-                    if self.icase()
-                        && matches!(self.peek_at(1), Some(0x70 /* p */ | 0x50 /* P */))
-                        && self.peek_at(2) == Some(0x7B /* { */)
-                    {
-                        let negate = self.peek_at(1) == Some(0x50);
-                        let saved = self.pos;
-                        self.pos += 3;
-                        if let Some(prop) = self.read_braced_ascii() {
-                            if let Some(delta) = property_icase_delta(&prop) {
-                                if negate {
-                                    self.push_ascii(r"[^\p{");
-                                    self.push_ascii(&prop);
-                                    self.out.push(0x7D);
-                                    for d in delta {
-                                        self.push_escaped_cp(d);
-                                    }
-                                    self.out.push(0x5D);
-                                    continue;
-                                } else if !delta.is_empty() {
-                                    self.push_ascii(r"[\p{");
-                                    self.push_ascii(&prop);
-                                    self.out.push(0x7D);
-                                    for d in delta {
-                                        self.push_escaped_cp(d);
-                                    }
-                                    self.out.push(0x5D);
-                                    continue;
-                                }
-                            }
-                        }
-                        self.pos = saved;
+                    if self.icase() && self.rewrite_property_escape() {
+                        continue;
                     }
                     // Copy backslash + following code point verbatim.
                     self.push_next();
@@ -560,6 +532,45 @@ impl Rewriter<'_> {
         None
     }
 
+    fn rewrite_property_escape(&mut self) -> bool {
+        if !matches!(self.peek_at(1), Some(0x70 /* p */ | 0x50 /* P */))
+            || self.peek_at(2) != Some(0x7B /* { */)
+        {
+            return false;
+        }
+        let negate = self.peek_at(1) == Some(0x50);
+        let saved = self.pos;
+        self.pos += 3;
+        if let Some(prop) = self.read_braced_ascii() {
+            let end = self.pos;
+            if let Some(delta) = property_icase_delta(&prop) {
+                if negate {
+                    self.push_ascii(r"[^\p{");
+                    self.push_ascii(&prop);
+                    self.out.push(0x7D);
+                    for d in delta {
+                        self.push_escaped_cp(d);
+                    }
+                    self.out.push(0x5D);
+                    return true;
+                } else if !delta.is_empty() {
+                    self.push_ascii(r"[\p{");
+                    self.push_ascii(&prop);
+                    self.out.push(0x7D);
+                    for d in delta {
+                        self.push_escaped_cp(d);
+                    }
+                    self.out.push(0x5D);
+                    return true;
+                }
+            }
+            self.out.extend_from_slice(&self.src[saved..end]);
+            return true;
+        }
+        self.pos = saved;
+        false
+    }
+
     fn rewrite_class_set(&mut self) {
         debug_assert_eq!(self.peek(), Some(0x5B));
         self.push_next(); // '['
@@ -587,35 +598,10 @@ impl Rewriter<'_> {
                 0x5C /* \ */ => {
                     match self.peek_at(1) {
                         Some(0x70 /* p */ | 0x50 /* P */) if self.peek_at(2) == Some(0x7B) => {
-                            let negate = self.peek_at(1) == Some(0x50);
-                            let saved = self.pos;
-                            self.pos += 3;
-                            if let Some(prop) = self.read_braced_ascii() {
-                                if let Some(delta) = property_icase_delta(&prop) {
-                                    if negate {
-                                        self.push_ascii(r"[^\p{");
-                                        self.push_ascii(&prop);
-                                        self.out.push(0x7D);
-                                        for d in delta {
-                                            self.push_escaped_cp(d);
-                                        }
-                                        self.out.push(0x5D);
-                                        continue;
-                                    } else if !delta.is_empty() {
-                                        self.push_ascii(r"[\p{");
-                                        self.push_ascii(&prop);
-                                        self.out.push(0x7D);
-                                        for d in delta {
-                                            self.push_escaped_cp(d);
-                                        }
-                                        self.out.push(0x5D);
-                                        continue;
-                                    }
-                                }
+                            if !self.rewrite_property_escape() {
+                                self.push_next();
+                                self.push_next();
                             }
-                            self.pos = saved;
-                            self.push_next();
-                            self.push_next();
                         }
                         Some(0x71 /* q */) if self.peek_at(2) == Some(0x7B) => {
                             let saved = self.pos;
