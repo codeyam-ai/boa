@@ -286,3 +286,70 @@ fn regexp_unicode_sets_ignorecase_property_and_string_disjunction() {
         TestAction::assert_eq(r#"/\p{ASCII}/v.test("K")"#, false),
     ]);
 }
+
+#[test]
+fn regexp_mid_surrogate_last_index_full_unicode() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+                const str = '\uD83D\uDE00';
+                const reG = /./gu;
+                reG.lastIndex = 1;
+                const mG = reG.exec(str);
+
+                const reY = /./uy;
+                reY.lastIndex = 1;
+                const mY = reY.exec(str);
+
+                const reD = /(.)/gvd;
+                reD.lastIndex = 1;
+                const mD = reD.exec(str);
+
+                const reTest = /./uy;
+                reTest.lastIndex = 1;
+                const testOk = reTest.test(str);
+            "#}),
+        TestAction::assert_eq("mG[0] === str", true),
+        TestAction::assert_eq("mG.index", 0),
+        TestAction::assert_eq("reG.lastIndex", 2),
+        TestAction::assert_eq("mY[0] === str", true),
+        TestAction::assert_eq("mY.index", 0),
+        TestAction::assert_eq("reY.lastIndex", 2),
+        TestAction::assert_eq("mD.index", 0),
+        TestAction::assert_eq("mD.indices[0][0] === 0 && mD.indices[0][1] === 2", true),
+        TestAction::assert_eq("mD.indices[1][0] === 0 && mD.indices[1][1] === 2", true),
+        TestAction::assert_eq("testOk", true),
+        TestAction::assert_eq("reTest.lastIndex", 2),
+    ]);
+}
+
+#[test]
+fn regexp_duplicate_named_groups_and_non_unicode_astral_group_names() {
+    run_test_actions([
+        // Duplicate named capturing group backreferences
+        TestAction::assert_eq(r#"/(?:(?<x>a)|(?<x>b))\k<x>/.exec("bb")[0]"#, js_str!("bb")),
+        TestAction::assert_eq(r#"/(?:(?<x>a)|(?<x>b))\k<x>/.exec("aa")[0]"#, js_str!("aa")),
+        TestAction::assert_eq(r#"/(?:(?:(?<x>a)|(?<x>b))\k<x>){2}/.test("aabb")"#, true),
+        TestAction::assert_eq(r#"/(?:(?:(?<x>a)|(?<x>b))\k<x>){2}/.test("abab")"#, false),
+        TestAction::assert_eq(
+            r#"/^(?:(?<a>x)|(?<a>y)|z){2}\k<a>$/.exec("xz")[0]"#,
+            js_str!("xz"),
+        ),
+        TestAction::assert_eq(
+            r#"/^(?:(?<a>x)|(?<a>y)|z){2}\k<a>$/.exec("xzx")"#,
+            JsValue::null(),
+        ),
+        // Non-Unicode astral named group identifiers and backreferences
+        TestAction::assert_eq(
+            r#""fox and dog".match(/(?<𝑓𝑜𝑥>fox).*(?<𝓓𝓸𝓰>dog)/).groups.𝑓𝑜𝑥"#,
+            js_str!("fox"),
+        ),
+        TestAction::assert_eq(
+            r#""fox and dog".match(/(?<𝑓𝑜𝑥>fox).*(?<𝓓𝓸𝓰>dog)/).groups.𝓓𝓸𝓰"#,
+            js_str!("dog"),
+        ),
+        TestAction::assert_eq(
+            r#""dog eat dog".match(/(?<𝓓𝓸𝓰>dog)(.*?)(\k<𝓓𝓸𝓰>)/)[3]"#,
+            js_str!("dog"),
+        ),
+    ]);
+}

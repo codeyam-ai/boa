@@ -18,7 +18,7 @@ use crate::{
     object::{CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor},
     property::Attribute,
     realm::Realm,
-    string::{CodePoint, CommonJsStringBuilder, StaticJsStrings},
+    string::{CodePoint, CommonJsStringBuilder, JsStrVariant, StaticJsStrings},
     symbol::JsSymbol,
     value::JsValue,
 };
@@ -32,6 +32,7 @@ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
 #[cfg(feature = "annex-b")]
 mod legacy;
+mod named_groups;
 mod prefilter;
 mod regexp_string_iterator;
 mod unicode_sets;
@@ -390,49 +391,33 @@ impl RegExp {
         // 14. If parseResult is a non-empty List of SyntaxError objects, throw a SyntaxError exception.
 
         // If u or v flag is set, fullUnicode is true — compile as full codepoints.
-        let full_unicode =
-            flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS);
+        let unicode_sets = flags.contains(RegExpFlags::UNICODE_SETS);
+        let full_unicode = flags.contains(RegExpFlags::UNICODE) || unicode_sets;
 
-        let matcher = if full_unicode {
-            // Unicode mode (u/v flag) OR pattern has named groups:
-            // compile as full Unicode codepoints.
-            if flags.contains(RegExpFlags::UNICODE_SETS) {
-                let raw_cps: Vec<u32> = p.code_points().map(CodePoint::as_u32).collect();
-                let rewritten = unicode_sets::rewrite_unicode_sets_icase(
+        let compiled_cps = if full_unicode {
+            let raw_cps: Vec<u32> = p.code_points().map(CodePoint::as_u32).collect();
+            let cps = if unicode_sets {
+                unicode_sets::rewrite_unicode_sets_icase(
                     &raw_cps,
                     flags.contains(RegExpFlags::IGNORE_CASE),
-                );
-                Regex::from_unicode(rewritten.into_iter(), Flags::from(flags)).map_err(|error| {
-                    JsNativeError::syntax()
-                        .with_message(format!("failed to create matcher: {}", error.text))
-                })?
+                )
             } else {
-                Regex::from_unicode(p.code_points().map(CodePoint::as_u32), Flags::from(flags))
-                    .map_err(|error| {
-                        JsNativeError::syntax()
-                            .with_message(format!("failed to create matcher: {}", error.text))
-                    })?
-            }
+                raw_cps
+            };
+            named_groups::rewrite_duplicate_named_backrefs(cps, unicode_sets)
         } else {
-            // Non-Unicode mode with no named groups:
-            // compile as raw UTF-16 code units so that surrogate pairs
-            // (e.g. 𠮷 = [0xD842, 0xDFB7]) are matched correctly by find_from_ucs2.
-            let utf16_units = p.code_points().flat_map(|cp| {
-                let mut buf = [0u16; 2];
-                match cp {
-                    CodePoint::Unicode(c) => c
-                        .encode_utf16(&mut buf)
-                        .iter()
-                        .map(|&u| u32::from(u))
-                        .collect::<Vec<_>>(),
-                    CodePoint::UnpairedSurrogate(s) => vec![u32::from(s)],
-                }
-            });
-            Regex::from_unicode(utf16_units, Flags::from(flags)).map_err(|error| {
+            // Non-Unicode mode: compile pattern body as raw UTF-16 code units so surrogate pairs
+            // match correctly via `find_from_ucs2`, while preserving full Unicode code points
+            // inside `(?<Name>...)` and `\k<Name>` specifiers.
+            let utf16_units = named_groups::encode_non_unicode_pattern(&p);
+            named_groups::rewrite_duplicate_named_backrefs(utf16_units, false)
+        };
+
+        let matcher =
+            Regex::from_unicode(compiled_cps.into_iter(), Flags::from(flags)).map_err(|error| {
                 JsNativeError::syntax()
                     .with_message(format!("failed to create matcher: {}", error.text))
-            })?
-        };
+            })?;
 
         // 15. Assert: parseResult is a Pattern Parse Node.
         // 16. Set obj.[[OriginalSource]] to P.
@@ -1161,6 +1146,7 @@ impl RegExp {
 
         let full_unicode =
             rx.flags.contains(RegExpFlags::UNICODE) || rx.flags.contains(RegExpFlags::UNICODE_SETS);
+        let search_index = adjust_full_unicode_last_index(input, last_index, full_unicode);
 
         let Some(found) = prefilter::find_match(
             &rx.matcher,
@@ -1168,7 +1154,7 @@ impl RegExp {
             full_unicode,
             sticky,
             input,
-            last_index as usize,
+            search_index as usize,
         ) else {
             if global || sticky {
                 this.set(js_string!("lastIndex"), 0, true, context)?;
@@ -1181,7 +1167,7 @@ impl RegExp {
             prefilter::MatchResult::Regress(m) => (m.start(), m.end(), Some(m)),
         };
 
-        if sticky && start != last_index as usize {
+        if sticky && start != search_index as usize {
             this.set(js_string!("lastIndex"), 0, true, context)?;
             return Ok(false);
         }
@@ -1355,13 +1341,14 @@ impl RegExp {
         }
 
         // 13.b-c. Search with SIMD literal-prefix / anchor prefilter + zero-copy ASCII dispatch.
+        let search_index = adjust_full_unicode_last_index(input, last_index, full_unicode);
         let r = prefilter::find_match(
             matcher,
             &rx.prefilter,
             full_unicode,
             sticky,
             input,
-            last_index as usize,
+            search_index as usize,
         );
 
         let Some(found) = r else {
@@ -1378,7 +1365,7 @@ impl RegExp {
         let (match_start, e, regress_match) = match found {
             prefilter::MatchResult::Exact { start, end } => (start, end, None),
             prefilter::MatchResult::Regress(m) => {
-                if sticky && m.start() != last_index as usize {
+                if sticky && m.start() != search_index as usize {
                     if fast_shape {
                         this.borrow_mut().properties_mut().storage[0] = 0.into();
                     } else {
@@ -1802,8 +1789,8 @@ impl RegExp {
 
         // 9. If global is true, then
         let full_unicode = if global {
-            // a. If flags contains "u", let fullUnicode be true. Otherwise, let fullUnicode be false.
-            let full_unicode = flags.contains(b'u');
+            // a. If flags contains "u" or flags contains "v", let fullUnicode be true. Otherwise, let fullUnicode be false.
+            let full_unicode = flags.contains(b'u') || flags.contains(b'v');
 
             // b. Perform ? Set(rx, "lastIndex", +0𝔽, true).
             rx.set(js_string!("lastIndex"), 0, true, context)?;
@@ -2081,9 +2068,9 @@ impl RegExp {
         // 5. Let flags be ? ToString(? Get(rx, "flags")).
         let flags = rx.get(js_string!("flags"), context)?.to_string(context)?;
 
-        // 6. If flags contains "u", let unicodeMatching be true.
+        // 6. If flags contains "u" or flags contains "v", let unicodeMatching be true.
         // 7. Else, let unicodeMatching be false.
-        let unicode = flags.contains(b'u');
+        let unicode = flags.contains(b'u') || flags.contains(b'v');
 
         // 8. If flags contains "y", let newFlags be flags.
         // 9. Else, let newFlags be the string-concatenation of flags and "y".
@@ -2300,6 +2287,26 @@ impl RegExp {
 
         Ok(this.into())
     }
+}
+
+/// Per ECMAScript `RegExpBuiltinExec` (steps 12–13), when `fullUnicode` is `true`
+/// and `last_index` falls on the trailing surrogate of a surrogate pair, the match
+/// begins at the leading surrogate (`last_index - 1`).
+#[inline]
+fn adjust_full_unicode_last_index(input: &JsString, last_index: u64, full_unicode: bool) -> u64 {
+    if !full_unicode || last_index == 0 {
+        return last_index;
+    }
+    if let JsStrVariant::Utf16(units) = input.as_str().variant() {
+        let idx = last_index as usize;
+        if idx < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[idx])
+            && (0xD800..=0xDBFF).contains(&units[idx - 1])
+        {
+            return last_index - 1;
+        }
+    }
+    last_index
 }
 
 /// `22.2.5.2.3 AdvanceStringIndex ( S, index, unicode )`
