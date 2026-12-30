@@ -73,6 +73,30 @@ where
             _ => (None, token.span()),
         };
 
+        let super_before = cursor.super_count();
+        let eval_before = cursor.direct_eval_count();
+
+        let can_prescan_name = !cursor.strict()
+            || !name.is_some_and(|n| [Sym::EVAL, Sym::ARGUMENTS].contains(&n.sym()));
+
+        if can_prescan_name
+            && let Some((body_span, close_end, body_span_pos)) =
+                cursor.try_prescan_empty_params_and_body()
+        {
+            let body =
+                boa_ast::function::FunctionBody::new_lazy(body_span, close_end, body_span_pos);
+            let span = Some(start_linear_span.union(close_end));
+            return Ok(FunctionExpressionNode::with_direct_eval(
+                name,
+                boa_ast::function::FormalParameterList::default(),
+                body,
+                span,
+                name.is_some(),
+                Span::new(function_token_span_start, body_span_pos.end()),
+                false,
+            ));
+        }
+
         let params_start_position = cursor
             .expect(Punctuator::OpenParen, "function expression", interner)?
             .span()
@@ -81,6 +105,25 @@ where
         let params = FormalParameters::new(false, false).parse(cursor, interner)?;
 
         cursor.expect(Punctuator::CloseParen, "function expression", interner)?;
+
+        if can_prescan_name
+            && params.is_simple()
+            && (!cursor.strict() || !params.has_duplicates())
+            && let Some((body_span, close_end, body_span_pos)) = cursor.try_prescan_body()
+        {
+            let body =
+                boa_ast::function::FunctionBody::new_lazy(body_span, close_end, body_span_pos);
+            let span = Some(start_linear_span.union(close_end));
+            return Ok(FunctionExpressionNode::with_direct_eval(
+                name,
+                params,
+                body,
+                span,
+                name.is_some(),
+                Span::new(function_token_span_start, body_span_pos.end()),
+                false,
+            ));
+        }
 
         let body =
             FunctionBody::new(false, false, "function expression").parse(cursor, interner)?;
@@ -127,26 +170,40 @@ where
         // It is a Syntax Error if any element of the BoundNames of FormalParameters
         // also occurs in the LexicallyDeclaredNames of FunctionBody.
         // https://tc39.es/ecma262/#sec-function-definitions-static-semantics-early-errors
-        name_in_lexically_declared_names(
-            &bound_names(&params),
-            &lexically_declared_names(&body),
-            params_start_position,
-            interner,
-        )?;
+        if !params.as_ref().is_empty() {
+            name_in_lexically_declared_names(
+                &bound_names(&params),
+                &lexically_declared_names(&body),
+                params_start_position,
+                interner,
+            )?;
+        }
 
         let span = Some(start_linear_span.union(body.linear_pos_end()));
 
         let body_span_end = body.span().end();
-        let function = FunctionExpressionNode::new(
-            name,
-            params,
-            body,
-            span,
-            name.is_some(),
-            Span::new(function_token_span_start, body_span_end),
-        );
+        let function = if cursor.direct_eval_count() == eval_before {
+            FunctionExpressionNode::with_direct_eval(
+                name,
+                params,
+                body,
+                span,
+                name.is_some(),
+                Span::new(function_token_span_start, body_span_end),
+                false,
+            )
+        } else {
+            FunctionExpressionNode::new(
+                name,
+                params,
+                body,
+                span,
+                name.is_some(),
+                Span::new(function_token_span_start, body_span_end),
+            )
+        };
 
-        if contains(&function, ContainsSymbol::Super) {
+        if cursor.super_count() != super_before && contains(&function, ContainsSymbol::Super) {
             return Err(Error::lex(LexError::Syntax(
                 "invalid super usage".into(),
                 params_start_position,

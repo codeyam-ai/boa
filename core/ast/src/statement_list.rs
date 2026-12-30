@@ -8,7 +8,7 @@ use crate::{
 };
 use boa_interner::{Interner, ToIndentedString};
 use core::ops::ControlFlow;
-use std::ops::Deref;
+use std::{ops::Deref, rc::Rc};
 
 /// An item inside a [`StatementList`] Parse Node, as defined by the [spec].
 ///
@@ -98,14 +98,14 @@ impl VisitWith for StatementListItem {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default)]
 pub struct StatementList {
-    pub(crate) statements: Box<[StatementListItem]>,
+    pub(crate) statements: Option<Rc<Box<[StatementListItem]>>>,
     linear_pos_end: LinearPosition,
     strict: bool,
 }
 
 impl PartialEq for StatementList {
     fn eq(&self, other: &Self) -> bool {
-        self.statements == other.statements && self.strict == other.strict
+        self.statements() == other.statements() && self.strict == other.strict
     }
 }
 
@@ -116,8 +116,14 @@ impl StatementList {
     where
         S: Into<Box<[StatementListItem]>>,
     {
+        let boxed: Box<[StatementListItem]> = statements.into();
+        let statements = if boxed.is_empty() {
+            None
+        } else {
+            Some(Rc::new(boxed))
+        };
         Self {
-            statements: statements.into(),
+            statements,
             linear_pos_end,
             strict,
         }
@@ -126,8 +132,8 @@ impl StatementList {
     /// Gets the list of statements.
     #[inline]
     #[must_use]
-    pub const fn statements(&self) -> &[StatementListItem] {
-        &self.statements
+    pub fn statements(&self) -> &[StatementListItem] {
+        self.statements.as_deref().map_or(&[], |s| &**s)
     }
 
     /// Get the strict mode.
@@ -148,22 +154,14 @@ impl StatementList {
 impl From<(Box<[StatementListItem]>, LinearPosition)> for StatementList {
     #[inline]
     fn from(value: (Box<[StatementListItem]>, LinearPosition)) -> Self {
-        Self {
-            statements: value.0,
-            linear_pos_end: value.1,
-            strict: false,
-        }
+        Self::new(value.0, value.1, false)
     }
 }
 
 impl From<(Vec<StatementListItem>, LinearPosition)> for StatementList {
     #[inline]
     fn from(value: (Vec<StatementListItem>, LinearPosition)) -> Self {
-        Self {
-            statements: value.0.into(),
-            linear_pos_end: value.1,
-            strict: false,
-        }
+        Self::new(value.0, value.1, false)
     }
 }
 
@@ -171,7 +169,7 @@ impl Deref for StatementList {
     type Target = [StatementListItem];
 
     fn deref(&self) -> &Self::Target {
-        &self.statements
+        self.statements()
     }
 }
 
@@ -179,7 +177,7 @@ impl ToIndentedString for StatementList {
     fn to_indented_string(&self, interner: &Interner, indentation: usize) -> String {
         let mut buf = String::new();
         // Print statements
-        for item in &*self.statements {
+        for item in self.statements() {
             // We rely on the node to add the correct indent.
             buf.push_str(&item.to_indented_string(interner, indentation));
 
@@ -194,7 +192,7 @@ impl VisitWith for StatementList {
     where
         V: Visitor<'a>,
     {
-        for statement in &*self.statements {
+        for statement in self.statements() {
             visitor.visit_statement_list_item(statement)?;
         }
         ControlFlow::Continue(())
@@ -204,8 +202,10 @@ impl VisitWith for StatementList {
     where
         V: VisitorMut<'a>,
     {
-        for statement in &mut *self.statements {
-            visitor.visit_statement_list_item_mut(statement)?;
+        if let Some(statements) = &mut self.statements {
+            for statement in &mut **Rc::make_mut(statements) {
+                visitor.visit_statement_list_item_mut(statement)?;
+            }
         }
         ControlFlow::Continue(())
     }
@@ -214,10 +214,7 @@ impl VisitWith for StatementList {
 #[cfg(feature = "arbitrary")]
 impl<'a> arbitrary::Arbitrary<'a> for StatementList {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        Ok(Self {
-            statements: u.arbitrary()?,
-            linear_pos_end: LinearPosition::default(),
-            strict: false, // disable strictness; this is *not* in source data
-        })
+        let statements: Box<[StatementListItem]> = u.arbitrary()?;
+        Ok(Self::new(statements, LinearPosition::default(), false))
     }
 }

@@ -61,7 +61,23 @@ where
     }
 }
 
-/// Analyze if bindings escape their function scopes.
+/// Recorded scope enter/exit operation emitted during `analyze_binding_escapes`
+/// so `optimize_scope_indices_ops` can assign stack indices in `O(num_scopes)`
+/// without a third full-AST traversal.
+pub(crate) enum ScopeOptOp {
+    Push,
+    Pop,
+    Scope(Scope),
+    ForcedScope(Scope),
+    FunctionScope {
+        scope: Scope,
+        arrow: bool,
+        force: bool,
+    },
+}
+
+/// Analyze if bindings escape their function scopes, returning the flat scope-index
+/// optimization operations to execute via [`optimize_scope_indices_ops`].
 ///
 /// # Errors
 /// Any break in the control flow that happened during the analysis.
@@ -70,7 +86,7 @@ pub(crate) fn analyze_binding_escapes<'a, N>(
     in_eval: bool,
     scope: Scope,
     interner: &Interner,
-) -> Result<(), &'static str>
+) -> Result<Vec<ScopeOptOp>, &'static str>
 where
     &'a mut N: Into<NodeRefMut<'a>>,
 {
@@ -79,11 +95,54 @@ where
         direct_eval: in_eval,
         with: false,
         interner,
+        sym_cache: FxHashMap::default(),
+        last_accessed_tag: FxHashMap::default(),
+        opt_ops: Vec::new(),
     };
 
     match visitor.visit(node.into()) {
-        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Continue(()) => Ok(visitor.opt_ops),
         ControlFlow::Break(reason) => Err(reason),
+    }
+}
+
+/// Assigns final scope stack indices from the flat operation stream recorded
+/// during [`analyze_binding_escapes`].
+pub(crate) fn optimize_scope_indices_ops(ops: &[ScopeOptOp], scope: &Scope) {
+    let mut index = scope.scope_index();
+    let mut stack: Vec<u32> = Vec::with_capacity(16);
+    for op in ops {
+        match op {
+            ScopeOptOp::Push => stack.push(index),
+            ScopeOptOp::Pop => {
+                index = stack.pop().expect("balanced scope opt stack");
+            }
+            ScopeOptOp::Scope(s) => {
+                if !s.all_bindings_local() {
+                    index += 1;
+                }
+                s.set_index(index);
+            }
+            ScopeOptOp::ForcedScope(s) => {
+                index += 1;
+                s.set_index(index);
+            }
+            ScopeOptOp::FunctionScope {
+                scope: s,
+                arrow,
+                force,
+            } => {
+                if *force || !s.all_bindings_local() {
+                    s.set_requires_function_scope(true);
+                    index += 1;
+                } else if !*arrow {
+                    let req = s.escaped_this();
+                    s.set_requires_function_scope(req);
+                    index += u32::from(req);
+                }
+                s.set_index(index);
+            }
+        }
     }
 }
 
@@ -92,15 +151,27 @@ struct BindingEscapeAnalyzer<'interner> {
     direct_eval: bool,
     with: bool,
     interner: &'interner Interner,
+    sym_cache: FxHashMap<Sym, boa_string::JsString>,
+    last_accessed_tag: FxHashMap<Sym, u64>,
+    opt_ops: Vec<ScopeOptOp>,
 }
 
 impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
     type BreakTy = &'static str;
 
     fn visit_identifier_mut(&mut self, node: &'ast mut Identifier) -> ControlFlow<Self::BreakTy> {
-        let name = node.to_js_string(self.interner);
-        self.scope
-            .access_binding(&name, self.direct_eval || self.with);
+        let sym = node.sym();
+        let eval_or_with = self.direct_eval || self.with;
+        let tag = (u64::from(self.scope.unique_id()) << 1) | u64::from(eval_or_with);
+        if self.last_accessed_tag.insert(sym, tag) == Some(tag) {
+            return ControlFlow::Continue(());
+        }
+        let interner = self.interner;
+        let name = self
+            .sym_cache
+            .entry(sym)
+            .or_insert_with(|| sym.to_js_string(interner));
+        self.scope.access_binding(name, eval_or_with);
         ControlFlow::Continue(())
     }
 
@@ -111,11 +182,14 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             if self.direct_eval {
                 scope.escape_all_bindings();
             }
+            self.opt_ops.push(ScopeOptOp::Push);
+            self.opt_ops.push(ScopeOptOp::Scope(scope.clone()));
             std::mem::swap(&mut self.scope, scope);
         }
 
         self.visit_statement_list_mut(&mut node.statements)?;
         if let Some(scope) = &mut node.scope {
+            self.opt_ops.push(ScopeOptOp::Pop);
             std::mem::swap(&mut self.scope, scope);
             scope.reorder_binding_indices();
         }
@@ -131,12 +205,15 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             if self.direct_eval {
                 scope.escape_all_bindings();
             }
+            self.opt_ops.push(ScopeOptOp::Push);
+            self.opt_ops.push(ScopeOptOp::Scope(scope.clone()));
             std::mem::swap(&mut self.scope, scope);
         }
         for case in &mut node.cases {
             self.visit_case_mut(case)?;
         }
         if let Some(scope) = &mut node.scope {
+            self.opt_ops.push(ScopeOptOp::Pop);
             std::mem::swap(&mut self.scope, scope);
             scope.reorder_binding_indices();
         }
@@ -151,8 +228,12 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             node.scope.escape_all_bindings();
         }
         self.visit_expression_mut(&mut node.expression)?;
+        self.opt_ops.push(ScopeOptOp::Push);
+        self.opt_ops
+            .push(ScopeOptOp::ForcedScope(node.scope.clone()));
         std::mem::swap(&mut self.scope, &mut node.scope);
         self.visit_statement_mut(&mut node.statement)?;
+        self.opt_ops.push(ScopeOptOp::Pop);
         std::mem::swap(&mut self.scope, &mut node.scope);
         node.scope.reorder_binding_indices();
         self.with = with;
@@ -165,11 +246,14 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
         if self.direct_eval {
             node.scope.escape_all_bindings();
         }
+        self.opt_ops.push(ScopeOptOp::Push);
+        self.opt_ops.push(ScopeOptOp::Scope(node.scope.clone()));
         std::mem::swap(&mut self.scope, &mut node.scope);
         if let Some(binding) = &mut node.parameter {
             self.visit_binding_mut(binding)?;
         }
         self.visit_block_mut(&mut node.block)?;
+        self.opt_ops.push(ScopeOptOp::Pop);
         std::mem::swap(&mut self.scope, &mut node.scope);
         node.scope.reorder_binding_indices();
         self.direct_eval = direct_eval_old;
@@ -183,6 +267,8 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             if self.direct_eval {
                 decl.scope.escape_all_bindings();
             }
+            self.opt_ops.push(ScopeOptOp::Push);
+            self.opt_ops.push(ScopeOptOp::Scope(decl.scope.clone()));
             std::mem::swap(&mut self.scope, &mut decl.scope);
         }
         if let Some(init) = &mut node.inner.init {
@@ -196,6 +282,7 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
         }
         self.visit_statement_mut(&mut node.inner.body)?;
         if let Some(ForLoopInitializer::Lexical(decl)) = &mut node.inner.init {
+            self.opt_ops.push(ScopeOptOp::Pop);
             std::mem::swap(&mut self.scope, &mut decl.scope);
             decl.scope.reorder_binding_indices();
         }
@@ -210,10 +297,13 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             if self.direct_eval {
                 scope.escape_all_bindings();
             }
+            self.opt_ops.push(ScopeOptOp::Push);
+            self.opt_ops.push(ScopeOptOp::Scope(scope.clone()));
             std::mem::swap(&mut self.scope, scope);
         }
         self.visit_expression_mut(&mut node.target)?;
         if let Some(scope) = &mut node.target_scope {
+            self.opt_ops.push(ScopeOptOp::Pop);
             self.direct_eval = direct_eval_old;
             std::mem::swap(&mut self.scope, scope);
             scope.reorder_binding_indices();
@@ -223,11 +313,14 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             if self.direct_eval {
                 scope.escape_all_bindings();
             }
+            self.opt_ops.push(ScopeOptOp::Push);
+            self.opt_ops.push(ScopeOptOp::Scope(scope.clone()));
             std::mem::swap(&mut self.scope, scope);
         }
         self.visit_iterable_loop_initializer_mut(&mut node.initializer)?;
         self.visit_statement_mut(&mut node.body)?;
         if let Some(scope) = &mut node.scope {
+            self.opt_ops.push(ScopeOptOp::Pop);
             std::mem::swap(&mut self.scope, scope);
             scope.reorder_binding_indices();
         }
@@ -242,10 +335,13 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             if self.direct_eval {
                 scope.escape_all_bindings();
             }
+            self.opt_ops.push(ScopeOptOp::Push);
+            self.opt_ops.push(ScopeOptOp::Scope(scope.clone()));
             std::mem::swap(&mut self.scope, scope);
         }
         self.visit_expression_mut(&mut node.iterable)?;
         if let Some(scope) = &mut node.iterable_scope {
+            self.opt_ops.push(ScopeOptOp::Pop);
             self.direct_eval = direct_eval_old;
             std::mem::swap(&mut self.scope, scope);
             scope.reorder_binding_indices();
@@ -255,11 +351,14 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             if self.direct_eval {
                 scope.escape_all_bindings();
             }
+            self.opt_ops.push(ScopeOptOp::Push);
+            self.opt_ops.push(ScopeOptOp::Scope(scope.clone()));
             std::mem::swap(&mut self.scope, scope);
         }
         self.visit_iterable_loop_initializer_mut(&mut node.init)?;
         self.visit_statement_mut(&mut node.body)?;
         if let Some(scope) = &mut node.scope {
+            self.opt_ops.push(ScopeOptOp::Pop);
             std::mem::swap(&mut self.scope, scope);
             scope.reorder_binding_indices();
         }
@@ -278,6 +377,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -290,6 +392,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -302,6 +407,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -314,6 +422,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -322,10 +433,22 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
         &mut self,
         node: &'ast mut FunctionExpression,
     ) -> ControlFlow<Self::BreakTy> {
+        if node.body.is_lazy() {
+            if let Some(ns) = &mut node.name_scope {
+                self.opt_ops.push(ScopeOptOp::Push);
+                self.opt_ops.push(ScopeOptOp::Scope(ns.clone()));
+                self.opt_ops.push(ScopeOptOp::Pop);
+                ns.reorder_binding_indices();
+            }
+            return ControlFlow::Continue(());
+        }
         self.visit_function_like(
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_ref(),
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -338,6 +461,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_ref(),
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -350,6 +476,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_ref(),
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -362,6 +491,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            node.name_scope.as_ref(),
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -374,6 +506,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
+            true,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -386,6 +521,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
+            true,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -395,16 +533,28 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
         node: &'ast mut ClassDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
         node.name_scope.escape_all_bindings();
+        self.opt_ops.push(ScopeOptOp::Push);
+        self.opt_ops
+            .push(ScopeOptOp::Scope(node.name_scope.clone()));
         std::mem::swap(&mut self.scope, &mut node.name_scope);
         if let Some(super_ref) = &mut node.super_ref {
             self.visit_expression_mut(super_ref)?;
         }
         if let Some(constructor) = &mut node.constructor {
-            self.visit_function_expression_mut(constructor)?;
+            self.visit_function_like(
+                &mut constructor.parameters,
+                &mut constructor.body,
+                &mut constructor.scopes,
+                constructor.name_scope.as_ref(),
+                false,
+                constructor.contains_direct_eval,
+                true,
+            )?;
         }
         for element in &mut *node.elements {
             self.visit_class_element_mut(element)?;
         }
+        self.opt_ops.push(ScopeOptOp::Pop);
         std::mem::swap(&mut self.scope, &mut node.name_scope);
         node.name_scope.reorder_binding_indices();
         ControlFlow::Continue(())
@@ -414,22 +564,33 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
         &mut self,
         node: &'ast mut ClassExpression,
     ) -> ControlFlow<Self::BreakTy> {
+        self.opt_ops.push(ScopeOptOp::Push);
         if let Some(name_scope) = &mut node.name_scope {
             if self.direct_eval {
                 name_scope.escape_all_bindings();
             }
             name_scope.escape_all_bindings();
+            self.opt_ops.push(ScopeOptOp::Scope(name_scope.clone()));
             std::mem::swap(&mut self.scope, name_scope);
         }
         if let Some(super_ref) = &mut node.super_ref {
             self.visit_expression_mut(super_ref)?;
         }
         if let Some(constructor) = &mut node.constructor {
-            self.visit_function_expression_mut(constructor)?;
+            self.visit_function_like(
+                &mut constructor.parameters,
+                &mut constructor.body,
+                &mut constructor.scopes,
+                constructor.name_scope.as_ref(),
+                false,
+                constructor.contains_direct_eval,
+                true,
+            )?;
         }
         for element in &mut *node.elements {
             self.visit_class_element_mut(element)?;
         }
+        self.opt_ops.push(ScopeOptOp::Pop);
         if let Some(name_scope) = &mut node.name_scope {
             std::mem::swap(&mut self.scope, name_scope);
             name_scope.reorder_binding_indices();
@@ -446,24 +607,35 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
                 &mut node.parameters,
                 &mut node.body,
                 &mut node.scopes,
+                None,
+                false,
+                node.contains_direct_eval,
                 node.contains_direct_eval,
             ),
             ClassElement::FieldDefinition(field) | ClassElement::StaticFieldDefinition(field) => {
                 self.visit_property_name_mut(&mut field.name)?;
+                self.opt_ops.push(ScopeOptOp::Push);
+                self.opt_ops
+                    .push(ScopeOptOp::ForcedScope(field.scope.clone()));
                 if let Some(e) = &mut field.initializer {
                     std::mem::swap(&mut self.scope, &mut field.scope);
                     self.visit_expression_mut(e)?;
                     std::mem::swap(&mut self.scope, &mut field.scope);
                 }
+                self.opt_ops.push(ScopeOptOp::Pop);
                 ControlFlow::Continue(())
             }
             ClassElement::PrivateFieldDefinition(field)
             | ClassElement::PrivateStaticFieldDefinition(field) => {
+                self.opt_ops.push(ScopeOptOp::Push);
+                self.opt_ops
+                    .push(ScopeOptOp::ForcedScope(field.scope.clone()));
                 if let Some(e) = &mut field.initializer {
                     std::mem::swap(&mut self.scope, &mut field.scope);
                     self.visit_expression_mut(e)?;
                     std::mem::swap(&mut self.scope, &mut field.scope);
                 }
+                self.opt_ops.push(ScopeOptOp::Pop);
                 ControlFlow::Continue(())
             }
             ClassElement::StaticBlock(node) => {
@@ -472,7 +644,10 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
                     &mut FormalParameterList::default(),
                     &mut node.body,
                     &mut node.scopes,
+                    None,
+                    false,
                     contains_direct_eval,
+                    true,
                 )
             }
         }
@@ -487,6 +662,9 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
             &mut node.parameters,
             &mut node.body,
             &mut node.scopes,
+            None,
+            false,
+            node.contains_direct_eval,
             node.contains_direct_eval,
         )
     }
@@ -544,26 +722,49 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
 }
 
 impl BindingEscapeAnalyzer<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn visit_function_like(
         &mut self,
         parameters: &mut FormalParameterList,
         body: &mut FunctionBody,
         scopes: &mut FunctionScopes,
+        name_scope: Option<&Scope>,
+        arrow: bool,
         contains_direct_eval: bool,
+        force_function_scope: bool,
     ) -> ControlFlow<&'static str> {
         let direct_eval_old = self.direct_eval;
         self.direct_eval = contains_direct_eval || self.direct_eval;
         if self.direct_eval {
             scopes.escape_all_bindings();
         }
+        self.opt_ops.push(ScopeOptOp::Push);
+        if let Some(ns) = name_scope {
+            self.opt_ops.push(ScopeOptOp::Scope(ns.clone()));
+        }
+        self.opt_ops.push(ScopeOptOp::FunctionScope {
+            scope: scopes.function_scope.clone(),
+            arrow,
+            force: force_function_scope,
+        });
+        if let Some(s) = &scopes.parameters_eval_scope {
+            self.opt_ops.push(ScopeOptOp::Scope(s.clone()));
+        }
         let mut scope = scopes.parameter_scope();
         std::mem::swap(&mut self.scope, &mut scope);
         self.visit_formal_parameter_list_mut(parameters)?;
         std::mem::swap(&mut self.scope, &mut scope);
+        if let Some(s) = &scopes.parameters_scope {
+            self.opt_ops.push(ScopeOptOp::Scope(s.clone()));
+        }
+        if let Some(s) = &scopes.lexical_scope {
+            self.opt_ops.push(ScopeOptOp::Scope(s.clone()));
+        }
         scope = scopes.body_scope();
         std::mem::swap(&mut self.scope, &mut scope);
         self.visit_function_body_mut(body)?;
         std::mem::swap(&mut self.scope, &mut scope);
+        self.opt_ops.push(ScopeOptOp::Pop);
         if scopes.arguments_object_accessed() && scopes.mapped_arguments_object {
             let parameter_names = bound_names(parameters);
             for name in parameter_names {
@@ -598,6 +799,30 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         if self.in_arrow {
             self.scope.escape_this_in_enclosing_function_scope();
         }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_super_property_access_mut(
+        &mut self,
+        node: &'ast mut crate::expression::access::SuperPropertyAccess,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.scope.mark_enclosing_function_this_escaped();
+        crate::visitor::VisitWith::visit_with_mut(node, self)
+    }
+
+    fn visit_super_call_mut(
+        &mut self,
+        node: &'ast mut crate::expression::SuperCall,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.scope.mark_enclosing_function_this_escaped();
+        crate::visitor::VisitWith::visit_with_mut(node, self)
+    }
+
+    fn visit_new_target_mut(
+        &mut self,
+        _node: &'ast mut crate::expression::NewTarget,
+    ) -> ControlFlow<Self::BreakTy> {
+        self.scope.mark_enclosing_function_this_escaped();
         ControlFlow::Continue(())
     }
 
@@ -691,6 +916,35 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         &mut self,
         node: &'ast mut FunctionExpression,
     ) -> ControlFlow<Self::BreakTy> {
+        if node.body.is_lazy() {
+            if !self
+                .last_escaped_scope
+                .as_ref()
+                .is_some_and(|prev| prev == &self.scope)
+            {
+                let mut cur = Some(self.scope.clone());
+                while let Some(sc) = cur {
+                    if sc.is_global() {
+                        break;
+                    }
+                    sc.escape_all_bindings();
+                    cur = sc.outer().cloned();
+                }
+                self.last_escaped_scope = Some(self.scope.clone());
+            }
+            if node.has_binding_identifier
+                && let Some(name) = node.name()
+            {
+                let name_scope = Scope::new(self.scope.clone(), false);
+                name_scope.create_immutable_binding(name.to_js_string(self.interner), self.strict);
+                name_scope.escape_all_bindings();
+                node.scopes.function_scope = name_scope.clone();
+                node.name_scope = Some(name_scope);
+            } else {
+                node.scopes.function_scope = self.scope.clone();
+            }
+            return ControlFlow::Continue(());
+        }
         let name = if node.has_binding_identifier {
             node.name()
         } else {
@@ -933,7 +1187,17 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     }
 
     fn visit_block_mut(&mut self, node: &'ast mut Block) -> ControlFlow<Self::BreakTy> {
-        let mut scope = block_declaration_instantiation(node, self.scope.clone(), self.interner);
+        let may_have_lexical = node.statements.statements().iter().any(|item| match item {
+            StatementListItem::Declaration(_) => true,
+            StatementListItem::Statement(stmt) => {
+                matches!(stmt.as_ref(), crate::Statement::Labelled(_))
+            }
+        });
+        let mut scope = if may_have_lexical {
+            block_declaration_instantiation(node, self.scope.clone(), self.interner)
+        } else {
+            None
+        };
         if let Some(scope) = &mut scope {
             std::mem::swap(&mut self.scope, scope);
         }
@@ -1254,18 +1518,7 @@ impl BindingCollectorVisitor<'_> {
     }
 }
 
-/// Optimize scope indices when scopes only contain local bindings.
-pub(crate) fn optimize_scope_indices<'a, N>(node: &'a mut N, scope: &Scope)
-where
-    &'a mut N: Into<NodeRefMut<'a>>,
-{
-    let mut visitor = ScopeIndexVisitor {
-        index: scope.scope_index(),
-    };
-    let _ = visitor.visit(node.into());
-}
-
-/// Like [`optimize_scope_indices`] but for a [`FunctionExpression`] compiled
+/// Like [`optimize_scope_indices_ops`] but for a [`FunctionExpression`] compiled
 /// by the `Function` constructor with `force_function_scope = true`.
 ///
 /// The `Function` constructor always pushes a function scope at runtime, so
@@ -1363,6 +1616,17 @@ impl<'ast> VisitorMut<'ast> for ScopeIndexVisitor {
         &mut self,
         node: &'ast mut FunctionExpression,
     ) -> ControlFlow<Self::BreakTy> {
+        if node.body.is_lazy() {
+            if let Some(ns) = &node.name_scope {
+                let index = self.index;
+                if !ns.all_bindings_local() {
+                    self.index += 1;
+                }
+                ns.set_index(self.index);
+                self.index = index;
+            }
+            return ControlFlow::Continue(());
+        }
         let contains_direct_eval = node.contains_direct_eval();
         self.visit_function_like(
             &mut node.body,
@@ -1725,16 +1989,13 @@ impl ScopeIndexVisitor {
         }
 
         if force_function_scope || !scopes.function_scope().all_bindings_local() {
-            scopes.requires_function_scope = true;
+            scopes.function_scope.set_requires_function_scope(true);
             self.index += 1;
         } else if !arrow {
             assert!(scopes.function_scope().is_function());
-            scopes.requires_function_scope = scopes.function_scope().escaped_this()
-                || contains(parameters, ContainsSymbol::Super)
-                || contains(body, ContainsSymbol::Super)
-                || contains(parameters, ContainsSymbol::NewTarget)
-                || contains(body, ContainsSymbol::NewTarget);
-            self.index += u32::from(scopes.requires_function_scope);
+            let req = scopes.function_scope().escaped_this();
+            scopes.function_scope.set_requires_function_scope(req);
+            self.index += u32::from(req);
         }
 
         scopes.function_scope.set_index(self.index);
@@ -1862,10 +2123,13 @@ fn block_declaration_instantiation<'a, N>(
 where
     &'a N: Into<NodeRef<'a>>,
 {
-    let scope = Scope::new(scope, false);
-
     // 1. Let declarations be the LexicallyScopedDeclarations of code.
     let declarations = lexically_scoped_declarations(block);
+    if declarations.is_empty() {
+        return None;
+    }
+
+    let scope = Scope::new(scope, false);
 
     // 2. Let privateEnv be the running execution context's PrivateEnvironment.
     // Note: Private environments are currently handled differently.
@@ -1928,7 +2192,6 @@ fn function_declaration_instantiation(
         parameters_scope: None,
         lexical_scope: None,
         mapped_arguments_object: false,
-        requires_function_scope: false,
     };
 
     // Fast path for zero-parameter functions whose top-level statements contain no
@@ -1983,40 +2246,12 @@ fn function_declaration_instantiation(
     // 9. Let varNames be the VarDeclaredNames of code.
     let var_names = var_declared_names(body);
 
-    // 10. Let varDeclarations be the VarScopedDeclarations of code.
-    let var_declarations = var_scoped_declarations_ref(body);
-
     // 11. Let lexicalNames be the LexicallyDeclaredNames of code.
-    let lexical_names = lexically_declared_names(body);
-
-    // 12. Let functionNames be a new empty List.
-    let mut function_names = Vec::new();
-    let mut function_names_set = FxHashSet::default();
-
-    // 13. Let functionsToInitialize be a new empty List.
-    // let mut functions_to_initialize = Vec::new();
-
-    // 14. For each element d of varDeclarations, in reverse List order, do
-    for declaration in var_declarations.iter().rev() {
-        // a. If d is neither a VariableDeclaration nor a ForBinding nor a BindingIdentifier, then
-        // a.i. Assert: d is either a FunctionDeclaration, a GeneratorDeclaration, an AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration.
-        // a.ii. Let fn be the sole element of the BoundNames of d.
-        let name = match declaration {
-            VarScopedDeclarationRef::FunctionDeclaration(f) => f.name(),
-            VarScopedDeclarationRef::GeneratorDeclaration(f) => f.name(),
-            VarScopedDeclarationRef::AsyncFunctionDeclaration(f) => f.name(),
-            VarScopedDeclarationRef::AsyncGeneratorDeclaration(f) => f.name(),
-            VarScopedDeclarationRef::VariableDeclaration(_) => continue,
-        };
-
-        // a.iii. If functionNames does not contain fn, then
-        if function_names_set.insert(name.sym()) {
-            // 1. Insert fn as the first element of functionNames.
-            function_names.push(name.sym());
-        }
-    }
-
-    function_names.reverse();
+    let lexical_names = if !arrow && !has_parameter_expressions || !strict {
+        lexically_declared_names(body)
+    } else {
+        Vec::new()
+    };
 
     // 15. Let argumentsObjectNeeded be true.
     let mut arguments_object_needed = true;
@@ -2033,8 +2268,29 @@ fn function_declaration_instantiation(
     }
     // 18. Else if hasParameterExpressions is false, then
     else if !has_parameter_expressions {
-        //a. If functionNames contains "arguments" or lexicalNames contains "arguments", then
-        if function_names_set.contains(&arguments) || lexical_names.contains(&arguments) {
+        // a. If functionNames contains "arguments" or lexicalNames contains "arguments", then
+        let has_arguments_fn = body.statements().iter().any(|item| match item {
+            StatementListItem::Declaration(decl) => match decl.as_ref() {
+                Declaration::FunctionDeclaration(f) => f.name().sym() == arguments,
+                Declaration::GeneratorDeclaration(f) => f.name().sym() == arguments,
+                Declaration::AsyncFunctionDeclaration(f) => f.name().sym() == arguments,
+                Declaration::AsyncGeneratorDeclaration(f) => f.name().sym() == arguments,
+                Declaration::ClassDeclaration(_) | Declaration::Lexical(_) => false,
+            },
+            StatementListItem::Statement(stmt) => {
+                let mut cur = stmt.as_ref();
+                while let crate::Statement::Labelled(labelled) = cur {
+                    match labelled.item() {
+                        crate::statement::LabelledItem::FunctionDeclaration(f) => {
+                            return f.name().sym() == arguments;
+                        }
+                        crate::statement::LabelledItem::Statement(s) => cur = s,
+                    }
+                }
+                false
+            }
+        });
+        if has_arguments_fn || lexical_names.contains(&arguments) {
             // i. Set argumentsObjectNeeded to false.
             arguments_object_needed = false;
         }
@@ -2136,42 +2392,31 @@ fn function_declaration_instantiation(
 
         // c. Set the VariableEnvironment of calleeContext to varEnv.
 
-        // d. Let instantiatedVarNames be a new empty List.
-        let mut instantiated_var_names = Vec::new();
-
-        // e. For each element n of varNames, do
-        for n in var_names {
-            // i. If instantiatedVarNames does not contain n, then
-            if !instantiated_var_names.contains(&n) {
-                // 1. Append n to instantiatedVarNames.
-                instantiated_var_names.push(n);
-
-                let n_string = n.to_js_string(interner);
-
-                // 2. Perform ! varEnv.CreateMutableBinding(n, false).
-                drop(var_env.create_mutable_binding(n_string, false));
-            }
+        // d. Let instantiatedVarNames be a new empty Set (var_names is already deduplicated).
+        for &n in &var_names {
+            let n_string = n.to_js_string(interner);
+            // 2. Perform ! varEnv.CreateMutableBinding(n, false).
+            drop(var_env.create_mutable_binding(n_string, false));
         }
 
-        (instantiated_var_names, var_env)
+        (var_names, var_env)
     } else {
         // a. NOTE: Only a single Environment Record is needed for the parameters and top-level vars.
-        // b. Let instantiatedVarNames be a copy of the List parameterBindings.
-        let mut instantiated_var_names = parameter_bindings;
-
         // c. For each element n of varNames, do
-        for n in var_names {
+        for &n in &var_names {
             // i. If instantiatedVarNames does not contain n, then
-            if !instantiated_var_names.contains(&n) {
-                // 1. Append n to instantiatedVarNames.
-                instantiated_var_names.push(n);
-
+            if !parameter_bindings.contains(&n) {
                 let n = n.to_js_string(interner);
 
                 // 2. Perform ! env.CreateMutableBinding(n, false).
                 // 3. Perform ! env.InitializeBinding(n, undefined).
                 drop(env.create_mutable_binding(n, true));
             }
+        }
+
+        let mut instantiated_var_names = var_names;
+        if !strict {
+            instantiated_var_names.extend(parameter_bindings);
         }
 
         // d. Let varEnv be env.
@@ -2194,15 +2439,12 @@ fn function_declaration_instantiation(
                 //    VarDeclaredName, the name of a formal parameter, or another FunctionDeclaration.
 
                 // 2. If initializedBindings does not contain F and F is not "arguments", then
-                if !instantiated_var_names.contains(&f) && f != arguments {
+                if f != arguments && instantiated_var_names.insert(f) {
                     let f_string = f.to_js_string(interner);
 
                     // a. Perform ! varEnv.CreateMutableBinding(F, false).
                     // b. Perform ! varEnv.InitializeBinding(F, undefined).
                     drop(var_env.create_mutable_binding(f_string, false));
-
-                    // c. Append F to instantiatedVarNames.
-                    instantiated_var_names.push(f);
                 }
             }
         }

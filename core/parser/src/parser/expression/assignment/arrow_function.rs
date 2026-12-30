@@ -67,6 +67,7 @@ where
     type Output = ast::function::ArrowFunction;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let eval_before = cursor.direct_eval_count();
         let next_token = cursor.peek(0, interner).or_abrupt()?;
         let start_linear_span = next_token.linear_span();
 
@@ -155,13 +156,24 @@ where
         let linear_span = start_linear_span.union(linear_pos_end);
 
         let body_span_end = body.span().end();
-        Ok(ast::function::ArrowFunction::new(
-            None,
-            params,
-            body,
-            linear_span,
-            Span::new(params_start_position, body_span_end),
-        ))
+        if cursor.direct_eval_count() == eval_before {
+            Ok(ast::function::ArrowFunction::with_direct_eval(
+                None,
+                params,
+                body,
+                linear_span,
+                Span::new(params_start_position, body_span_end),
+                false,
+            ))
+        } else {
+            Ok(ast::function::ArrowFunction::new(
+                None,
+                params,
+                body,
+                linear_span,
+                Span::new(params_start_position, body_span_end),
+            ))
+        }
     }
 }
 

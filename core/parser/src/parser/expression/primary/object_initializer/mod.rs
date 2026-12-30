@@ -1006,6 +1006,7 @@ where
         let expr = AssignmentExpression::new(true, self.allow_yield, self.allow_await)
             .parse(cursor, interner)?;
 
+        cursor.mark_cover_initialized_name();
         Ok(PropertyDefinitionNode::CoverInitializedName(ident, expr))
     }
 }

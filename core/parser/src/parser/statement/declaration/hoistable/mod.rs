@@ -173,14 +173,14 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
             .parse(cursor, interner)?,
     };
 
-    // Fast path for non-strict, plain (non-async, non-generator) FunctionDeclarations:
-    // validate `() { <simple_body> }` directly on the buffered UTF-8 slice without
-    // allocating tokens, AST nodes, or running redundant early-error walks.
-    let can_prescan_body = !cursor.strict()
-        && !c.body_allow_yield()
+    // Fast path for plain (non-async, non-generator) FunctionDeclarations:
+    // validate `() { <body> }` or `{ <body> }` directly on the buffered UTF-8 slice
+    // without allocating tokens, AST nodes, or running eager scope analysis.
+    let can_prescan_body = !c.body_allow_yield()
         && !c.body_allow_await()
         && !c.parameters_yield_is_early_error()
-        && !c.parameters_await_is_early_error();
+        && !c.parameters_await_is_early_error()
+        && (!cursor.strict() || ![Sym::EVAL, Sym::ARGUMENTS].contains(&name.sym()));
 
     if can_prescan_body
         && let Some((body_span, close_end, span)) = cursor.try_prescan_empty_params_and_body()
@@ -191,6 +191,8 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
             ast::function::FunctionBody::new_lazy(body_span, close_end, span),
         ));
     }
+
+    let super_before = cursor.super_count();
 
     let params_start_position = cursor
         .expect(Punctuator::OpenParen, c.error_context(), interner)?
@@ -204,6 +206,7 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
 
     if can_prescan_body
         && params.is_simple()
+        && (!cursor.strict() || !params.has_duplicates())
         && let Some((body_span, close_end, span)) = cursor.try_prescan_body()
     {
         return Ok((
@@ -272,8 +275,9 @@ fn parse_callable_declaration<R: ReadChar, C: CallableDeclaration>(
     // It is a Syntax Error if FunctionBody Contains SuperProperty is true.
     // It is a Syntax Error if FormalParameters Contains SuperCall is true.
     // It is a Syntax Error if FunctionBody Contains SuperCall is true.
-    if contains(&body, ContainsSymbol::Super)
-        || (has_params && contains(&params, ContainsSymbol::Super))
+    if cursor.super_count() != super_before
+        && (contains(&body, ContainsSymbol::Super)
+            || (has_params && contains(&params, ContainsSymbol::Super)))
     {
         return Err(Error::lex(LexError::Syntax(
             "invalid super usage".into(),

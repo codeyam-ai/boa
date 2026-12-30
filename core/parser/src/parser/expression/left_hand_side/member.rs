@@ -126,6 +126,7 @@ where
                             ));
                         }
                         TokenKind::IdentifierName((Sym::TARGET, ContainsEscapeSequence(false))) => {
+                            cursor.mark_new_target();
                             NewTarget::new(Span::new(new_token_span.start(), token.span().end()))
                                 .into()
                         }
@@ -147,6 +148,7 @@ where
                         }
                         _ => (Box::default(), lhs_inner.span()),
                     };
+                    cursor.mark_call_if_direct_eval(&lhs_inner);
                     let call_node = Call::new(
                         lhs_inner,
                         args,
@@ -158,6 +160,7 @@ where
             }
             TokenKind::Keyword((Keyword::Super, _)) => {
                 let super_token_span = token.span();
+                cursor.mark_super();
                 cursor.advance(interner);
                 let token = cursor.next(interner).or_abrupt()?;
                 match token.kind() {

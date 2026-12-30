@@ -115,7 +115,7 @@ impl FunctionBody {
     /// Gets the list of statements.
     #[inline]
     #[must_use]
-    pub const fn statements(&self) -> &[StatementListItem] {
+    pub fn statements(&self) -> &[StatementListItem] {
         self.statements.statements()
     }
 
@@ -169,9 +169,6 @@ impl VisitWith for FunctionBody {
     where
         V: VisitorMut<'a>,
     {
-        for statement in &mut *self.statements.statements {
-            visitor.visit_statement_list_item_mut(statement)?;
-        }
-        ControlFlow::Continue(())
+        self.statements.visit_with_mut(visitor)
     }
 }

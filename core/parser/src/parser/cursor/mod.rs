@@ -31,12 +31,24 @@ pub(super) struct Cursor<R> {
     /// Indicate if the cursor is used in `JSON.parse`.
     json_parse: bool,
 
+    /// Whether function bodies may be pre-scanned lazily against the retained `SourceText`.
+    /// Disabled for `parse_script`/`parse_module` callers that discard `SourceText`.
+    allow_prescan: bool,
+
     /// A unique identifier for each parser instance.
     /// This is used to generate unique identifiers tagged template literals.
     identifier: u32,
 
     /// Tracks the number of tagged templates that are currently being parsed.
     tagged_templates_count: u32,
+
+    /// Monotonic counters for syntactic constructs so early-error AST walks can be skipped
+    /// whenever the construct did not appear within the parsed subtree.
+    cover_initialized_name_count: u32,
+    super_count: u32,
+    new_target_count: u32,
+    label_or_jump_count: u32,
+    direct_eval_count: u32,
 }
 
 impl<R> Cursor<R>
@@ -49,8 +61,14 @@ where
             buffered_lexer: Lexer::new(reader).into(),
             arrow: false,
             json_parse: false,
+            allow_prescan: false,
             identifier: 0,
             tagged_templates_count: 0,
+            cover_initialized_name_count: 0,
+            super_count: 0,
+            new_target_count: 0,
+            label_or_jump_count: 0,
+            direct_eval_count: 0,
         }
     }
 
@@ -64,6 +82,7 @@ where
         self.buffered_lexer.module()
     }
 
+    #[inline]
     pub(super) fn set_goal(&mut self, elm: InputElement) {
         self.buffered_lexer.set_goal(elm);
     }
@@ -88,6 +107,7 @@ where
     }
 
     /// Advances the cursor and returns the next token.
+    #[inline]
     pub(super) fn next(&mut self, interner: &mut Interner) -> ParseResult<Option<Token>> {
         self.buffered_lexer.next(true, interner)
     }
@@ -97,6 +117,7 @@ where
     /// # Panics
     ///
     /// This function will panic if there is no further token in the cursor.
+    #[inline]
     #[track_caller]
     pub(super) fn advance(&mut self, interner: &mut Interner) {
         self.next(interner)
@@ -107,6 +128,7 @@ where
     /// This peeking **skips** line terminators.
     ///
     /// You can skip some tokens with the `skip_n` option.
+    #[inline]
     pub(super) fn peek(
         &mut self,
         skip_n: usize,
@@ -119,6 +141,7 @@ where
     /// This peeking **does not skips** line terminators.
     ///
     /// You can skip some tokens with the `skip_n` option.
+    #[inline]
     pub(super) fn peek_no_skip_line_term(
         &mut self,
         skip_n: usize,
@@ -313,10 +336,19 @@ where
         self.buffered_lexer.take_source()
     }
 
+    /// Sets whether lazy function-body pre-scanning is allowed.
+    #[inline]
+    pub(super) fn set_allow_prescan(&mut self, allow: bool) {
+        self.allow_prescan = allow;
+    }
+
     #[inline]
     pub(super) fn try_prescan_empty_params_and_body(
         &mut self,
     ) -> Option<(boa_ast::LinearSpan, LinearPosition, boa_ast::Span)> {
+        if !self.allow_prescan {
+            return None;
+        }
         self.buffered_lexer.try_prescan_empty_params_and_body()
     }
 
@@ -324,7 +356,69 @@ where
     pub(super) fn try_prescan_body(
         &mut self,
     ) -> Option<(boa_ast::LinearSpan, LinearPosition, boa_ast::Span)> {
+        if !self.allow_prescan {
+            return None;
+        }
         self.buffered_lexer.try_prescan_body()
+    }
+
+    #[inline]
+    pub(super) const fn seen_private_identifier(&self) -> bool {
+        self.buffered_lexer.seen_private_identifier()
+    }
+
+    #[inline]
+    pub(super) const fn cover_initialized_name_count(&self) -> u32 {
+        self.cover_initialized_name_count
+    }
+
+    #[inline]
+    pub(super) fn mark_cover_initialized_name(&mut self) {
+        self.cover_initialized_name_count = self.cover_initialized_name_count.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) const fn super_count(&self) -> u32 {
+        self.super_count
+    }
+
+    #[inline]
+    pub(super) fn mark_super(&mut self) {
+        self.super_count = self.super_count.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) const fn new_target_count(&self) -> u32 {
+        self.new_target_count
+    }
+
+    #[inline]
+    pub(super) fn mark_new_target(&mut self) {
+        self.new_target_count = self.new_target_count.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) const fn label_or_jump_count(&self) -> u32 {
+        self.label_or_jump_count
+    }
+
+    #[inline]
+    pub(super) fn mark_label_or_jump(&mut self) {
+        self.label_or_jump_count = self.label_or_jump_count.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(super) const fn direct_eval_count(&self) -> u32 {
+        self.direct_eval_count
+    }
+
+    #[inline]
+    pub(super) fn mark_call_if_direct_eval(&mut self, callee: &boa_ast::Expression) {
+        if let boa_ast::Expression::Identifier(ident) = callee.flatten()
+            && ident.sym() == boa_interner::Sym::EVAL
+        {
+            self.direct_eval_count = self.direct_eval_count.wrapping_add(1);
+        }
     }
 
     #[inline]
@@ -332,6 +426,9 @@ where
         &mut self,
         interner: &mut Interner,
     ) -> Option<boa_ast::function::FunctionDeclaration> {
+        if !self.allow_prescan {
+            return None;
+        }
         self.buffered_lexer
             .try_prescan_simple_function_decl(interner)
     }

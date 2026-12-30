@@ -4,6 +4,7 @@
 
 use bitflags::bitflags;
 use boa_string::JsString;
+use rustc_hash::FxHashMap;
 use std::{
     cell::{Cell, RefCell},
     fmt::Debug,
@@ -96,16 +97,137 @@ impl<'a> arbitrary::Arbitrary<'a> for Scope {
     }
 }
 
+/// Minimum binding count at which [`ScopeBindings`] builds a hash index.
+/// Small function/block scopes stay pure `Vec` with zero map allocation;
+/// large module/global/IIFE scopes get O(1) lookups instead of O(N) scans.
+const BINDING_INDEX_THRESHOLD: usize = 16;
+
+#[derive(Clone, Default)]
+struct ScopeBindings {
+    vec: Vec<Binding>,
+    index: Option<FxHashMap<JsString, usize>>,
+}
+
+impl Debug for ScopeBindings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.vec.fmt(f)
+    }
+}
+
+impl PartialEq for ScopeBindings {
+    fn eq(&self, other: &Self) -> bool {
+        self.vec == other.vec
+    }
+}
+
+impl ScopeBindings {
+    #[inline]
+    fn len(&self) -> usize {
+        self.vec.len()
+    }
+
+    #[inline]
+    fn first(&self) -> Option<&Binding> {
+        self.vec.first()
+    }
+
+    #[inline]
+    fn iter(&self) -> std::slice::Iter<'_, Binding> {
+        self.vec.iter()
+    }
+
+    #[inline]
+    fn iter_mut(&mut self) -> std::slice::IterMut<'_, Binding> {
+        self.vec.iter_mut()
+    }
+
+    #[inline]
+    fn find(&self, name: &JsString) -> Option<&Binding> {
+        if let Some(map) = &self.index {
+            map.get(name).map(|&i| &self.vec[i])
+        } else {
+            self.vec.iter().find(|b| &b.name == name)
+        }
+    }
+
+    #[inline]
+    fn find_mut(&mut self, name: &JsString) -> Option<&mut Binding> {
+        if let Some(map) = &self.index {
+            map.get(name).copied().map(|i| &mut self.vec[i])
+        } else {
+            self.vec.iter_mut().find(|b| &b.name == name)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, name: &JsString) -> bool {
+        if let Some(map) = &self.index {
+            map.contains_key(name)
+        } else {
+            self.vec.iter().any(|b| &b.name == name)
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        if self.vec.len() >= BINDING_INDEX_THRESHOLD {
+            let mut map = FxHashMap::with_capacity_and_hasher(
+                self.vec.len() * 2,
+                rustc_hash::FxBuildHasher,
+            );
+            for (i, b) in self.vec.iter().enumerate() {
+                map.entry(b.name.clone()).or_insert(i);
+            }
+            self.index = Some(map);
+        } else {
+            self.index = None;
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, binding: Binding) {
+        let pos = self.vec.len();
+        if let Some(map) = &mut self.index {
+            map.entry(binding.name.clone()).or_insert(pos);
+            self.vec.push(binding);
+        } else {
+            self.vec.push(binding);
+            if self.vec.len() >= BINDING_INDEX_THRESHOLD {
+                self.rebuild_index();
+            }
+        }
+    }
+
+    fn clone_from_vec(&mut self, src: &[Binding]) {
+        self.vec.clear();
+        self.vec.extend_from_slice(src);
+        self.rebuild_index();
+    }
+
+    fn extend_from_slice(&mut self, extra: &[Binding]) {
+        let start = self.vec.len();
+        self.vec.extend_from_slice(extra);
+        if let Some(map) = &mut self.index {
+            for (offset, b) in extra.iter().enumerate() {
+                map.entry(b.name.clone()).or_insert(start + offset);
+            }
+        } else if self.vec.len() >= BINDING_INDEX_THRESHOLD {
+            self.rebuild_index();
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Inner {
     unique_id: u32,
     outer: Option<Scope>,
     index: Cell<u32>,
-    bindings: RefCell<Vec<Binding>>,
+    bindings: RefCell<ScopeBindings>,
     function: bool,
     arrow: bool,
     // Has the `this` been accessed/escaped outside the function environment boundary.
     this_escaped: Cell<bool>,
+    // Whether the function requires allocating a function environment at runtime.
+    requires_function_scope: Cell<bool>,
 
     context: Rc<ScopeContext>,
 }
@@ -123,6 +245,7 @@ impl Scope {
                 function: true,
                 arrow: false,
                 this_escaped: Cell::new(false),
+                requires_function_scope: Cell::new(false),
                 context: Rc::default(),
             }),
         }
@@ -139,6 +262,7 @@ impl Scope {
                 function,
                 arrow: false,
                 this_escaped: Cell::new(false),
+                requires_function_scope: Cell::new(false),
                 context: parent.inner.context.clone(),
                 outer: Some(parent),
             }),
@@ -156,10 +280,24 @@ impl Scope {
                 function: true,
                 arrow: true,
                 this_escaped: Cell::new(false),
+                requires_function_scope: Cell::new(false),
                 context: parent.inner.context.clone(),
                 outer: Some(parent),
             }),
         }
+    }
+
+    /// Returns whether this function scope requires runtime allocation.
+    #[inline]
+    #[must_use]
+    pub fn requires_function_scope(&self) -> bool {
+        self.inner.requires_function_scope.get()
+    }
+
+    /// Sets whether this function scope requires runtime allocation.
+    #[inline]
+    pub fn set_requires_function_scope(&self, required: bool) {
+        self.inner.requires_function_scope.set(required);
     }
 
     /// Returns `true` if this scope belongs to an arrow function.
@@ -198,22 +336,21 @@ impl Scope {
         self.inner
             .bindings
             .borrow()
-            .iter()
-            .find(|b| &b.name == name)
+            .find(name)
             .is_some_and(Binding::is_lex)
     }
 
     /// Check if the scope has a binding with the given name.
     #[must_use]
     pub fn has_binding(&self, name: &JsString) -> bool {
-        self.inner.bindings.borrow().iter().any(|b| &b.name == name)
+        self.inner.bindings.borrow().contains(name)
     }
 
     /// Get the binding locator for a binding with the given name.
     /// Fall back to the global scope if the binding is not found.
     #[must_use]
     pub fn get_identifier_reference(&self, name: JsString) -> IdentifierReference {
-        if let Some(binding) = self.inner.bindings.borrow().iter().find(|b| b.name == name) {
+        if let Some(binding) = self.inner.bindings.borrow().find(&name) {
             IdentifierReference::new(
                 BindingLocator::declarative(
                     name,
@@ -294,13 +431,7 @@ impl Scope {
     /// or `None` if the binding is not found in this or any outer scope.
     #[must_use]
     pub fn is_binding_mutable(&self, name: &JsString) -> Option<bool> {
-        if let Some(binding) = self
-            .inner
-            .bindings
-            .borrow()
-            .iter()
-            .find(|b| &b.name == name)
-        {
+        if let Some(binding) = self.inner.bindings.borrow().find(name) {
             Some(binding.is_mutable())
         } else if let Some(outer) = &self.inner.outer {
             outer.is_binding_mutable(name)
@@ -327,41 +458,31 @@ impl Scope {
     /// Get the locator for a binding name.
     #[must_use]
     pub fn get_binding(&self, name: &JsString) -> Option<BindingLocator> {
-        self.inner
-            .bindings
-            .borrow()
-            .iter()
-            .find(|b| &b.name == name)
-            .map(|binding| {
-                BindingLocator::declarative(
-                    name.clone(),
-                    self.inner.index.get(),
-                    binding.index,
-                    self.inner.unique_id,
-                )
-            })
+        self.inner.bindings.borrow().find(name).map(|binding| {
+            BindingLocator::declarative(
+                name.clone(),
+                self.inner.index.get(),
+                binding.index,
+                self.inner.unique_id,
+            )
+        })
     }
 
     /// Get the locator for a binding name.
     #[must_use]
     pub fn get_binding_reference(&self, name: &JsString) -> Option<IdentifierReference> {
-        self.inner
-            .bindings
-            .borrow()
-            .iter()
-            .find(|b| &b.name == name)
-            .map(|binding| {
-                IdentifierReference::new(
-                    BindingLocator::declarative(
-                        name.clone(),
-                        self.inner.index.get(),
-                        binding.index,
-                        self.inner.unique_id,
-                    ),
-                    binding.is_lex(),
-                    binding.escapes(),
-                )
-            })
+        self.inner.bindings.borrow().find(name).map(|binding| {
+            IdentifierReference::new(
+                BindingLocator::declarative(
+                    name.clone(),
+                    self.inner.index.get(),
+                    binding.index,
+                    self.inner.unique_id,
+                ),
+                binding.is_lex(),
+                binding.escapes(),
+            )
+        })
     }
 
     /// Simulate a binding access.
@@ -372,18 +493,17 @@ impl Scope {
         let mut crossed_function_border = false;
         let mut current = self;
         loop {
-            if let Some(binding) = current
-                .inner
-                .bindings
-                .borrow_mut()
-                .iter_mut()
-                .find(|b| &b.name == name)
             {
-                binding.flags.insert(BindingFlags::ACCESSED);
-                if crossed_function_border || eval_or_with {
-                    binding.flags.insert(BindingFlags::ESCAPES);
+                let mut bindings = current.inner.bindings.borrow_mut();
+                if !bindings.vec.is_empty()
+                    && let Some(binding) = bindings.find_mut(name)
+                {
+                    binding.flags.insert(BindingFlags::ACCESSED);
+                    if crossed_function_border || eval_or_with {
+                        binding.flags.insert(BindingFlags::ESCAPES);
+                    }
+                    return;
                 }
-                return;
             }
             if let Some(outer) = &current.inner.outer {
                 if current.inner.function {
@@ -417,13 +537,30 @@ impl Scope {
         }
     }
 
+    /// Marks the nearest enclosing non-arrow function scope (including `self`) as requiring
+    /// a function scope (used for `super` and `new.target` references).
+    pub fn mark_enclosing_function_this_escaped(&self) {
+        let mut current = self;
+        loop {
+            if current.is_function() && !current.is_arrow() {
+                current.inner.this_escaped.set(true);
+                return;
+            }
+            if let Some(outer) = &current.inner.outer {
+                current = outer;
+            } else {
+                return;
+            }
+        }
+    }
+
     /// Creates a mutable binding.
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn create_mutable_binding(&self, name: JsString, function_scope: bool) -> BindingLocator {
         let mut bindings = self.inner.bindings.borrow_mut();
         let binding_index = bindings.len() as u32;
-        if let Some(binding) = bindings.iter().find(|b| b.name == name) {
+        if let Some(binding) = bindings.find(&name) {
             return BindingLocator::declarative(
                 name,
                 self.inner.index.get(),
@@ -451,7 +588,7 @@ impl Scope {
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn create_immutable_binding(&self, name: JsString, strict: bool) {
         let mut bindings = self.inner.bindings.borrow_mut();
-        if bindings.iter().any(|b| b.name == name) {
+        if bindings.contains(&name) {
             return;
         }
         let binding_index = bindings.len() as u32;
@@ -473,34 +610,32 @@ impl Scope {
         &self,
         name: JsString,
     ) -> Result<IdentifierReference, BindingLocatorError> {
-        Ok(
-            match self.inner.bindings.borrow().iter().find(|b| b.name == name) {
-                Some(binding) if binding.is_mutable() => IdentifierReference::new(
-                    BindingLocator::declarative(
-                        name,
-                        self.inner.index.get(),
-                        binding.index,
-                        self.inner.unique_id,
-                    ),
-                    binding.is_lex(),
-                    binding.escapes(),
+        Ok(match self.inner.bindings.borrow().find(&name) {
+            Some(binding) if binding.is_mutable() => IdentifierReference::new(
+                BindingLocator::declarative(
+                    name,
+                    self.inner.index.get(),
+                    binding.index,
+                    self.inner.unique_id,
                 ),
-                Some(binding) if binding.is_strict() => {
-                    return Err(BindingLocatorError::MutateImmutable);
-                }
-                Some(_) => return Err(BindingLocatorError::Silent),
-                None => self.inner.outer.as_ref().map_or_else(
-                    || {
-                        Ok(IdentifierReference::new(
-                            BindingLocator::global(name.clone()),
-                            false,
-                            true,
-                        ))
-                    },
-                    |outer| outer.set_mutable_binding(name.clone()),
-                )?,
-            },
-        )
+                binding.is_lex(),
+                binding.escapes(),
+            ),
+            Some(binding) if binding.is_strict() => {
+                return Err(BindingLocatorError::MutateImmutable);
+            }
+            Some(_) => return Err(BindingLocatorError::Silent),
+            None => self.inner.outer.as_ref().map_or_else(
+                || {
+                    Ok(IdentifierReference::new(
+                        BindingLocator::global(name.clone()),
+                        false,
+                        true,
+                    ))
+                },
+                |outer| outer.set_mutable_binding(name.clone()),
+            )?,
+        })
     }
 
     #[cfg(feature = "annex-b")]
@@ -525,34 +660,32 @@ impl Scope {
             );
         }
 
-        Ok(
-            match self.inner.bindings.borrow().iter().find(|b| b.name == name) {
-                Some(binding) if binding.is_mutable() => IdentifierReference::new(
-                    BindingLocator::declarative(
-                        name,
-                        self.inner.index.get(),
-                        binding.index,
-                        self.inner.unique_id,
-                    ),
-                    binding.is_lex(),
-                    binding.escapes(),
+        Ok(match self.inner.bindings.borrow().find(&name) {
+            Some(binding) if binding.is_mutable() => IdentifierReference::new(
+                BindingLocator::declarative(
+                    name,
+                    self.inner.index.get(),
+                    binding.index,
+                    self.inner.unique_id,
                 ),
-                Some(binding) if binding.is_strict() => {
-                    return Err(BindingLocatorError::MutateImmutable);
-                }
-                Some(_) => return Err(BindingLocatorError::Silent),
-                None => self.inner.outer.as_ref().map_or_else(
-                    || {
-                        Ok(IdentifierReference::new(
-                            BindingLocator::global(name.clone()),
-                            false,
-                            true,
-                        ))
-                    },
-                    |outer| outer.set_mutable_binding_var(name.clone()),
-                )?,
-            },
-        )
+                binding.is_lex(),
+                binding.escapes(),
+            ),
+            Some(binding) if binding.is_strict() => {
+                return Err(BindingLocatorError::MutateImmutable);
+            }
+            Some(_) => return Err(BindingLocatorError::Silent),
+            None => self.inner.outer.as_ref().map_or_else(
+                || {
+                    Ok(IdentifierReference::new(
+                        BindingLocator::global(name.clone()),
+                        false,
+                        true,
+                    ))
+                },
+                |outer| outer.set_mutable_binding_var(name.clone()),
+            )?,
+        })
     }
 
     /// Gets the outer scope of this scope.
@@ -574,7 +707,7 @@ impl Scope {
     #[must_use]
     pub fn layout(&self) -> ScopeLayout {
         ScopeLayout {
-            bindings: self.inner.bindings.borrow().clone(),
+            bindings: self.inner.bindings.borrow().vec.clone(),
         }
     }
 
@@ -586,7 +719,7 @@ impl Scope {
             .inner
             .bindings
             .borrow_mut()
-            .clone_from(&layout.bindings);
+            .clone_from_vec(&layout.bindings);
         scope
     }
 
@@ -608,10 +741,9 @@ impl Scope {
     /// The caller must have checked with [`Scope::has_layout`] that this
     /// scope holds exactly the first `from` bindings of `layout`.
     pub fn extend_from_layout(&self, layout: &ScopeLayout, from: usize) {
-        self.inner
-            .bindings
-            .borrow_mut()
-            .extend(layout.bindings.iter().skip(from).cloned());
+        if let Some(extra) = layout.bindings.get(from..) {
+            self.inner.bindings.borrow_mut().extend_from_slice(extra);
+        }
     }
 }
 
@@ -834,7 +966,6 @@ pub struct FunctionScopes {
     pub(crate) parameters_scope: Option<Scope>,
     pub(crate) lexical_scope: Option<Scope>,
     pub(crate) mapped_arguments_object: bool,
-    pub(crate) requires_function_scope: bool,
 }
 
 impl FunctionScopes {
@@ -877,7 +1008,7 @@ impl FunctionScopes {
     /// Check if the creation of the function scope is required.
     #[must_use]
     pub fn requires_function_scope(&self) -> bool {
-        self.requires_function_scope
+        self.function_scope.requires_function_scope()
     }
 
     /// Returns the parameters eval scope for this function.
@@ -958,7 +1089,6 @@ impl<'a> arbitrary::Arbitrary<'a> for FunctionScopes {
             parameters_scope: None,
             lexical_scope: None,
             mapped_arguments_object: false,
-            requires_function_scope: false,
         })
     }
 }

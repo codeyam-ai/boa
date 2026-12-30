@@ -84,6 +84,7 @@ where
             return Ok(statement::Block::from((vec![], cursor.linear_pos())));
         }
         let position = cursor.peek(0, interner).or_abrupt()?.span().start();
+        let eval_before = cursor.direct_eval_count();
         let (statement_list, _end) = StatementList::new(
             self.allow_yield,
             self.allow_await,
@@ -92,36 +93,56 @@ where
             false,
             false,
         )
-        .parse(cursor, interner)
-        .map(|(statement_list, end)| (statement::Block::from(statement_list), end))?;
+        .parse(cursor, interner)?;
+        let statement_list = if cursor.direct_eval_count() == eval_before {
+            statement::Block::with_direct_eval(statement_list, false)
+        } else {
+            statement::Block::from(statement_list)
+        };
         cursor.expect(Punctuator::CloseBlock, "block", interner)?;
 
-        // It is a Syntax Error if the LexicallyDeclaredNames of StatementList contains any duplicate
-        // entries, unless the source text matched by this production is not strict mode code and the
-        // duplicate entries are only bound by FunctionDeclarations.
-        let mut lexical_names = FxHashMap::default();
-        for (name, is_fn) in lexically_declared_names_legacy(&statement_list) {
-            if let Some(is_fn_previous) = lexical_names.insert(name, is_fn) {
-                match (cursor.strict(), is_fn, is_fn_previous) {
-                    (false, true, true) => {}
-                    _ => {
+        // Fast path: if the block contains no top-level declarations or labelled statements,
+        // `lexically_declared_names_legacy` is guaranteed empty and no var conflict is possible.
+        let may_have_lexical = statement_list
+            .statement_list()
+            .statements()
+            .iter()
+            .any(|item| match item {
+                boa_ast::StatementListItem::Declaration(_) => true,
+                boa_ast::StatementListItem::Statement(stmt) => {
+                    matches!(stmt.as_ref(), boa_ast::Statement::Labelled(_))
+                }
+            });
+        if may_have_lexical {
+            // It is a Syntax Error if the LexicallyDeclaredNames of StatementList contains any duplicate
+            // entries, unless the source text matched by this production is not strict mode code and the
+            // duplicate entries are only bound by FunctionDeclarations.
+            let mut lexical_names = FxHashMap::default();
+            for (name, is_fn) in lexically_declared_names_legacy(&statement_list) {
+                if let Some(is_fn_previous) = lexical_names.insert(name, is_fn) {
+                    match (cursor.strict(), is_fn, is_fn_previous) {
+                        (false, true, true) => {}
+                        _ => {
+                            return Err(Error::general(
+                                "lexical name declared multiple times",
+                                position,
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // It is a Syntax Error if any element of the LexicallyDeclaredNames of StatementList also
+            // occurs in the VarDeclaredNames of StatementList.
+            if !lexical_names.is_empty() {
+                for name in var_declared_names(&statement_list) {
+                    if lexical_names.contains_key(&name) {
                         return Err(Error::general(
-                            "lexical name declared multiple times",
+                            "lexical name declared in var names",
                             position,
                         ));
                     }
                 }
-            }
-        }
-
-        // It is a Syntax Error if any element of the LexicallyDeclaredNames of StatementList also
-        // occurs in the VarDeclaredNames of StatementList.
-        for name in var_declared_names(&statement_list) {
-            if lexical_names.contains_key(&name) {
-                return Err(Error::general(
-                    "lexical name declared in var names",
-                    position,
-                ));
             }
         }
 

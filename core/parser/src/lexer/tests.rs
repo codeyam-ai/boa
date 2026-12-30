@@ -1178,3 +1178,37 @@ mod carriage_return {
         expect_tokens_with_lines(3, "-\r\n\n\r3");
     }
 }
+
+#[test]
+fn ascii_fast_path_numbers_and_strings() {
+    let s = r#"0 1 42 999999999 0x10 1.5 1e3 1_000 'plain' "hello" "esc\n" "ü""#;
+    let mut lexer = Lexer::from(s.as_bytes());
+    let interner = &mut Interner::default();
+    let expected = [
+        TokenKind::NumericLiteral(Numeric::Integer(0)),
+        TokenKind::NumericLiteral(Numeric::Integer(1)),
+        TokenKind::NumericLiteral(Numeric::Integer(42)),
+        TokenKind::NumericLiteral(Numeric::Integer(999_999_999)),
+        TokenKind::NumericLiteral(Numeric::Integer(16)),
+        TokenKind::NumericLiteral(Numeric::Rational(1.5)),
+        TokenKind::NumericLiteral(Numeric::Rational(1000.0)),
+        TokenKind::NumericLiteral(Numeric::Integer(1000)),
+        TokenKind::StringLiteral((
+            interner.get_or_intern_static("plain", utf16!("plain")),
+            EscapeSequence::empty(),
+        )),
+        TokenKind::StringLiteral((
+            interner.get_or_intern_static("hello", utf16!("hello")),
+            EscapeSequence::empty(),
+        )),
+        TokenKind::StringLiteral((
+            interner.get_or_intern_static("esc\n", utf16!("esc\n")),
+            EscapeSequence::OTHER,
+        )),
+        TokenKind::StringLiteral((
+            interner.get_or_intern_static("ü", utf16!("ü")),
+            EscapeSequence::empty(),
+        )),
+    ];
+    expect_tokens(&mut lexer, &expected, interner);
+}

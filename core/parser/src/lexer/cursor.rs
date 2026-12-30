@@ -274,6 +274,93 @@ impl<R: ReadChar> Cursor<R> {
         false
     }
 
+    /// Fast path for plain base-10 integer literals (`0` or `1..=999_999_999`)
+    /// directly on the unread UTF-8 buffer without allocating a temporary `Vec<u8>`.
+    /// Returns `None` without mutating cursor state on floats, exponents, hex/oct/bin,
+    /// `BigInts`, numeric separators, trailing identifiers, or buffer boundaries.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(super) fn try_consume_ascii_uint(&mut self, init: u8) -> Option<i32> {
+        if !init.is_ascii_digit() || self.peeked[0].is_some() {
+            return None;
+        }
+        let slice = self.iter.buffered_slice();
+        if init == b'0' {
+            let next = *slice.first()?;
+            if next < 0x80
+                && !next.is_ascii_alphanumeric()
+                && next != b'.'
+                && next != b'_'
+                && next != b'$'
+            {
+                return Some(0);
+            }
+            return None;
+        }
+        let mut val: i32 = i32::from(init - b'0');
+        let mut n = 0usize;
+        let max_n = 8usize.min(slice.len());
+        while n < max_n {
+            let b = slice[n];
+            if b.is_ascii_digit() {
+                val = val * 10 + i32::from(b - b'0');
+                n += 1;
+            } else {
+                if b < 0x80 && !b.is_ascii_alphabetic() && b != b'.' && b != b'_' && b != b'$' {
+                    if n > 0 {
+                        self.source_collector.extend_from_ascii(&slice[..n]);
+                        self.iter.advance_buffered(n);
+                        self.pos = Position::new(
+                            self.pos.line_number(),
+                            self.pos.column_number() + n as u32,
+                        );
+                    }
+                    return Some(val);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Fast path for plain ASCII string literals with no escapes or line terminators
+    /// that fit in the current unread UTF-8 buffer. Interns directly from the UTF-8
+    /// slice without allocating a temporary `Vec<u16>`. Returns `None` without mutating
+    /// cursor state if the string contains escapes, non-ASCII bytes, line terminators,
+    /// or crosses a buffer boundary.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(super) fn try_consume_ascii_string(
+        &mut self,
+        quote: u8,
+        interner: &mut boa_interner::Interner,
+    ) -> Option<boa_interner::Sym> {
+        if self.peeked[0].is_some() {
+            return None;
+        }
+        let slice = self.iter.buffered_slice();
+        let mut i = 0usize;
+        while i < slice.len() {
+            let b = slice[i];
+            if b == quote {
+                let s = std::str::from_utf8(&slice[..i]).expect("ascii");
+                let sym = interner.get_or_intern(s);
+                self.source_collector.extend_from_ascii(&slice[..=i]);
+                self.iter.advance_buffered(i + 1);
+                self.pos = Position::new(
+                    self.pos.line_number(),
+                    self.pos.column_number() + (i + 1) as u32,
+                );
+                return Some(sym);
+            }
+            if b >= 0x80 || b == b'\\' || b == b'\n' || b == b'\r' {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
     /// Fast-path pre-scanner for empty-parameter simple function declarations (`() { ... }`)
     /// directly on the unread UTF-8 byte buffer. Returns `Some((body_span, close_end, span))`
     /// ONLY when the body is strictly validated as an early-error-free, declaration-free
@@ -286,7 +373,7 @@ impl<R: ReadChar> Cursor<R> {
         if self.peeked[0].is_some() {
             return None;
         }
-        let slice = self.iter.ensure_buffered(256).ok()?;
+        let slice = self.iter.ensure_buffered(16384).ok()?;
         let mut i = 0usize;
         let mut line = self.pos.line_number();
         let mut col = self.pos.column_number();
@@ -326,7 +413,7 @@ impl<R: ReadChar> Cursor<R> {
         col += 1;
         let body_start_offset = i;
 
-        let close_idx = prescan_simple_body(slice, i, &mut line, &mut col)?;
+        let close_idx = super::prescan::prescan_body(slice, i, &mut line, &mut col, self.strict)?;
         let close_end_pos = Position::new(line, col);
 
         // Validation succeeded: commit all consumed ASCII bytes to SourceText and cursor pos.
@@ -350,7 +437,7 @@ impl<R: ReadChar> Cursor<R> {
         if self.peeked[0].is_some() {
             return None;
         }
-        let slice = self.iter.ensure_buffered(256).ok()?;
+        let slice = self.iter.ensure_buffered(16384).ok()?;
         let mut i = 0usize;
         let mut line = self.pos.line_number();
         let mut col = self.pos.column_number();
@@ -367,7 +454,7 @@ impl<R: ReadChar> Cursor<R> {
         col += 1;
         let body_start_offset = i;
 
-        let close_idx = prescan_simple_body(slice, i, &mut line, &mut col)?;
+        let close_idx = super::prescan::prescan_body(slice, i, &mut line, &mut col, self.strict)?;
         let close_end_pos = Position::new(line, col);
 
         let base_linear = self.source_collector.cur_linear_position().pos();

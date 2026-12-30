@@ -6,8 +6,8 @@ use crate::{
     operations::{ContainsSymbol, contains},
     scope::{FunctionScopes, Scope},
     scope_analyzer::{
-        analyze_binding_escapes, collect_bindings, optimize_scope_indices,
-        optimize_scope_indices_function_constructor,
+        analyze_binding_escapes, collect_bindings, optimize_scope_indices_function_constructor,
+        optimize_scope_indices_ops,
     },
     visitor::{VisitWith, Visitor, VisitorMut},
 };
@@ -49,6 +49,26 @@ impl FunctionDeclaration {
         let contains_direct_eval = (!parameters.as_ref().is_empty()
             && contains(&parameters, ContainsSymbol::DirectEval))
             || (!body.is_lazy() && contains(&body, ContainsSymbol::DirectEval));
+        Self {
+            name,
+            parameters,
+            body,
+            contains_direct_eval,
+            scopes: FunctionScopes::default(),
+            linear_span: linear_span.into(),
+        }
+    }
+
+    /// Creates a new function declaration with a pre-computed `contains_direct_eval` flag.
+    #[inline]
+    #[must_use]
+    pub fn with_direct_eval(
+        name: Identifier,
+        parameters: FormalParameterList,
+        body: FunctionBody,
+        linear_span: LinearSpan,
+        contains_direct_eval: bool,
+    ) -> Self {
         Self {
             name,
             parameters,
@@ -113,8 +133,8 @@ impl FunctionDeclaration {
         interner: &Interner,
     ) -> Result<(), &'static str> {
         collect_bindings(self, strict, false, scope, interner)?;
-        analyze_binding_escapes(self, false, scope.clone(), interner)?;
-        optimize_scope_indices(self, scope);
+        let opt_ops = analyze_binding_escapes(self, false, scope.clone(), interner)?;
+        optimize_scope_indices_ops(&opt_ops, scope);
         Ok(())
     }
 }
@@ -236,6 +256,32 @@ impl FunctionExpression {
         }
     }
 
+    /// Creates a new function expression with a pre-computed `contains_direct_eval` flag.
+    #[inline]
+    #[must_use]
+    pub fn with_direct_eval(
+        name: Option<Identifier>,
+        parameters: FormalParameterList,
+        body: FunctionBody,
+        linear_span: Option<LinearSpan>,
+        has_binding_identifier: bool,
+        span: Span,
+        contains_direct_eval: bool,
+    ) -> Self {
+        Self {
+            name,
+            parameters,
+            body,
+            has_binding_identifier,
+            name_scope: None,
+            contains_direct_eval,
+            scopes: FunctionScopes::default(),
+            #[allow(clippy::redundant_closure_for_method_calls)]
+            linear_span,
+            span,
+        }
+    }
+
     /// Gets the name of the function expression.
     #[inline]
     #[must_use]
@@ -303,7 +349,12 @@ impl FunctionExpression {
         interner: &Interner,
     ) -> Result<(), &'static str> {
         collect_bindings(self, strict, false, scope, interner)?;
-        analyze_binding_escapes(self, false, scope.clone(), interner)?;
+        drop(analyze_binding_escapes(
+            self,
+            false,
+            scope.clone(),
+            interner,
+        )?);
         optimize_scope_indices_function_constructor(self, scope);
         Ok(())
     }

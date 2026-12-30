@@ -8,6 +8,7 @@ use bitflags::bitflags;
 use boa_interner::{Interner, Sym, ToInternedString};
 use core::ops::ControlFlow;
 use rustc_hash::FxHashSet;
+use std::rc::Rc;
 
 /// A list of `FormalParameter`s that describes the parameters of a function, as defined by the [spec].
 ///
@@ -15,7 +16,7 @@ use rustc_hash::FxHashSet;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormalParameterList {
-    parameters: Box<[FormalParameter]>,
+    parameters: Option<Rc<Box<[FormalParameter]>>>,
     flags: FormalParameterListFlags,
     length: u32,
 }
@@ -25,7 +26,7 @@ impl FormalParameterList {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            parameters: Box::new([]),
+            parameters: None,
             flags: FormalParameterListFlags::default(),
             length: 0,
         }
@@ -34,6 +35,9 @@ impl FormalParameterList {
     /// Creates a `FormalParameterList` from a list of [`FormalParameter`]s.
     #[must_use]
     pub fn from_parameters(parameters: Vec<FormalParameter>) -> Self {
+        if parameters.is_empty() {
+            return Self::new();
+        }
         let mut flags = FormalParameterListFlags::default();
         let mut length = 0;
         let mut names = FxHashSet::default();
@@ -71,7 +75,7 @@ impl FormalParameterList {
         }
 
         Self {
-            parameters: parameters.into(),
+            parameters: Some(Rc::new(parameters.into())),
             flags,
             length,
         }
@@ -138,7 +142,7 @@ impl From<FormalParameter> for FormalParameterList {
 
 impl AsRef<[FormalParameter]> for FormalParameterList {
     fn as_ref(&self) -> &[FormalParameter] {
-        &self.parameters
+        self.parameters.as_deref().map_or(&[], |p| &**p)
     }
 }
 
@@ -147,7 +151,7 @@ impl VisitWith for FormalParameterList {
     where
         V: Visitor<'a>,
     {
-        for parameter in &*self.parameters {
+        for parameter in self.as_ref() {
             visitor.visit_formal_parameter(parameter)?;
         }
 
@@ -158,8 +162,10 @@ impl VisitWith for FormalParameterList {
     where
         V: VisitorMut<'a>,
     {
-        for parameter in &mut *self.parameters {
-            visitor.visit_formal_parameter_mut(parameter)?;
+        if let Some(parameters) = &mut self.parameters {
+            for parameter in &mut **Rc::make_mut(parameters) {
+                visitor.visit_formal_parameter_mut(parameter)?;
+            }
         }
 
         // TODO recompute flags

@@ -58,3 +58,29 @@ fn check_contains_new_target_in_call_argument_position() {
 
     assert!(contains(&node, ContainsSymbol::NewTarget));
 }
+
+#[test]
+fn check_contains_direct_eval_respects_block_summary() {
+    let mut interner = Interner::new();
+    let eval_id = Identifier::new(boa_interner::Sym::EVAL, empty_span());
+    let eval_call: crate::Expression =
+        Call::new(eval_id.into(), Box::default(), empty_span()).into();
+    let block_with_eval = crate::statement::Block::from((
+        vec![crate::StatementListItem::Statement(
+            Statement::Expression(eval_call).into(),
+        )],
+        crate::LinearPosition::default(),
+    ));
+    assert!(contains(&block_with_eval, ContainsSymbol::DirectEval));
+
+    let other_id = Identifier::new(interner.get_or_intern("foo"), empty_span());
+    let other_call: crate::Expression =
+        Call::new(other_id.into(), Box::default(), empty_span()).into();
+    let block_without_eval = crate::statement::Block::from((
+        vec![crate::StatementListItem::Statement(
+            Statement::Expression(other_call).into(),
+        )],
+        crate::LinearPosition::default(),
+    ));
+    assert!(!contains(&block_without_eval, ContainsSymbol::DirectEval));
+}

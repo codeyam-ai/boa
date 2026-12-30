@@ -188,6 +188,14 @@ impl<R> Tokenizer<R> for NumberLiteral {
     where
         R: ReadChar,
     {
+        if let Some(val) = cursor.try_consume_ascii_uint(self.init) {
+            return Ok(Token::new_by_position_group(
+                TokenKind::numeric_literal(val),
+                start_pos,
+                cursor.pos_group(),
+            ));
+        }
+
         let mut buf = vec![self.init];
 
         // Default assume the number is a base 10 integer.

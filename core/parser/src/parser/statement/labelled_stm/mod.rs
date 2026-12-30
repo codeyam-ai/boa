@@ -80,6 +80,7 @@ where
                 .into(),
         };
 
+        cursor.mark_label_or_jump();
         Ok(ast::statement::Labelled::new(labelled_item, label))
     }
 }

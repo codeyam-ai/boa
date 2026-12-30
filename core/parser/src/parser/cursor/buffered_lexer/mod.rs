@@ -123,6 +123,10 @@ where
         self.lexer.set_module(module);
     }
 
+    pub(super) const fn seen_private_identifier(&self) -> bool {
+        self.lexer.seen_private_identifier()
+    }
+
     /// Fills the peeking buffer with the next token.
     ///
     /// It will not fill two line terminators one after the other.
@@ -178,6 +182,7 @@ where
     /// This follows iterator semantics in that a `peek(0, false)` followed by a `next(false)` will
     /// return the same value. Note that because a `peek(n, false)` may return a line terminator a
     /// subsequent `next(true)` may not return the same value.
+    #[inline]
     pub(super) fn next(
         &mut self,
         skip_line_terminators: bool,
@@ -227,12 +232,30 @@ where
     ///  - `peek(1, false) == \n`
     ///  - `peek(2, true) == None` (End of stream)
     ///  - `peek(2, false) == B`
+    #[inline]
     pub(super) fn peek(
         &mut self,
         skip_n: usize,
         skip_line_terminators: bool,
         interner: &mut Interner,
     ) -> ParseResult<Option<&Token>> {
+        if skip_n == 0 {
+            let mut read_index = self.read_index;
+            if read_index == self.write_index {
+                self.fill(interner)?;
+            }
+            if let Some(ref token) = self.peeked[read_index] {
+                if skip_line_terminators && token.kind() == &TokenKind::LineTerminator {
+                    read_index = (read_index + 1) % PEEK_BUF_SIZE;
+                    if read_index == self.write_index {
+                        self.fill(interner)?;
+                    }
+                }
+                return Ok(self.peeked[read_index].as_ref());
+            }
+            return Ok(None);
+        }
+
         assert!(
             skip_n <= MAX_PEEK_SKIP,
             "you cannot skip more than {MAX_PEEK_SKIP} elements",

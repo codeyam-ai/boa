@@ -830,3 +830,55 @@ fn invalid_arrow_function() {
     check_invalid_script(r#"(!()=>"#);
     check_invalid_script(r#"!()=>{}"#);
 }
+
+#[test]
+fn prescan_strict_module_functions_and_early_errors() {
+    let mut interner = Interner::default();
+    let src = indoc! {"
+        export function compute(a, b) {
+            var total = 0;
+            for (var i = 0; i < a; i++) {
+                if (i % 2 === 0) total += b;
+            }
+            return { total: total, ok: true };
+        }
+        export const helper = function named(x) {
+            try { return x > 0 ? named(x - 1) + 1 : 0; } catch (e) { return -1; }
+        };
+    "};
+    let (module, _source) = Parser::new(Source::from_bytes(src))
+        .parse_module_with_source(&Scope::new_global(), &mut interner)
+        .expect("strict module should prescan cleanly");
+    assert_eq!(module.items().items().len(), 2);
+
+    // parse_module (without source) must produce eager AST bodies, never lazy.
+    let eager = Parser::new(Source::from_bytes(src))
+        .parse_module(&Scope::new_global(), &mut interner)
+        .expect("eager module parse should succeed");
+    if let ModuleItem::ExportDeclaration(export_decl) = &eager.items().items()[0]
+        && let boa_ast::declaration::ExportDeclaration::Declaration(
+            Declaration::FunctionDeclaration(f),
+        ) = export_decl.as_ref()
+    {
+        assert!(!f.body().is_lazy());
+    } else {
+        panic!("expected exported FunctionDeclaration");
+    }
+
+    // Early errors must still be rejected in module (strict) mode even when prescanning is active.
+    for invalid in [
+        "export function f(a, a) { return a; }",
+        "export function f() { if (true) function g() {} }",
+        "export function f() { return { __proto__: 1, __proto__: 2 }; }",
+        "export function f() { break; }",
+        "export function f() { var eval = 1; }",
+        "export const g = function() { return { a = 1 }; };",
+    ] {
+        assert!(
+            Parser::new(Source::from_bytes(invalid))
+                .parse_module_with_source(&Scope::new_global(), &mut Interner::default())
+                .is_err(),
+            "expected SyntaxError for: {invalid}"
+        );
+    }
+}

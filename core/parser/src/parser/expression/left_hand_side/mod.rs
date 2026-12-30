@@ -153,6 +153,7 @@ where
 
         let mut lhs: FormalParameterListOrExpression =
             if let Some(start) = is_keyword_call(Keyword::Super, cursor, interner)? {
+                cursor.mark_super();
                 cursor.advance(interner);
                 let (args, args_span) =
                     Arguments::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;

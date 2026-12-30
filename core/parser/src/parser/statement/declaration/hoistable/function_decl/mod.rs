@@ -81,12 +81,19 @@ where
             cursor.expect((Keyword::Function, false), "function declaration", interner)?;
         let func_token_span = func_token.linear_span();
 
+        let eval_before = cursor.direct_eval_count();
         let result = parse_callable_declaration(&self, cursor, interner)?;
         let linear_pos_end = result.2.linear_pos_end();
         let span = func_token_span.union(linear_pos_end);
 
-        Ok(FunctionDeclarationNode::new(
-            result.0, result.1, result.2, span,
-        ))
+        if cursor.direct_eval_count() == eval_before {
+            Ok(FunctionDeclarationNode::with_direct_eval(
+                result.0, result.1, result.2, span, false,
+            ))
+        } else {
+            Ok(FunctionDeclarationNode::new(
+                result.0, result.1, result.2, span,
+            ))
+        }
     }
 }

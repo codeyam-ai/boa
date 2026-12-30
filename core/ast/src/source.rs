@@ -7,7 +7,7 @@ use crate::{
     scope::Scope,
     scope_analyzer::{
         EvalDeclarationBindings, analyze_binding_escapes, collect_bindings,
-        eval_declaration_instantiation_scope, optimize_scope_indices,
+        eval_declaration_instantiation_scope, optimize_scope_indices_ops,
     },
     visitor::{VisitWith, Visitor, VisitorMut},
 };
@@ -59,8 +59,8 @@ impl Script {
         interner: &Interner,
     ) -> Result<(), &'static str> {
         collect_bindings(self, self.strict(), false, scope, interner)?;
-        analyze_binding_escapes(self, false, scope.clone(), interner)?;
-        optimize_scope_indices(self, scope);
+        let opt_ops = analyze_binding_escapes(self, false, scope.clone(), interner)?;
+        optimize_scope_indices_ops(&opt_ops, scope);
         Ok(())
     }
 
@@ -89,15 +89,16 @@ impl Script {
         if let Err(reason) = collect_bindings(self, strict, true, lexical_scope, interner) {
             return Err(format!("Failed to analyze scope: {reason}"));
         }
-        if let Err(reason) = analyze_binding_escapes(self, true, lexical_scope.clone(), interner) {
-            return Err(format!("Failed to analyze scope: {reason}"));
-        }
+        let opt_ops = match analyze_binding_escapes(self, true, lexical_scope.clone(), interner) {
+            Ok(ops) => ops,
+            Err(reason) => return Err(format!("Failed to analyze scope: {reason}")),
+        };
 
         variable_scope.escape_all_bindings();
         lexical_scope.escape_all_bindings();
         variable_scope.reorder_binding_indices();
         lexical_scope.reorder_binding_indices();
-        optimize_scope_indices(self, lexical_scope);
+        optimize_scope_indices_ops(&opt_ops, lexical_scope);
 
         Ok(bindings)
     }
@@ -187,8 +188,8 @@ impl Module {
         interner: &Interner,
     ) -> Result<(), &'static str> {
         collect_bindings(self, true, false, scope, interner)?;
-        analyze_binding_escapes(self, false, scope.clone(), interner)?;
-        optimize_scope_indices(self, &self.scope.clone());
+        let opt_ops = analyze_binding_escapes(self, false, scope.clone(), interner)?;
+        optimize_scope_indices_ops(&opt_ops, &self.scope.clone());
 
         Ok(())
     }

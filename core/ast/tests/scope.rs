@@ -313,3 +313,26 @@ fn can_correlate_binding_to_scope() {
     // THEN
     assert_eq!(binding.locator().unique_scope_id(), child1.unique_id());
 }
+
+#[test]
+fn large_scope_bindings_indexed_lookup_and_escape() {
+    let global = Scope::new_global();
+    let fn_scope = Scope::new(global, true);
+    for i in 0u32..32 {
+        let name = JsString::from(format!("v{i}"));
+        let locator = fn_scope.create_mutable_binding(name, false);
+        assert_eq!(locator.binding_index(), i);
+    }
+    assert_eq!(fn_scope.num_bindings(), 32);
+    // Repeated create_mutable_binding on an existing name returns the same index after hash activation.
+    let existing = fn_scope.create_mutable_binding(JsString::from("v19"), false);
+    assert_eq!(existing.binding_index(), 19);
+    assert_eq!(fn_scope.num_bindings(), 32);
+    for i in 0u32..32 {
+        let name = JsString::from(format!("v{i}"));
+        assert!(fn_scope.has_binding(&name));
+        let reference = fn_scope.get_binding_reference(&name).unwrap();
+        assert_eq!(reference.locator().binding_index(), i);
+    }
+    assert!(!fn_scope.has_binding(&JsString::from("missing")));
+}

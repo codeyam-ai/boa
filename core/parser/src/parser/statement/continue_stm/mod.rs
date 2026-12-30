@@ -81,6 +81,7 @@ where
             Some(label)
         };
 
+        cursor.mark_label_or_jump();
         Ok(Continue::new(label))
     }
 }

@@ -74,6 +74,7 @@ where
             Some(label)
         };
 
+        cursor.mark_label_or_jump();
         Ok(Break::new(label))
     }
 }

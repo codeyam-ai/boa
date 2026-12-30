@@ -21,6 +21,7 @@ mod cursor;
 mod identifier;
 mod number;
 mod operator;
+mod prescan;
 mod private_identifier;
 mod spread;
 mod string;
@@ -67,6 +68,7 @@ trait Tokenizer<R> {
 pub struct Lexer<R> {
     cursor: Cursor<R>,
     goal_symbol: InputElement,
+    seen_private_identifier: bool,
 }
 
 impl<R> Lexer<R> {
@@ -100,6 +102,11 @@ impl<R> Lexer<R> {
         self.cursor.set_module(module);
     }
 
+    /// Returns `true` if any `#private` identifier token was lexed.
+    pub(super) const fn seen_private_identifier(&self) -> bool {
+        self.seen_private_identifier
+    }
+
     /// Creates a new lexer.
     pub fn new(reader: R) -> Self
     where
@@ -108,6 +115,7 @@ impl<R> Lexer<R> {
         Self {
             cursor: Cursor::new(reader),
             goal_symbol: InputElement::default(),
+            seen_private_identifier: false,
         }
     }
 
@@ -319,7 +327,10 @@ impl<R> Lexer<R> {
                     start,
                     self.cursor.pos_group(),
                 )),
-                '#' => PrivateIdentifier::new().lex(&mut self.cursor, start, interner),
+                '#' => {
+                    self.seen_private_identifier = true;
+                    PrivateIdentifier::new().lex(&mut self.cursor, start, interner)
+                }
                 '/' => self.lex_slash_token(start, interner, false),
                 #[cfg(feature = "annex-b")]
                 // <!--

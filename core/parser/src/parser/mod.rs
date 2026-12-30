@@ -147,7 +147,13 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         scope: &Scope,
         interner: &mut Interner,
     ) -> ParseResult<boa_ast::Script> {
-        self.parse_script_with_source(scope, interner).map(|x| x.0)
+        self.cursor.set_allow_prescan(false);
+        self.cursor.set_goal(InputElement::HashbangOrRegExp);
+        let (mut ast, _source) = ScriptParser::new(false).parse(&mut self.cursor, interner)?;
+        if let Err(reason) = ast.analyze_scope(scope, interner) {
+            return Err(Error::scope_analysis(reason));
+        }
+        Ok(ast)
     }
 
     /// Parse the full input as a [ECMAScript Script][spec] into the boa AST representation with source text.
@@ -163,6 +169,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         scope: &Scope,
         interner: &mut Interner,
     ) -> ParseResult<ScriptParseOutput> {
+        self.cursor.set_allow_prescan(true);
         self.cursor.set_goal(InputElement::HashbangOrRegExp);
         let (mut ast, source) = ScriptParser::new(false).parse(&mut self.cursor, interner)?;
         if let Err(reason) = ast.analyze_scope(scope, interner) {
@@ -186,6 +193,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
     where
         F: FnOnce(&boa_ast::Script) -> Scope,
     {
+        self.cursor.set_allow_prescan(true);
         self.cursor.set_goal(InputElement::HashbangOrRegExp);
         let (mut ast, source) = ScriptParser::new(false).parse(&mut self.cursor, interner)?;
         let scope = choose_scope(&ast);
@@ -211,7 +219,13 @@ impl<'a, R: ReadChar> Parser<'a, R> {
     where
         R: ReadChar,
     {
-        self.parse_module_with_source(scope, interner).map(|x| x.0)
+        self.cursor.set_allow_prescan(false);
+        self.cursor.set_goal(InputElement::HashbangOrRegExp);
+        let (mut module, _source) = ModuleParser.parse(&mut self.cursor, interner)?;
+        if let Err(reason) = module.analyze_scope(scope, interner) {
+            return Err(Error::scope_analysis(reason));
+        }
+        Ok(module)
     }
 
     /// Parse the full input as an [ECMAScript Module][spec] into the boa AST representation with source text.
@@ -230,6 +244,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
     where
         R: ReadChar,
     {
+        self.cursor.set_allow_prescan(true);
         self.cursor.set_goal(InputElement::HashbangOrRegExp);
         let (mut module, source) = ModuleParser.parse(&mut self.cursor, interner)?;
         if let Err(reason) = module.analyze_scope(scope, interner) {
@@ -405,6 +420,11 @@ where
     type Output = StatementList;
 
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
+        let super_before = cursor.super_count();
+        let new_target_before = cursor.new_target_count();
+        let labels_before = cursor.label_or_jump_count();
+        let cover_before = cursor.cover_initialized_name_count();
+
         let (body, _end) = statement::StatementList::new(
             false,
             false,
@@ -435,13 +455,15 @@ where
             // It is a Syntax Error if StatementList Contains super unless the source text containing super is eval
             // code that is being processed by a direct eval.
             // Additional early error rules for super within direct eval are defined in 19.2.1.1.
-            if contains(&body, ContainsSymbol::Super) {
+            if cursor.super_count() != super_before && contains(&body, ContainsSymbol::Super) {
                 return Err(Error::general("invalid super usage", Position::new(1, 1)));
             }
             // It is a Syntax Error if StatementList Contains NewTarget unless the source text containing NewTarget
             // is eval code that is being processed by a direct eval.
             // Additional early error rules for NewTarget in direct eval are defined in 19.2.1.1.
-            if contains(&body, ContainsSymbol::NewTarget) {
+            if cursor.new_target_count() != new_target_before
+                && contains(&body, ContainsSymbol::NewTarget)
+            {
                 return Err(Error::general(
                     "invalid new.target usage",
                     Position::new(1, 1),
@@ -451,7 +473,8 @@ where
             // It is a Syntax Error if AllPrivateIdentifiersValid of StatementList with
             // argument « » is false unless the source text containing ScriptBody is
             // eval code that is being processed by a direct eval.
-            if !all_private_identifiers_valid(&body, Vec::new()) {
+            if cursor.seen_private_identifier() && !all_private_identifiers_valid(&body, Vec::new())
+            {
                 return Err(Error::general(
                     "invalid private identifier usage",
                     Position::new(1, 1),
@@ -459,14 +482,18 @@ where
             }
         }
 
-        if let Err(error) = check_labels(&body) {
+        if cursor.label_or_jump_count() != labels_before
+            && let Err(error) = check_labels(&body)
+        {
             return Err(Error::lex(LexError::Syntax(
                 error.message(interner).into(),
                 Position::new(1, 1),
             )));
         }
 
-        if contains_invalid_object_literal(&body) {
+        if cursor.cover_initialized_name_count() != cover_before
+            && contains_invalid_object_literal(&body)
+        {
             return Err(Error::lex(LexError::Syntax(
                 "invalid object literal in script statement list".into(),
                 Position::new(1, 1),
@@ -556,7 +583,7 @@ where
         }
 
         // It is a Syntax Error if ModuleItemList Contains super.
-        if contains(&module, ContainsSymbol::Super) {
+        if cursor.super_count() != 0 && contains(&module, ContainsSymbol::Super) {
             return Err(Error::general(
                 "module cannot contain `super` on the top-level",
                 Position::new(1, 1),
@@ -564,7 +591,7 @@ where
         }
 
         // It is a Syntax Error if ModuleItemList Contains NewTarget.
-        if contains(&module, ContainsSymbol::NewTarget) {
+        if cursor.new_target_count() != 0 && contains(&module, ContainsSymbol::NewTarget) {
             return Err(Error::general(
                 "module cannot contain `new.target` on the top-level",
                 Position::new(1, 1),
@@ -574,21 +601,16 @@ where
         // It is a Syntax Error if ContainsDuplicateLabels of ModuleItemList with argument « » is true.
         // It is a Syntax Error if ContainsUndefinedBreakTarget of ModuleItemList with argument « » is true.
         // It is a Syntax Error if ContainsUndefinedContinueTarget of ModuleItemList with arguments « » and « » is true.
-        check_labels(&module).map_err(|error| {
-            Error::lex(LexError::Syntax(
-                error.message(interner).into(),
-                Position::new(1, 1),
-            ))
-        })?;
-
-        // It is a Syntax Error if AllPrivateIdentifiersValid of ModuleItemList with argument « » is false.
-        if !all_private_identifiers_valid(&module, Vec::new()) {
-            return Err(Error::general(
-                "invalid private identifier usage",
-                Position::new(1, 1),
-            ));
+        if cursor.label_or_jump_count() != 0 {
+            check_labels(&module).map_err(|error| {
+                Error::lex(LexError::Syntax(
+                    error.message(interner).into(),
+                    Position::new(1, 1),
+                ))
+            })?;
         }
 
+        // Note: `AllPrivateIdentifiersValid` was already checked by `ModuleItemList::parse`.
         let source = cursor.take_source();
         Ok((module, source))
     }

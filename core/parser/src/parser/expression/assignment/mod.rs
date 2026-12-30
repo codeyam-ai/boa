@@ -151,6 +151,7 @@ where
 
         cursor.set_goal(InputElement::Div);
 
+        let eval_before = cursor.direct_eval_count();
         let peek_token = cursor.peek(0, interner).or_abrupt()?;
         let position = peek_token.span().start();
         let start_linear_span = peek_token.linear_span();
@@ -183,7 +184,8 @@ where
                 }
 
                 // Early Error: It is a Syntax Error if ArrowParameters Contains YieldExpression is true.
-                if contains(&parameters, ContainsSymbol::YieldExpression) {
+                let has_params = !parameters.as_ref().is_empty();
+                if has_params && contains(&parameters, ContainsSymbol::YieldExpression) {
                     return Err(Error::lex(LexError::Syntax(
                         "Yield expression not allowed in this context".into(),
                         position,
@@ -191,7 +193,7 @@ where
                 }
 
                 // Early Error: It is a Syntax Error if ArrowParameters Contains AwaitExpression is true.
-                if contains(&parameters, ContainsSymbol::AwaitExpression) {
+                if has_params && contains(&parameters, ContainsSymbol::AwaitExpression) {
                     return Err(Error::lex(LexError::Syntax(
                         "Await expression not allowed in this context".into(),
                         position,
@@ -211,17 +213,30 @@ where
                 // It is a Syntax Error if any element of the BoundNames of ArrowParameters
                 // also occurs in the LexicallyDeclaredNames of ConciseBody.
                 // https://tc39.es/ecma262/#sec-arrow-function-definitions-static-semantics-early-errors
-                name_in_lexically_declared_names(
-                    &bound_names(&parameters),
-                    &lexically_declared_names(&body),
-                    position,
-                    interner,
-                )?;
+                if has_params {
+                    name_in_lexically_declared_names(
+                        &bound_names(&parameters),
+                        &lexically_declared_names(&body),
+                        position,
+                        interner,
+                    )?;
+                }
 
                 let linear_pos_end = body.linear_pos_end();
                 let linear_span = start_linear_span.union(linear_pos_end);
 
                 let body_span_end = body.span().end();
+                if cursor.direct_eval_count() == eval_before {
+                    return Ok(boa_ast::function::ArrowFunction::with_direct_eval(
+                        None,
+                        parameters,
+                        body,
+                        linear_span,
+                        Span::new(position, body_span_end),
+                        false,
+                    )
+                    .into());
+                }
                 return Ok(boa_ast::function::ArrowFunction::new(
                     None,
                     parameters,

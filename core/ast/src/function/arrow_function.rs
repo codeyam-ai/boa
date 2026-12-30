@@ -58,6 +58,28 @@ impl ArrowFunction {
         }
     }
 
+    /// Creates a new `ArrowFunction` AST Expression with a pre-computed `contains_direct_eval` flag.
+    #[inline]
+    #[must_use]
+    pub fn with_direct_eval(
+        name: Option<Identifier>,
+        parameters: FormalParameterList,
+        body: FunctionBody,
+        linear_span: LinearSpan,
+        span: Span,
+        contains_direct_eval: bool,
+    ) -> Self {
+        Self {
+            name,
+            parameters,
+            body,
+            contains_direct_eval,
+            scopes: FunctionScopes::default(),
+            linear_span: linear_span.into(),
+            span,
+        }
+    }
+
     /// Gets the name of the arrow function.
     #[inline]
     #[must_use]

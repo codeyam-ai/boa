@@ -480,6 +480,9 @@ where
                 .start()
         };
 
+        let labels_before = cursor.label_or_jump_count();
+        let cover_before = cursor.cover_initialized_name_count();
+
         let (body, end) = StatementList::new(
             self.allow_yield,
             self.allow_await,
@@ -490,14 +493,18 @@ where
         )
         .parse(cursor, interner)?;
 
-        if let Err(error) = check_labels(&body) {
+        if cursor.label_or_jump_count() != labels_before
+            && let Err(error) = check_labels(&body)
+        {
             return Err(Error::lex(LexError::Syntax(
                 error.message(interner).into(),
                 Position::new(1, 1),
             )));
         }
 
-        if contains_invalid_object_literal(&body) {
+        if cursor.cover_initialized_name_count() != cover_before
+            && contains_invalid_object_literal(&body)
+        {
             return Err(Error::lex(LexError::Syntax(
                 "invalid object literal in function statement list".into(),
                 Position::new(1, 1),

@@ -72,6 +72,7 @@ where
             let (args, args_span) =
                 Arguments::new(self.allow_yield, self.allow_await).parse(cursor, interner)?;
 
+            cursor.mark_call_if_direct_eval(&self.first_member_expr);
             Call::new(self.first_member_expr, args, args_span).into()
         } else {
             let next_token = cursor.next(interner)?.expect("token vanished");
@@ -125,6 +126,7 @@ where
                 TokenKind::Punctuator(Punctuator::OpenParen) => {
                     let (args, args_span) = Arguments::new(self.allow_yield, self.allow_await)
                         .parse(cursor, interner)?;
+                    cursor.mark_call_if_direct_eval(&lhs);
                     lhs = Call::new(lhs, args, args_span).into();
                 }
                 TokenKind::Punctuator(Punctuator::Dot) => {

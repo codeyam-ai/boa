@@ -1,6 +1,5 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
     hash::BuildHasherDefault,
     mem::MaybeUninit,
     path::PathBuf,
@@ -14,7 +13,7 @@ use boa_ast::{
     },
     operations::{
         ContainsSymbol, LexicallyScopedDeclaration, bound_names, contains,
-        lexically_scoped_declarations, var_scoped_declarations,
+        lexically_scoped_declarations, var_declared_names,
     },
     scope::BindingLocator,
 };
@@ -279,6 +278,11 @@ struct ModuleCode {
     local_export_entries: Vec<LocalExportEntry>,
     indirect_export_entries: Vec<IndirectExportEntry>,
     star_export_entries: Vec<super::ModuleRequest>,
+    /// Pre-indexed `export_name -> local_name` for O(1) `resolve_export` on
+    /// modules with many exports (avoids O(E) scan + per-entry `JsString` allocation).
+    local_export_index: Option<FxHashMap<JsString, JsString>>,
+    /// Pre-indexed `export_name -> index in indirect_export_entries` for O(1) `resolve_export`.
+    indirect_export_index: Option<FxHashMap<JsString, usize>>,
 }
 
 struct ModuleRequestsVisitor<'a> {
@@ -367,15 +371,29 @@ impl SourceTextModule {
         let mut star_export_entries = Vec::new();
 
         // 10. For each ExportEntry Record ee of exportEntries, do
+        let import_by_local: Option<FxHashMap<_, usize>> = if import_entries.len() >= 16 {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(import_entries.len() * 2, Default::default());
+            for (i, ie) in import_entries.iter().enumerate() {
+                map.entry(ie.local_name().sym()).or_insert(i);
+            }
+            Some(map)
+        } else {
+            None
+        };
         for ee in source.items().export_entries() {
             // a. If ee.[[ModuleRequest]] is null, then
             match ee {
                 // ii. Else,
                 ExportEntry::Ordinary(entry) => {
-                    if let Some(ie) = import_entries
-                        .iter()
-                        .find(|ie| ie.local_name() == entry.local_name())
-                    {
+                    let imported = if let Some(map) = &import_by_local {
+                        map.get(&entry.local_name()).map(|&i| &import_entries[i])
+                    } else {
+                        import_entries
+                            .iter()
+                            .find(|ie| ie.local_name() == entry.local_name())
+                    };
+                    if let Some(ie) = imported {
                         // 1. NOTE: When exporting a binding or namespace object
                         //    which was originally imported from another module,
                         //    the ExportEntry Record is rewritten to match the form
@@ -467,6 +485,33 @@ impl SourceTextModule {
         //     [[DFSIndex]]: empty, [[DFSAncestorIndex]]: empty
         // }.
         // Most of this can be ignored, since `Status` takes care of the remaining state.
+        let local_export_index = if local_export_entries.len() >= 8 {
+            let mut map = FxHashMap::with_capacity_and_hasher(
+                local_export_entries.len() * 2,
+                Default::default(),
+            );
+            for e in &local_export_entries {
+                map.entry(e.export_name().to_js_string(interner))
+                    .or_insert_with(|| e.local_name().to_js_string(interner));
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let indirect_export_index = if indirect_export_entries.len() >= 8 {
+            let mut map = FxHashMap::with_capacity_and_hasher(
+                indirect_export_entries.len() * 2,
+                Default::default(),
+            );
+            for (i, e) in indirect_export_entries.iter().enumerate() {
+                map.entry(e.export_name().to_js_string(interner))
+                    .or_insert(i);
+            }
+            Some(map)
+        } else {
+            None
+        };
+
         Self {
             status: GcRefCell::new(ModuleStatus::Unlinked {
                 source,
@@ -483,6 +528,8 @@ impl SourceTextModule {
                 local_export_entries,
                 indirect_export_entries,
                 star_export_entries,
+                local_export_index,
+                indirect_export_index,
             },
         }
     }
@@ -713,46 +760,62 @@ impl SourceTextModule {
         resolve_set.insert(value);
 
         // 5. For each ExportEntry Record e of module.[[LocalExportEntries]], do
-        for e in &self.code.local_export_entries {
-            // a. If SameValue(exportName, e.[[ExportName]]) is true, then
-            if export_name == &e.export_name().to_js_string(interner) {
-                // i. Assert: module provides the direct binding for this export.
-                // ii. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: e.[[LocalName]] }.
+        if let Some(local_map) = &self.code.local_export_index {
+            if let Some(local_name) = local_map.get(export_name) {
                 return Ok(ResolvedBinding {
                     module: module_self.clone(),
-                    binding_name: BindingName::Name(e.local_name().to_js_string(interner)),
+                    binding_name: BindingName::Name(local_name.clone()),
                 });
+            }
+        } else {
+            for e in &self.code.local_export_entries {
+                // a. If SameValue(exportName, e.[[ExportName]]) is true, then
+                if export_name == &e.export_name().to_js_string(interner) {
+                    // i. Assert: module provides the direct binding for this export.
+                    // ii. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: e.[[LocalName]] }.
+                    return Ok(ResolvedBinding {
+                        module: module_self.clone(),
+                        binding_name: BindingName::Name(e.local_name().to_js_string(interner)),
+                    });
+                }
             }
         }
 
         // 6. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-        for e in &self.code.indirect_export_entries {
-            // a. If SameValue(exportName, e.[[ExportName]]) is true, then
-            if export_name == &e.export_name().to_js_string(interner) {
-                // i. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
-                let module_request = super::ModuleRequest::from_ast(
-                    e.module_request().to_js_string(interner),
-                    e.attributes(),
-                    interner,
-                );
-                let imported_module = self.loaded_modules.borrow()[&module_request].clone();
-                return match e.import_name() {
-                    // ii. If e.[[ImportName]] is all, then
-                    //    1. Assert: module does not provide the direct binding for this export.
-                    //    2. Return ResolvedBinding Record { [[Module]]: importedModule, [[BindingName]]: namespace }.
-                    ReExportImportName::Star => Ok(ResolvedBinding {
-                        module: imported_module,
-                        binding_name: BindingName::Namespace,
-                    }),
-                    // iii. Else,
-                    //    1. Assert: module imports a specific binding for this export.
-                    //    2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
-                    ReExportImportName::Name(name) => {
-                        let name = name.to_js_string(interner);
-                        imported_module.resolve_export(&name, resolve_set, interner)
-                    }
-                };
-            }
+        let indirect_match = if let Some(indirect_map) = &self.code.indirect_export_index {
+            indirect_map
+                .get(export_name)
+                .map(|&i| &self.code.indirect_export_entries[i])
+        } else {
+            self.code
+                .indirect_export_entries
+                .iter()
+                .find(|e| export_name == &e.export_name().to_js_string(interner))
+        };
+        if let Some(e) = indirect_match {
+            // i. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
+            let module_request = super::ModuleRequest::from_ast(
+                e.module_request().to_js_string(interner),
+                e.attributes(),
+                interner,
+            );
+            let imported_module = self.loaded_modules.borrow()[&module_request].clone();
+            return match e.import_name() {
+                // ii. If e.[[ImportName]] is all, then
+                //    1. Assert: module does not provide the direct binding for this export.
+                //    2. Return ResolvedBinding Record { [[Module]]: importedModule, [[BindingName]]: namespace }.
+                ReExportImportName::Star => Ok(ResolvedBinding {
+                    module: imported_module,
+                    binding_name: BindingName::Namespace,
+                }),
+                // iii. Else,
+                //    1. Assert: module imports a specific binding for this export.
+                //    2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
+                ReExportImportName::Name(name) => {
+                    let name = name.to_js_string(interner);
+                    imported_module.resolve_export(&name, resolve_set, interner)
+                }
+            };
         }
 
         // 7. If SameValue(exportName, "default") is true, then
@@ -1601,14 +1664,16 @@ impl SourceTextModule {
             },
         }
 
+        let mut resolve_set = FxHashSet::default();
         {
             // 1. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
             for e in &self.code.indirect_export_entries {
+                resolve_set.clear();
                 // a. Let resolution be module.ResolveExport(e.[[ExportName]]).
                 module_self
                     .resolve_export(
                         &e.export_name().to_js_string(context.interner()),
-                        &mut HashSet::default(),
+                        &mut resolve_set,
                         context.interner(),
                     )
                     // b. If resolution is either null or ambiguous, throw a SyntaxError exception.
@@ -1676,10 +1741,11 @@ impl SourceTextModule {
 
                 if let ImportName::Name(name) = entry.import_name() {
                     let name = name.to_js_string(compiler.interner());
+                    resolve_set.clear();
                     // c. Else,
                     //    i. Let resolution be importedModule.ResolveExport(in.[[ImportName]]).
                     let resolution = imported_module
-                        .resolve_export(&name, &mut HashSet::default(), compiler.interner())
+                        .resolve_export(&name, &mut resolve_set, compiler.interner())
                         // ii. If resolution is either null or ambiguous, throw a SyntaxError exception.
                         .map_err(|err| match err {
                             ResolveExportError::NotFound => JsNativeError::syntax().with_message(
@@ -1734,33 +1800,20 @@ impl SourceTextModule {
 
             // 18. Let code be module.[[ECMAScriptCode]].
             // 19. Let varDeclarations be the VarScopedDeclarations of code.
-            let var_declarations = var_scoped_declarations(source);
-            // 20. Let declaredVarNames be a new empty List.
-            let mut declared_var_names = Vec::new();
-            // 21. For each element d of varDeclarations, do
-            for var in var_declarations {
-                // a. For each element dn of the BoundNames of d, do
-                for name in var.bound_names() {
-                    let name = name.to_js_string(compiler.interner());
-
-                    // i. If declaredVarNames does not contain dn, then
-                    if !declared_var_names.contains(&name) {
-                        // 1. Perform ! env.CreateMutableBinding(dn, false).
-                        // 2. Perform ! env.InitializeBinding(dn, undefined).
-                        let binding = env
-                            .get_binding_reference(&name)
-                            .js_expect("binding must exist")?;
-                        let index = compiler.insert_binding(binding);
-                        compiler.emit_binding_access(
-                            BindingAccessOpcode::DefInitVar,
-                            &index,
-                            &CallFrame::undefined_register(),
-                        );
-
-                        // 3. Append dn to declaredVarNames.
-                        declared_var_names.push(name);
-                    }
-                }
+            // 20-21. Create and initialize each unique var-declared binding name without cloning AST nodes.
+            for sym in var_declared_names(source) {
+                let name = sym.to_js_string(compiler.interner());
+                // 1. Perform ! env.CreateMutableBinding(dn, false).
+                // 2. Perform ! env.InitializeBinding(dn, undefined).
+                let binding = env
+                    .get_binding_reference(&name)
+                    .js_expect("binding must exist")?;
+                let index = compiler.insert_binding(binding);
+                compiler.emit_binding_access(
+                    BindingAccessOpcode::DefInitVar,
+                    &index,
+                    &CallFrame::undefined_register(),
+                );
             }
 
             // 22. Let lexDeclarations be the LexicallyScopedDeclarations of code.

@@ -979,3 +979,56 @@ fn test_module_request_attribute_sorting() {
     assert_eq!(request1.attributes()[0].key(), &js_string!("key1"));
     assert_eq!(request1.attributes()[1].key(), &js_string!("key2"));
 }
+
+#[test]
+fn large_module_indexed_exports_and_prescanned_lazy_functions() {
+    let loader = Rc::new(MapModuleLoader::default());
+    let mut context = Context::builder()
+        .module_loader(loader.clone())
+        .build()
+        .unwrap();
+
+    // Build a provider module with 24 exports (above import/export index thresholds)
+    // plus pre-scanned strict FunctionDeclaration and named FunctionExpression.
+    let mut dep_src = String::new();
+    for i in 0..24 {
+        dep_src.push_str(&format!("export const e{i} = {i};\n"));
+    }
+    dep_src.push_str(
+        r#"
+        export function sumLoop(n) {
+            var acc = 0;
+            for (var i = 1; i <= n; i++) {
+                acc += i;
+            }
+            return acc;
+        }
+        export const fact = function rec(n) {
+            return n <= 1 ? 1 : n * rec(n - 1);
+        };
+        "#,
+    );
+    let dep = Module::parse(Source::from_bytes(&dep_src), None, &mut context).unwrap();
+    loader.insert("dep", dep);
+
+    let mut main_src = String::from("import { ");
+    for i in 0..24 {
+        main_src.push_str(&format!("e{i}, "));
+    }
+    main_src.push_str(
+        r#"sumLoop, fact } from 'dep';
+        export const total = e0 + e15 + e23 + sumLoop(5) + fact(5);
+        "#,
+    );
+    let root = Module::parse(Source::from_bytes(&main_src), None, &mut context).unwrap();
+    let promise = root.load_link_evaluate(&mut context);
+    context.run_jobs().unwrap();
+    assert_eq!(
+        promise.state(),
+        PromiseState::Fulfilled(JsValue::undefined())
+    );
+    let ns = root.namespace(&mut context);
+    let total = ns.get(js_string!("total"), &mut context).unwrap();
+    // 0 + 15 + 23 + 15 + 120 = 173
+    assert_eq!(total, JsValue::from(173));
+}

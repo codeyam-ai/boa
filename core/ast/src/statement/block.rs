@@ -37,6 +37,17 @@ pub struct Block {
 }
 
 impl Block {
+    /// Creates a `Block` with a pre-computed `contains_direct_eval` flag.
+    #[inline]
+    #[must_use]
+    pub const fn with_direct_eval(statements: StatementList, contains_direct_eval: bool) -> Self {
+        Self {
+            statements,
+            scope: None,
+            contains_direct_eval,
+        }
+    }
+
     /// Gets the list of statements and declarations in this block.
     #[inline]
     #[must_use]

@@ -260,13 +260,15 @@ where
             &mut self,
             node: &'ast ArrowFunction,
         ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
             if ![
                 ContainsSymbol::NewTarget,
                 ContainsSymbol::SuperProperty,
                 ContainsSymbol::SuperCall,
                 ContainsSymbol::Super,
                 ContainsSymbol::This,
-                ContainsSymbol::DirectEval,
             ]
             .contains(&self.0)
             {
@@ -280,19 +282,86 @@ where
             &mut self,
             node: &'ast AsyncArrowFunction,
         ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
             if ![
                 ContainsSymbol::NewTarget,
                 ContainsSymbol::SuperProperty,
                 ContainsSymbol::SuperCall,
                 ContainsSymbol::Super,
                 ContainsSymbol::This,
-                ContainsSymbol::DirectEval,
             ]
             .contains(&self.0)
             {
                 return ControlFlow::Continue(());
             }
 
+            node.visit_with(self)
+        }
+
+        fn visit_block(
+            &mut self,
+            node: &'ast crate::statement::Block,
+        ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_switch(
+            &mut self,
+            node: &'ast crate::statement::Switch,
+        ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                self.visit_expression(node.val())?;
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_catch(
+            &mut self,
+            node: &'ast crate::statement::Catch,
+        ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.contains_direct_eval);
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_for_loop(
+            &mut self,
+            node: &'ast crate::statement::ForLoop,
+        ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(node.inner.contains_direct_eval);
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_for_in_loop(
+            &mut self,
+            node: &'ast crate::statement::ForInLoop,
+        ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(
+                    node.target_contains_direct_eval || node.contains_direct_eval,
+                );
+            }
+            node.visit_with(self)
+        }
+
+        fn visit_for_of_loop(
+            &mut self,
+            node: &'ast crate::statement::ForOfLoop,
+        ) -> ControlFlow<Self::BreakTy> {
+            if self.0 == ContainsSymbol::DirectEval {
+                return self.visit_contains_eval(
+                    node.iterable_contains_direct_eval || node.contains_direct_eval,
+                );
+            }
             node.visit_with(self)
         }
 

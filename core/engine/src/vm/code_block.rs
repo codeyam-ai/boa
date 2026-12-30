@@ -450,6 +450,7 @@ impl CodeBlock {
                             .parse_function_body(interner, false, false)
                             .expect("pre-scanned function body must be valid ECMAScript");
                         let dummy_pos = boa_ast::Position::new(1, 1);
+                        let is_strict = data.compiler.strict || parsed_body.strict();
                         let mut decl = boa_ast::function::FunctionDeclaration::new(
                             boa_ast::expression::Identifier::new(
                                 boa_interner::Sym::EMPTY_STRING,
@@ -459,7 +460,7 @@ impl CodeBlock {
                             parsed_body,
                             body_span,
                         );
-                        decl.analyze_scope(data.compiler.strict, &outer_scope, interner)
+                        decl.analyze_scope(is_strict, &outer_scope, interner)
                             .expect("pre-scanned function body scope analysis must succeed");
                         data.compiler.compile(
                             decl.parameters(),
