@@ -28,8 +28,8 @@ pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
 pub(crate) use {
     call_frame::CallFrameFlags,
     code_block::{
-        CodeBlockFlags, Constant, Handler, LeafFastPath, create_function_object,
-        create_function_object_fast,
+        CodeBlockFlags, Constant, Handler, LeafCtorArg, LeafCtorFastPath, LeafFastPath,
+        create_function_object, create_function_object_fast,
     },
     completion_record::CompletionRecord,
     inline_cache::InlineCache,
@@ -2109,12 +2109,48 @@ impl Context {
                 flags: CallFrameFlags,
             }
 
+            #[derive(Clone, Copy)]
+            struct FastGlobalLocator {
+                frame_depth: u32,
+                binding_index: u32,
+                slot_index: u32,
+                shape_addr: usize,
+                realm_addr: usize,
+                global_lex_slots: usize,
+                epoch: u64,
+            }
+
+            #[derive(Clone, Copy, Default)]
+            struct GlobalBindingCacheEntry {
+                code_block_ptr: usize,
+                binding_index: u32,
+                slot_index: u32,
+                global_shape_addr: usize,
+                realm_addr: usize,
+                global_lex_slots: usize,
+                epoch: u64,
+            }
+
+            #[inline]
+            fn flush_fast_locators(
+                vm: &mut Vm,
+                fast_locators: &mut arrayvec::ArrayVec<FastGlobalLocator, 16>,
+            ) {
+                for fl in fast_locators.drain(..) {
+                    let frame_idx = (fl.frame_depth as usize) - 1;
+                    let frame = &mut vm.frames[frame_idx];
+                    let locator = frame.code_block.bindings[fl.binding_index as usize].clone();
+                    frame.binding_stack.push(locator);
+                }
+            }
+
             #[cold]
             #[inline(never)]
             fn materialize_fast_frames(
                 vm: &mut Vm,
-                fast_frames: &mut arrayvec::ArrayVec<FastFrame, 32>,
+                fast_frames: &mut arrayvec::ArrayVec<FastFrame, 128>,
                 cur: FastFrame,
+                fast_locators: &mut arrayvec::ArrayVec<FastGlobalLocator, 16>,
             ) {
                 let base_realm = vm.frame().realm.clone();
                 let mut active_runnable = vm.frame().active_runnable.clone();
@@ -2154,6 +2190,96 @@ impl Context {
                     frame.loop_iteration_count = ff.loop_iteration_count;
                     vm.frames.push(frame);
                 }
+                if !fast_locators.is_empty() {
+                    flush_fast_locators(vm, fast_locators);
+                }
+            }
+
+            #[inline]
+            fn resolve_global_var_slot(
+                ctx: &Context,
+                code_block_ptr: *const CodeBlock,
+                bind_idx: usize,
+                cur_is_fast: bool,
+                ic_epoch: u64,
+                cache: &mut [GlobalBindingCacheEntry; 64],
+            ) -> Option<(u32, usize, usize, usize)> {
+                let frame = ctx.vm.frame();
+                let global_env = frame.realm.environment();
+                let clean_env = if cur_is_fast {
+                    !global_env.with() && !global_env.poisoned()
+                } else {
+                    frame
+                        .environments
+                        .current_declarative_ref(global_env)
+                        .is_some_and(|env| !env.with() && !env.poisoned())
+                };
+                if !clean_env {
+                    return None;
+                }
+                let realm = &frame.realm;
+                let realm_addr = realm.addr() as usize;
+                let global_lex_slots = realm.global_lexical_slots();
+                let global_obj = realm.global_object();
+                let global_shape_addr =
+                    unsafe { global_obj.with_ref_fast(|obj| obj.shape().to_addr_usize()) };
+                let cache_idx =
+                    (((code_block_ptr as usize) >> 4) ^ bind_idx.wrapping_mul(0x9E37_79B9)) & 63;
+                let entry = unsafe { cache.get_unchecked_mut(cache_idx) };
+                if entry.code_block_ptr == code_block_ptr as usize
+                    && entry.binding_index == bind_idx as u32
+                    && entry.epoch == ic_epoch
+                    && entry.global_shape_addr == global_shape_addr
+                    && entry.realm_addr == realm_addr
+                    && entry.global_lex_slots == global_lex_slots
+                {
+                    return Some((
+                        entry.slot_index,
+                        global_shape_addr,
+                        realm_addr,
+                        global_lex_slots,
+                    ));
+                }
+
+                // Cold miss: validate global-object binding and populate cache.
+                let locator = unsafe { (&(*code_block_ptr).bindings).get_unchecked(bind_idx) };
+                if !matches!(
+                    locator.scope(),
+                    boa_ast::scope::BindingLocatorScope::GlobalObject
+                ) {
+                    return None;
+                }
+                let ord_set = crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__set__;
+                let ord_get = crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get__;
+                let ord_has =
+                    crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__has_property__;
+                let vt = global_obj.vtable();
+                if !std::ptr::fn_addr_eq(vt.__set__, ord_set)
+                    || !std::ptr::fn_addr_eq(vt.__get__, ord_get)
+                    || !std::ptr::fn_addr_eq(vt.__has_property__, ord_has)
+                {
+                    return None;
+                }
+                if global_lex_slots > 0 && realm.global_lexical(locator.name()).is_some() {
+                    return None;
+                }
+                let key = crate::property::PropertyKey::from(locator.name().clone());
+                let slot = unsafe { global_obj.with_ref_fast(|obj| obj.shape().lookup(&key)) }?;
+                if slot.attributes.is_accessor_descriptor()
+                    || !slot.attributes.contains(SlotAttributes::WRITABLE)
+                {
+                    return None;
+                }
+                *entry = GlobalBindingCacheEntry {
+                    code_block_ptr: code_block_ptr as usize,
+                    binding_index: bind_idx as u32,
+                    slot_index: slot.index,
+                    global_shape_addr,
+                    realm_addr,
+                    global_lex_slots,
+                    epoch: ic_epoch,
+                };
+                Some((slot.index, global_shape_addr, realm_addr, global_lex_slots))
             }
 
             macro_rules! read_u32 {
@@ -2180,7 +2306,10 @@ impl Context {
             }
 
             let mut safepoint_ticks: u32 = 0;
-            let mut fast_frames: arrayvec::ArrayVec<FastFrame, 32> = arrayvec::ArrayVec::new();
+            let mut fast_frames: arrayvec::ArrayVec<FastFrame, 128> = arrayvec::ArrayVec::new();
+            let mut fast_locators: arrayvec::ArrayVec<FastGlobalLocator, 16> =
+                arrayvec::ArrayVec::new();
+            let mut global_var_cache = [GlobalBindingCacheEntry::default(); 64];
 
             'reload_frame: loop {
                 let mut ic_epoch = boa_gc::collection_epoch();
@@ -2236,7 +2365,10 @@ impl Context {
                                             code_block: code_block_ptr,
                                             flags,
                                         },
+                                        &mut fast_locators,
                                     );
+                                } else if !fast_locators.is_empty() {
+                                    flush_fast_locators(&mut self.vm, &mut fast_locators);
                                 }
                                 return CompletionRecord::Throw(
                                     crate::error::EngineError::RuntimeLimit(
@@ -2265,7 +2397,10 @@ impl Context {
                                     code_block: code_block_ptr,
                                     flags,
                                 },
+                                &mut fast_locators,
                             );
+                        } else if !fast_locators.is_empty() {
+                            flush_fast_locators(&mut self.vm, &mut fast_locators);
                         }
                         return CompletionRecord::Throw(JsError::from_native(
                             JsNativeError::error(),
@@ -3142,6 +3277,129 @@ impl Context {
                                 pc += 9;
                             }
                             continue;
+                        }
+                        Opcode::InstanceOf => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let lhs_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let rhs_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let rhs_val = unsafe { self.vm.stack.stack.get_unchecked(rp + rhs_r) };
+                            if let Some(rhs_obj) = rhs_val.as_object_borrowed() {
+                                let ordinary_call: fn(
+                                    &JsObject,
+                                    usize,
+                                    &mut crate::object::internal_methods::InternalMethodCallContext<
+                                        '_,
+                                    >,
+                                )
+                                    -> JsResult<
+                                    crate::object::internal_methods::CallValue,
+                                > = crate::builtins::function::function_call;
+                                if std::ptr::fn_addr_eq(rhs_obj.vtable().__call__, ordinary_call)
+                                    && crate::builtins::function::OrdinaryFunction::has_ordinary_ctor_get(
+                                        &rhs_obj,
+                                    )
+                                {
+                                    let proto_addr = unsafe {
+                                        rhs_obj.with_ref_fast(|erased| {
+                                            let typed: &crate::object::Object<
+                                                crate::builtins::function::OrdinaryFunction,
+                                            > = &*std::ptr::from_ref(erased).cast();
+                                            typed
+                                                .data()
+                                                .cached_has_instance_proto(erased, ic_epoch)
+                                        })
+                                    }
+                                    .or_else(|| {
+                                        let func = rhs_obj.downcast_ref::<
+                                            crate::builtins::function::OrdinaryFunction,
+                                        >()?;
+                                        let (_, _, addr) = func.refresh_cached_instance_shape(
+                                            &rhs_obj,
+                                            self.root_shape(),
+                                        )?;
+                                        ic_epoch = boa_gc::collection_epoch();
+                                        addr
+                                    });
+                                    if let Some(proto_obj_addr) = proto_addr {
+                                        let lhs_val = unsafe {
+                                            self.vm.stack.stack.get_unchecked(rp + lhs_r)
+                                        };
+                                        let res = if let Some(lhs_obj) =
+                                            lhs_val.as_object_borrowed()
+                                        {
+                                            let ord_get_proto = crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                                .__get_prototype_of__;
+                                            if std::ptr::fn_addr_eq(
+                                                lhs_obj.vtable().__get_prototype_of__,
+                                                ord_get_proto,
+                                            ) {
+                                                let step1 = unsafe {
+                                                    lhs_obj.with_ref_fast(|obj| {
+                                                        obj.shape().with_prototype(|p| match p {
+                                                            None => Ok(false),
+                                                            Some(p)
+                                                                if std::ptr::from_ref(&**p.inner())
+                                                                    as usize
+                                                                    == proto_obj_addr =>
+                                                            {
+                                                                Ok(true)
+                                                            }
+                                                            Some(p) => Err(p.clone()),
+                                                        })
+                                                    })
+                                                };
+                                                match step1 {
+                                                    Ok(b) => Some(b),
+                                                    Err(mut cur) => loop {
+                                                        if !std::ptr::fn_addr_eq(
+                                                            cur.vtable().__get_prototype_of__,
+                                                            ord_get_proto,
+                                                        ) {
+                                                            break None;
+                                                        }
+                                                        let step = unsafe {
+                                                            cur.with_ref_fast(|obj| {
+                                                                obj.shape().with_prototype(|p| {
+                                                                    match p {
+                                                                        None => Ok(false),
+                                                                        Some(p)
+                                                                            if std::ptr::from_ref(
+                                                                                &**p.inner(),
+                                                                            ) as usize
+                                                                                == proto_obj_addr =>
+                                                                        {
+                                                                            Ok(true)
+                                                                        }
+                                                                        Some(p) => Err(p.clone()),
+                                                                    }
+                                                                })
+                                                            })
+                                                        };
+                                                        match step {
+                                                            Ok(b) => break Some(b),
+                                                            Err(next) => cur = next,
+                                                        }
+                                                    },
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            Some(false)
+                                        };
+                                        if let Some(is_inst) = res {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                                    JsValue::new(is_inst),
+                                                );
+                                            }
+                                            pc += 13;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Opcode::LogicalOr => {
                             let target = read_u32!(bytes_ptr, pc + 1) as usize;
@@ -6135,6 +6393,133 @@ impl Context {
                                 }
                             }
                         }
+                        Opcode::GetLocator => {
+                            let bind_idx = read_u32!(bytes_ptr, pc + 1) as usize;
+                            if !fast_locators.is_full()
+                                && let Some((slot_index, shape_addr, realm_addr, global_lex_slots)) =
+                                    resolve_global_var_slot(
+                                        self,
+                                        code_block_ptr,
+                                        bind_idx,
+                                        cur_is_fast,
+                                        ic_epoch,
+                                        &mut global_var_cache,
+                                    )
+                            {
+                                let cur_depth = (self.vm.frames.len()
+                                    + fast_frames.len()
+                                    + usize::from(cur_is_fast))
+                                    as u32;
+                                unsafe {
+                                    fast_locators.push_unchecked(FastGlobalLocator {
+                                        frame_depth: cur_depth,
+                                        binding_index: bind_idx as u32,
+                                        slot_index,
+                                        shape_addr,
+                                        realm_addr,
+                                        global_lex_slots,
+                                        epoch: ic_epoch,
+                                    });
+                                }
+                                pc += 5;
+                                continue;
+                            }
+                        }
+                        Opcode::GetNameAndLocator => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let bind_idx = read_u32!(bytes_ptr, pc + 5) as usize;
+                            if !fast_locators.is_full()
+                                && let Some((slot_index, shape_addr, realm_addr, global_lex_slots)) =
+                                    resolve_global_var_slot(
+                                        self,
+                                        code_block_ptr,
+                                        bind_idx,
+                                        cur_is_fast,
+                                        ic_epoch,
+                                        &mut global_var_cache,
+                                    )
+                            {
+                                let global_obj = self.vm.frame().realm.global_object();
+                                let val = unsafe {
+                                    global_obj.with_ref_fast(|obj| {
+                                        obj.properties()
+                                            .storage
+                                            .get_unchecked(slot_index as usize)
+                                            .clone()
+                                    })
+                                };
+                                unsafe {
+                                    write_reg_cold(
+                                        self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                        val,
+                                    );
+                                }
+                                let cur_depth = (self.vm.frames.len()
+                                    + fast_frames.len()
+                                    + usize::from(cur_is_fast))
+                                    as u32;
+                                unsafe {
+                                    fast_locators.push_unchecked(FastGlobalLocator {
+                                        frame_depth: cur_depth,
+                                        binding_index: bind_idx as u32,
+                                        slot_index,
+                                        shape_addr,
+                                        realm_addr,
+                                        global_lex_slots,
+                                        epoch: ic_epoch,
+                                    });
+                                }
+                                pc += 9;
+                                continue;
+                            }
+                        }
+                        Opcode::SetNameByLocator => {
+                            let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let cur_depth = (self.vm.frames.len()
+                                + fast_frames.len()
+                                + usize::from(cur_is_fast))
+                                as u32;
+                            if let Some(&fl) = fast_locators.last()
+                                && fl.frame_depth == cur_depth
+                            {
+                                let live_epoch = boa_gc::collection_epoch();
+                                let realm = &self.vm.frame().realm;
+                                let global_obj = realm.global_object();
+                                if fl.epoch == live_epoch
+                                    && realm.addr() as usize == fl.realm_addr
+                                    && realm.global_lexical_slots() == fl.global_lex_slots
+                                {
+                                    let val = unsafe {
+                                        self.vm.stack.stack.get_unchecked(rp + val_r).clone()
+                                    };
+                                    let old_opt = unsafe {
+                                        global_obj.with_mut_fast(|obj| {
+                                            if obj.shape().to_addr_usize() != fl.shape_addr
+                                                || obj.is_prototype.get()
+                                            {
+                                                return None;
+                                            }
+                                            Some(std::mem::replace(
+                                                obj.properties_mut()
+                                                    .storage
+                                                    .get_unchecked_mut(fl.slot_index as usize),
+                                                val,
+                                            ))
+                                        })
+                                    };
+                                    if let Some(old) = old_opt {
+                                        fast_locators.pop();
+                                        if old.is_pointer() {
+                                            drop_js_value_cold(old);
+                                        } else {
+                                            std::mem::forget(old);
+                                        }
+                                        pc += 5;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         Opcode::GetNameGlobal => {
                             let dst = read_u32!(bytes_ptr, pc + 1) as usize;
                             let bind_idx = read_u32!(bytes_ptr, pc + 5) as usize;
@@ -6543,8 +6928,15 @@ impl Context {
                                                     code_block: code_block_ptr,
                                                     flags,
                                                 },
+                                                &mut fast_locators,
                                             );
                                         } else {
+                                            if !fast_locators.is_empty() {
+                                                flush_fast_locators(
+                                                    &mut self.vm,
+                                                    &mut fast_locators,
+                                                );
+                                            }
                                             let caller = unsafe {
                                                 self.vm.frames.last_mut().unwrap_unchecked()
                                             };
@@ -6591,10 +6983,7 @@ impl Context {
                                         .intrinsics()
                                         .templates()
                                         .array()
-                                        .create(
-                                            crate::builtins::Array,
-                                            Vec::from([JsValue::new(0)]),
-                                        )
+                                        .create(crate::builtins::Array, [JsValue::new(0)])
                                         .into();
                                     ic_epoch = boa_gc::collection_epoch();
                                     let rd = peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
@@ -6624,12 +7013,13 @@ impl Context {
                                 }
                             }
 
-                            // Fast path 2: OrdinaryFunction constructor with cached instance shape.
-                            let fast_ctor: Option<(
-                                *const CodeBlock,
-                                u32,
-                                crate::object::shape::Shape,
-                            )> = {
+                            // Fast path 2: OrdinaryFunction constructor with cached instance shape
+                            // (including zero-frame `LeafCtorFastPath` for simple `this.x = a; ...`).
+                            enum FastCtorKind {
+                                Leaf(crate::object::shape::Shape, LeafCtorFastPath),
+                                Framed(*const CodeBlock, u32, crate::object::shape::Shape),
+                            }
+                            let fast_ctor: Option<FastCtorKind> = {
                                 let ctor_val =
                                     unsafe { self.vm.stack.stack.get_unchecked(base + 1) };
                                 ctor_val.as_object_borrowed().and_then(|ctor_obj| {
@@ -6658,79 +7048,223 @@ impl Context {
                                     {
                                         return None;
                                     }
-                                    let shape = function.cached_instance_shape_for(&ctor_obj)?;
+                                    if function.code.leaf_ctor.count > 0 {
+                                        if let Some(leaf_shape) =
+                                            function.cached_leaf_ctor_shape_for(&ctor_obj, ic_epoch)
+                                        {
+                                            return Some(FastCtorKind::Leaf(
+                                                leaf_shape,
+                                                function.code.leaf_ctor,
+                                            ));
+                                        }
+                                    }
+                                    if let Some(shape) =
+                                        function.cached_instance_shape_for_at_epoch(
+                                            &ctor_obj,
+                                            ic_epoch,
+                                        )
+                                    {
+                                        let cb_ptr: *const CodeBlock = &*function.code;
+                                        return Some(FastCtorKind::Framed(
+                                            cb_ptr,
+                                            function.code.register_count,
+                                            shape,
+                                        ));
+                                    }
+                                    let (initial_shape, leaf_shape, _) = function
+                                        .refresh_cached_instance_shape(
+                                            &ctor_obj,
+                                            self.root_shape(),
+                                        )?;
+                                    ic_epoch = boa_gc::collection_epoch();
+                                    if let Some(ls) = leaf_shape {
+                                        return Some(FastCtorKind::Leaf(
+                                            ls,
+                                            function.code.leaf_ctor,
+                                        ));
+                                    }
                                     let cb_ptr: *const CodeBlock = &*function.code;
-                                    Some((cb_ptr, function.code.register_count, shape))
+                                    Some(FastCtorKind::Framed(
+                                        cb_ptr,
+                                        function.code.register_count,
+                                        initial_shape,
+                                    ))
                                 })
                             };
 
-                            if let Some((callee_cb, reg_count, shape)) = fast_ctor {
-                                let depth = (self.vm.frames.len() - 1)
-                                    + fast_frames.len()
-                                    + usize::from(cur_is_fast)
-                                    + self.vm.host_call_depth;
-                                if depth < self.vm.runtime_limits.recursion_limit()
-                                    && stack_len + reg_count as usize
-                                        <= self.vm.runtime_limits.stack_size_limit()
-                                    && (!cur_is_fast || !fast_frames.is_full())
-                                {
-                                    let callee_ret_dst =
-                                        peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
-                                    let this_obj = JsObject::from_shape_and_data(
-                                        shape,
+                            match fast_ctor {
+                                Some(FastCtorKind::Leaf(leaf_shape, leaf_ctor)) => {
+                                    let n = leaf_ctor.count as usize;
+                                    let stack_ptr = self.vm.stack.stack.as_mut_ptr();
+                                    let eval_arg = |i: usize| -> JsValue {
+                                        match leaf_ctor.args[i] {
+                                            LeafCtorArg::Undefined => JsValue::undefined(),
+                                            LeafCtorArg::Null => JsValue::null(),
+                                            LeafCtorArg::Bool(b) => JsValue::new(b),
+                                            LeafCtorArg::I8(x) => JsValue::new(i32::from(x)),
+                                            LeafCtorArg::Param(p) => {
+                                                let pi = p as usize;
+                                                if pi < call_args {
+                                                    if (leaf_ctor.take_mask & (1 << i)) != 0 {
+                                                        unsafe {
+                                                            std::ptr::replace(
+                                                                stack_ptr.add(base + 2 + pi),
+                                                                JsValue::undefined(),
+                                                            )
+                                                        }
+                                                    } else {
+                                                        unsafe {
+                                                            (&*stack_ptr.add(base + 2 + pi)).clone()
+                                                        }
+                                                    }
+                                                } else {
+                                                    JsValue::undefined()
+                                                }
+                                            }
+                                        }
+                                    };
+                                    let storage = if n <= crate::object::INLINE_STORAGE_CAPACITY {
+                                        let mut slots = [const { JsValue::undefined() };
+                                            crate::object::INLINE_STORAGE_CAPACITY];
+                                        for (i, slot) in slots.iter_mut().take(n).enumerate() {
+                                            *slot = eval_arg(i);
+                                        }
+                                        crate::object::ObjectStorage::from_inline(n as u8, slots)
+                                    } else {
+                                        let mut vec = Vec::with_capacity(n);
+                                        for i in 0..n {
+                                            vec.push(eval_arg(i));
+                                        }
+                                        crate::object::ObjectStorage::Heap(vec)
+                                    };
+                                    let this_obj: JsValue = JsObject::from_shape_storage_and_data(
+                                        leaf_shape,
+                                        storage,
                                         crate::builtins::OrdinaryObject,
                                     )
-                                    .upcast();
+                                    .upcast()
+                                    .into();
                                     ic_epoch = boa_gc::collection_epoch();
-                                    unsafe {
-                                        *self.vm.stack.stack.get_unchecked_mut(base) =
-                                            this_obj.into();
-                                    }
-                                    if cur_is_fast {
+                                    let rd = peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                    if rd < RET_DISCARD {
                                         unsafe {
-                                            fast_frames.push_unchecked(FastFrame {
-                                                fp: fp as u32,
-                                                rp: rp as u32,
-                                                arg_count: arg_count as u32,
-                                                pc: next_pc as u32,
-                                                ret_dst,
-                                                loop_iteration_count: loop_iter,
-                                                code_block: code_block_ptr,
-                                                flags,
-                                            });
+                                            write_reg_cold(
+                                                self.vm
+                                                    .stack
+                                                    .stack
+                                                    .as_mut_ptr()
+                                                    .add(rp + rd as usize),
+                                                this_obj,
+                                            );
+                                            fast_truncate_stack(&mut self.vm.stack.stack, base);
                                         }
+                                        pc = next_pc + 5;
+                                    } else if rd == RET_DISCARD {
+                                        unsafe {
+                                            fast_truncate_stack(&mut self.vm.stack.stack, base);
+                                        }
+                                        pc = next_pc + 1;
                                     } else {
-                                        let caller =
-                                            unsafe { self.vm.frames.last_mut().unwrap_unchecked() };
-                                        caller.pc = next_pc as u32;
-                                        caller.loop_iteration_count = loop_iter;
-                                        cur_is_fast = true;
+                                        unsafe {
+                                            write_reg_cold(
+                                                self.vm.stack.stack.as_mut_ptr().add(base),
+                                                this_obj,
+                                            );
+                                            fast_truncate_stack(&mut self.vm.stack.stack, base + 1);
+                                        }
+                                        pc = next_pc;
                                     }
-                                    unsafe {
-                                        write_reg_cold(
-                                            &raw mut self.vm.return_value,
-                                            JsValue::undefined(),
-                                        );
-                                    }
-                                    let new_rp = stack_len;
-                                    fast_push_undefineds(
-                                        &mut self.vm.stack.stack,
-                                        reg_count as usize,
-                                    );
-                                    fp = base;
-                                    rp = new_rp;
-                                    arg_count = call_args;
-                                    pc = 0;
-                                    ret_dst = callee_ret_dst;
-                                    loop_iter = 0;
-                                    flags = CallFrameFlags::CONSTRUCT
-                                        | CallFrameFlags::THIS_VALUE_CACHED;
-                                    code_block_ptr = callee_cb;
-                                    let bytes = unsafe { &(*callee_cb).bytecode.bytes };
-                                    bytes_ptr = bytes.as_ptr();
-                                    bytes_len = bytes.len();
                                     continue;
                                 }
+                                Some(FastCtorKind::Framed(callee_cb, reg_count, shape)) => {
+                                    let depth = (self.vm.frames.len() - 1)
+                                        + fast_frames.len()
+                                        + usize::from(cur_is_fast)
+                                        + self.vm.host_call_depth;
+                                    if depth < self.vm.runtime_limits.recursion_limit()
+                                        && stack_len + reg_count as usize
+                                            <= self.vm.runtime_limits.stack_size_limit()
+                                        && (!cur_is_fast || !fast_frames.is_full())
+                                    {
+                                        let callee_ret_dst =
+                                            peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                        let this_obj = JsObject::from_shape_and_data(
+                                            shape,
+                                            crate::builtins::OrdinaryObject,
+                                        )
+                                        .upcast();
+                                        ic_epoch = boa_gc::collection_epoch();
+                                        unsafe {
+                                            *self.vm.stack.stack.get_unchecked_mut(base) =
+                                                this_obj.into();
+                                        }
+                                        if cur_is_fast {
+                                            unsafe {
+                                                fast_frames.push_unchecked(FastFrame {
+                                                    fp: fp as u32,
+                                                    rp: rp as u32,
+                                                    arg_count: arg_count as u32,
+                                                    pc: next_pc as u32,
+                                                    ret_dst,
+                                                    loop_iteration_count: loop_iter,
+                                                    code_block: code_block_ptr,
+                                                    flags,
+                                                });
+                                            }
+                                        } else {
+                                            let caller = unsafe {
+                                                self.vm.frames.last_mut().unwrap_unchecked()
+                                            };
+                                            caller.pc = next_pc as u32;
+                                            caller.loop_iteration_count = loop_iter;
+                                            cur_is_fast = true;
+                                        }
+                                        unsafe {
+                                            write_reg_cold(
+                                                &raw mut self.vm.return_value,
+                                                JsValue::undefined(),
+                                            );
+                                        }
+                                        let new_rp = stack_len;
+                                        fast_push_undefineds(
+                                            &mut self.vm.stack.stack,
+                                            reg_count as usize,
+                                        );
+                                        let cb = unsafe { &*callee_cb };
+                                        let param_count = cb.simple_param_count as usize;
+                                        let entry_pc = if param_count > 0 {
+                                            let n = call_args.min(param_count);
+                                            let stack_ptr = self.vm.stack.stack.as_mut_ptr();
+                                            for i in 0..n {
+                                                let r = cb.simple_param_regs[i] as usize;
+                                                unsafe {
+                                                    let arg = std::mem::replace(
+                                                        &mut *stack_ptr.add(base + 2 + i),
+                                                        JsValue::undefined(),
+                                                    );
+                                                    std::ptr::write(stack_ptr.add(new_rp + r), arg);
+                                                }
+                                            }
+                                            param_count * 9
+                                        } else {
+                                            0
+                                        };
+                                        fp = base;
+                                        rp = new_rp;
+                                        arg_count = call_args;
+                                        pc = entry_pc;
+                                        ret_dst = callee_ret_dst;
+                                        loop_iter = 0;
+                                        flags = CallFrameFlags::CONSTRUCT
+                                            | CallFrameFlags::THIS_VALUE_CACHED;
+                                        code_block_ptr = callee_cb;
+                                        let bytes = &cb.bytecode.bytes;
+                                        bytes_ptr = bytes.as_ptr();
+                                        bytes_len = bytes.len();
+                                        continue;
+                                    }
+                                }
+                                None => {}
                             }
                         }
                         Opcode::CheckReturn => {
@@ -7102,8 +7636,12 @@ impl Context {
                                 code_block: code_block_ptr,
                                 flags,
                             },
+                            &mut fast_locators,
                         );
                     } else {
+                        if !fast_locators.is_empty() {
+                            flush_fast_locators(&mut self.vm, &mut fast_locators);
+                        }
                         let frame = unsafe { self.vm.frames.last_mut().unwrap_unchecked() };
                         frame.pc = pc as u32;
                         frame.loop_iteration_count = loop_iter;

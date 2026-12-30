@@ -55,10 +55,270 @@ pub const PROTOTYPE: JsString = js_string!("prototype");
 /// A `None` values means that the prototype is the `null` value.
 pub type JsPrototype = Option<JsObject>;
 
-/// The internal storage of an object's property values.
+/// Maximum number of property value slots stored inline in [`ObjectStorage`]
+/// without a separate heap allocation.
+pub(crate) const INLINE_STORAGE_CAPACITY: usize = 3;
+
+/// The internal storage of an object's named property values.
+///
+/// Up to 3 slots are stored inline (matching `Vec<JsValue>`'s 24-byte payload
+/// plus an enum tag/len in 32 bytes total, keeping `GcBox<VTableObject<OrdinaryObject>>`
+/// in the 112-byte slab class with zero secondary heap allocation for small objects,
+/// arrays, and closures). Objects with 4 or more properties spill to a heap `Vec`.
 ///
 /// The [`shape::Shape`] contains the property names and attributes.
-pub(crate) type ObjectStorage = Vec<JsValue>;
+#[derive(Debug, Finalize)]
+pub(crate) enum ObjectStorage {
+    Inline {
+        len: u8,
+        slots: [JsValue; INLINE_STORAGE_CAPACITY],
+    },
+    Heap(Vec<JsValue>),
+}
+
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+const _: () = assert!(size_of::<ObjectStorage>() == 32);
+
+// SAFETY: Every live `JsValue` in `Inline` (`slots[..len]`) or `Heap` is traced.
+unsafe impl Trace for ObjectStorage {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len > 0,
+            Self::Heap(vec) => !vec.is_empty(),
+        }
+    }
+
+    boa_gc::custom_trace!(this, mark, {
+        match this {
+            Self::Inline { len, slots } => {
+                for slot in &slots[..usize::from(*len)] {
+                    mark(slot);
+                }
+            }
+            Self::Heap(vec) => mark(vec),
+        }
+    });
+}
+
+impl Default for ObjectStorage {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ObjectStorage {
+    /// Creates an empty inline [`ObjectStorage`].
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            slots: [const { JsValue::undefined() }; INLINE_STORAGE_CAPACITY],
+        }
+    }
+
+    /// Creates an inline [`ObjectStorage`] with `len <= INLINE_STORAGE_CAPACITY` slots.
+    #[inline]
+    pub(crate) const fn from_inline(len: u8, slots: [JsValue; INLINE_STORAGE_CAPACITY]) -> Self {
+        debug_assert!(len as usize <= INLINE_STORAGE_CAPACITY);
+        Self::Inline { len, slots }
+    }
+
+    /// Appends a property value, spilling to a heap `Vec` only when exceeding inline capacity.
+    #[inline]
+    pub(crate) fn push(&mut self, value: JsValue) {
+        match self {
+            Self::Inline { len, slots } => {
+                let idx = usize::from(*len);
+                if idx < INLINE_STORAGE_CAPACITY {
+                    slots[idx] = value;
+                    *len += 1;
+                } else {
+                    self.spill_and_push(value);
+                }
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_and_push(&mut self, value: JsValue) {
+        let Self::Inline { len, slots } = self else {
+            unreachable!("spill_and_push only called on Inline");
+        };
+        let mut vec = Vec::with_capacity(INLINE_STORAGE_CAPACITY + 5);
+        for slot in &mut slots[..usize::from(*len)] {
+            vec.push(std::mem::replace(slot, JsValue::undefined()));
+        }
+        vec.push(value);
+        *self = Self::Heap(vec);
+    }
+
+    /// Inserts a property value at `index`, shifting subsequent slots right.
+    pub(crate) fn insert(&mut self, index: usize, value: JsValue) {
+        match self {
+            Self::Inline { len, slots } => {
+                let cur_len = usize::from(*len);
+                assert!(index <= cur_len);
+                if cur_len < INLINE_STORAGE_CAPACITY {
+                    let mut i = cur_len;
+                    while i > index {
+                        slots[i] = std::mem::replace(&mut slots[i - 1], JsValue::undefined());
+                        i -= 1;
+                    }
+                    slots[index] = value;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(INLINE_STORAGE_CAPACITY + 5);
+                    for slot in &mut slots[..cur_len] {
+                        vec.push(std::mem::replace(slot, JsValue::undefined()));
+                    }
+                    vec.insert(index, value);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.insert(index, value),
+        }
+    }
+
+    /// Reserves capacity for at least `additional` more property values.
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Inline { len, slots } => {
+                let cur_len = usize::from(*len);
+                if cur_len.saturating_add(additional) > INLINE_STORAGE_CAPACITY {
+                    let mut vec = Vec::with_capacity(cur_len.saturating_add(additional));
+                    for slot in &mut slots[..cur_len] {
+                        vec.push(std::mem::replace(slot, JsValue::undefined()));
+                    }
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.reserve(additional),
+        }
+    }
+
+    /// Removes and returns the property value at `index`, shifting subsequent slots left.
+    pub(crate) fn remove(&mut self, index: usize) -> JsValue {
+        match self {
+            Self::Inline { len, slots } => {
+                let cur_len = usize::from(*len);
+                assert!(index < cur_len);
+                let removed = std::mem::replace(&mut slots[index], JsValue::undefined());
+                let mut i = index;
+                while i + 1 < cur_len {
+                    slots[i] = std::mem::replace(&mut slots[i + 1], JsValue::undefined());
+                    i += 1;
+                }
+                *len -= 1;
+                removed
+            }
+            Self::Heap(vec) => vec.remove(index),
+        }
+    }
+}
+
+impl std::ops::Deref for ObjectStorage {
+    type Target = [JsValue];
+
+    #[inline(always)]
+    fn deref(&self) -> &[JsValue] {
+        match self {
+            Self::Inline { len, slots } => {
+                // SAFETY: `len <= INLINE_STORAGE_CAPACITY`.
+                unsafe { slots.get_unchecked(..usize::from(*len)) }
+            }
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for ObjectStorage {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [JsValue] {
+        match self {
+            Self::Inline { len, slots } => {
+                // SAFETY: `len <= INLINE_STORAGE_CAPACITY`.
+                unsafe { slots.get_unchecked_mut(..usize::from(*len)) }
+            }
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
+impl From<Vec<JsValue>> for ObjectStorage {
+    #[inline]
+    fn from(mut vec: Vec<JsValue>) -> Self {
+        if vec.len() <= INLINE_STORAGE_CAPACITY {
+            let len = vec.len() as u8;
+            let mut slots = [const { JsValue::undefined() }; INLINE_STORAGE_CAPACITY];
+            for (dst, src) in slots.iter_mut().zip(vec.drain(..)) {
+                *dst = src;
+            }
+            Self::Inline { len, slots }
+        } else {
+            Self::Heap(vec)
+        }
+    }
+}
+
+impl From<[JsValue; 0]> for ObjectStorage {
+    #[inline]
+    fn from(_: [JsValue; 0]) -> Self {
+        Self::new()
+    }
+}
+
+impl From<[JsValue; 1]> for ObjectStorage {
+    #[inline]
+    fn from([v0]: [JsValue; 1]) -> Self {
+        Self::Inline {
+            len: 1,
+            slots: [v0, JsValue::undefined(), JsValue::undefined()],
+        }
+    }
+}
+
+impl From<[JsValue; 2]> for ObjectStorage {
+    #[inline]
+    fn from([v0, v1]: [JsValue; 2]) -> Self {
+        Self::Inline {
+            len: 2,
+            slots: [v0, v1, JsValue::undefined()],
+        }
+    }
+}
+
+impl From<[JsValue; 3]> for ObjectStorage {
+    #[inline]
+    fn from(slots: [JsValue; 3]) -> Self {
+        Self::Inline { len: 3, slots }
+    }
+}
 
 /// This trait allows Rust types to be passed around as objects.
 ///

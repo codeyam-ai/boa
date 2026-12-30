@@ -3401,7 +3401,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             false,
         );
 
-        let (simple_param_count, simple_param_regs, leaf_fast_path, int_expr) = {
+        let (simple_param_count, simple_param_regs, leaf_fast_path, int_expr, leaf_ctor) = {
             use crate::vm::{
                 LeafFastPath,
                 opcode::{InstructionIterator, Opcode},
@@ -3799,7 +3799,128 @@ impl<'ctx> ByteCompiler<'ctx> {
                 None
             };
 
-            (param_count, param_regs, leaf, int_expr)
+            let leaf_ctor = if self.handlers.is_empty()
+                && self.this_mode != ThisMode::Lexical
+                && !self.emitted_mapped_arguments_object_opcode
+                && !self.params.has_rest_parameter()
+                && !self.params.has_expressions()
+                && !self.code_block_flags.intersects(
+                    CodeBlockFlags::SLOW_CALL_MASK
+                        | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
+                        | CodeBlockFlags::IS_GENERATOR
+                        | CodeBlockFlags::IS_ASYNC,
+                ) {
+                use crate::vm::{LeafCtorArg, LeafCtorFastPath};
+                let mut ctor = LeafCtorFastPath::default();
+                let mut seen_names: [Option<&JsString>; 4] = [None; 4];
+                let mut c = entry_pc;
+                let mut pending_const: Option<(u32, LeafCtorArg)> = None;
+                let mut valid = true;
+                while c < bytes.len() {
+                    let op = bytes[c];
+                    if op == Opcode::CheckReturn as u8 {
+                        break;
+                    }
+                    if op == Opcode::SetThisPropertyByName as u8 && c + 9 <= bytes.len() {
+                        let count = ctor.count as usize;
+                        if count >= 4 {
+                            valid = false;
+                            break;
+                        }
+                        let val_reg = read_u32_at(c + 1);
+                        let ic_idx = read_u32_at(c + 5);
+                        let arg = if let Some((cr, ca)) = pending_const.take() {
+                            if cr != val_reg {
+                                valid = false;
+                                break;
+                            }
+                            ca
+                        } else if let Some(p) =
+                            (0..param_count as usize).find(|&p| u32::from(param_regs[p]) == val_reg)
+                        {
+                            LeafCtorArg::Param(p as u8)
+                        } else {
+                            valid = false;
+                            break;
+                        };
+                        let Some(ic_entry) = ic.get(ic_idx as usize) else {
+                            valid = false;
+                            break;
+                        };
+                        let key = crate::property::PropertyKey::from(ic_entry.name.clone());
+                        if matches!(key, crate::property::PropertyKey::Index(_))
+                            || seen_names[..count]
+                                .iter()
+                                .any(|s| *s == Some(&ic_entry.name))
+                        {
+                            valid = false;
+                            break;
+                        }
+                        seen_names[count] = Some(&ic_entry.name);
+                        ctor.ic_indices[count] = ic_idx;
+                        ctor.args[count] = arg;
+                        ctor.count += 1;
+                        c += 9;
+                        continue;
+                    }
+                    if pending_const.is_some() {
+                        valid = false;
+                        break;
+                    }
+                    let (const_dst, const_arg, step) =
+                        if op == Opcode::StoreNull as u8 && c + 5 <= bytes.len() {
+                            (read_u32_at(c + 1), LeafCtorArg::Null, 5)
+                        } else if op == Opcode::StoreTrue as u8 && c + 5 <= bytes.len() {
+                            (read_u32_at(c + 1), LeafCtorArg::Bool(true), 5)
+                        } else if op == Opcode::StoreFalse as u8 && c + 5 <= bytes.len() {
+                            (read_u32_at(c + 1), LeafCtorArg::Bool(false), 5)
+                        } else if op == Opcode::StoreUndefined as u8 && c + 5 <= bytes.len() {
+                            (read_u32_at(c + 1), LeafCtorArg::Undefined, 5)
+                        } else if op == Opcode::StoreZero as u8 && c + 5 <= bytes.len() {
+                            (read_u32_at(c + 1), LeafCtorArg::I8(0), 5)
+                        } else if op == Opcode::StoreOne as u8 && c + 5 <= bytes.len() {
+                            (read_u32_at(c + 1), LeafCtorArg::I8(1), 5)
+                        } else if op == Opcode::StoreInt8 as u8 && c + 6 <= bytes.len() {
+                            (read_u32_at(c + 1), LeafCtorArg::I8(bytes[c + 5] as i8), 6)
+                        } else {
+                            valid = false;
+                            break;
+                        };
+                    if (0..param_count as usize).any(|p| u32::from(param_regs[p]) == const_dst) {
+                        valid = false;
+                        break;
+                    }
+                    pending_const = Some((const_dst, const_arg));
+                    c += step;
+                }
+                if valid
+                    && ctor.count > 0
+                    && pending_const.is_none()
+                    && c + 2 == bytes.len()
+                    && bytes[c] == Opcode::CheckReturn as u8
+                    && bytes[c + 1] == Opcode::Return as u8
+                {
+                    let n = ctor.count as usize;
+                    let mut take_mask = 0u8;
+                    for i in 0..n {
+                        if let LeafCtorArg::Param(p) = ctor.args[i] {
+                            let reused_later = (i + 1..n)
+                                .any(|j| matches!(ctor.args[j], LeafCtorArg::Param(q) if q == p));
+                            if !reused_later {
+                                take_mask |= 1 << i;
+                            }
+                        }
+                    }
+                    ctor.take_mask = take_mask;
+                    ctor
+                } else {
+                    LeafCtorFastPath::default()
+                }
+            } else {
+                crate::vm::LeafCtorFastPath::default()
+            };
+
+            (param_count, param_regs, leaf, int_expr, leaf_ctor)
         };
 
         liveness::rewrite_last_use_moves(
@@ -3816,6 +3937,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             simple_param_regs,
             leaf_fast_path,
             int_expr,
+            leaf_ctor,
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
             mapped_arguments_binding_indices,

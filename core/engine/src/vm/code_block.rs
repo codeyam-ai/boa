@@ -78,6 +78,37 @@ impl CodeBlockFlags {
     }
 }
 
+/// Value source for one property slot in [`LeafCtorFastPath`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LeafCtorArg {
+    /// Stores `undefined`.
+    #[default]
+    Undefined,
+    /// Stores argument `index` (or `undefined` if fewer arguments were passed).
+    Param(u8),
+    /// Stores `null`.
+    Null,
+    /// Stores a boolean literal.
+    Bool(bool),
+    /// Stores a small integer literal.
+    I8(i8),
+}
+
+/// Precomputed zero-frame fast path for simple property-initializing constructors
+/// of the form `function C(a, b) { this.x = a; this.y = b; }` (1..=4 own data properties).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LeafCtorFastPath {
+    /// Number of initialized properties (`0` disables the fast path; `1..=4` enables it).
+    pub(crate) count: u8,
+    /// Bit `i` is set when `args[i]` is a `Param(p)` that is not read by any later slot,
+    /// allowing the VM to move the argument out of the call stack without ref-count traffic.
+    pub(crate) take_mask: u8,
+    /// Inline-cache indices on this [`CodeBlock`] whose names give each property key in order.
+    pub(crate) ic_indices: [u32; 4],
+    /// Value sources for each initialized property slot.
+    pub(crate) args: [LeafCtorArg; 4],
+}
+
 /// Precomputed zero-frame fast path for trivial leaf JS functions/methods.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LeafFastPath {
@@ -247,6 +278,10 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) int_expr: Option<Box<super::int_expr::IntExprProgram>>,
 
+    /// Optional zero-frame simple property-initializing constructor pattern recognized at compile time.
+    #[unsafe_ignore_trace]
+    pub(crate) leaf_ctor: LeafCtorFastPath,
+
     /// `[[ThisMode]]`
     pub(crate) this_mode: ThisMode,
 
@@ -332,6 +367,7 @@ impl CodeBlock {
             simple_param_regs: [0; 8],
             leaf_fast_path: LeafFastPath::None,
             int_expr: None,
+            leaf_ctor: LeafCtorFastPath::default(),
             this_mode: ThisMode::Global,
             mapped_arguments_binding_indices: ThinVec::new(),
             parameter_length: 0,
@@ -1566,19 +1602,19 @@ pub(crate) fn create_function_object_fast_with_env(
             context.intrinsics().templates().generator_function()
         };
 
-        template.create(function, vec![length, name, prototype.into()])
+        template.create(function, [length, name, prototype.into()])
     } else if is_async {
         context
             .intrinsics()
             .templates()
             .async_function()
-            .create(function, vec![length, name])
+            .create(function, [length, name])
     } else if !has_prototype_property {
         context
             .intrinsics()
             .templates()
             .function()
-            .create(function, vec![length, name])
+            .create(function, [length, name])
     } else if is_class_constructor {
         // Class constructors keep eager `CONSTRUCTOR_METHODS` so `cached_instance_shape`
         // takes the ordinary `__get__` fast path.
@@ -1586,13 +1622,13 @@ pub(crate) fn create_function_object_fast_with_env(
             .intrinsics()
             .templates()
             .function_prototype()
-            .create(OrdinaryObject, vec![JsValue::undefined()]);
+            .create(OrdinaryObject, [JsValue::undefined()]);
 
         let constructor = context
             .intrinsics()
             .templates()
             .function_with_prototype()
-            .create(function, vec![length, name, prototype.clone().into()]);
+            .create(function, [length, name, prototype.clone().into()]);
 
         prototype.borrow_mut().properties_mut().storage[0] = constructor.clone().into();
 
@@ -1606,6 +1642,6 @@ pub(crate) fn create_function_object_fast_with_env(
             .intrinsics()
             .templates()
             .function()
-            .create(function, vec![length, name])
+            .create(function, [length, name])
     }
 }

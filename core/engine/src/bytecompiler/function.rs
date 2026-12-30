@@ -249,6 +249,7 @@ impl FunctionCompiler {
             simple_param_regs: [0; 8],
             leaf_fast_path: crate::vm::LeafFastPath::None,
             int_expr: None,
+            leaf_ctor: crate::vm::LeafCtorFastPath::default(),
             this_mode,
             mapped_arguments_binding_indices: ThinVec::new(),
             bytecode: crate::vm::opcode::Bytecode::default(),

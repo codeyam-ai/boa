@@ -994,11 +994,21 @@ impl Allocator {
         let young_pressure = gc.runtime.young_bytes.saturating_add(young_ext);
         let ext_live = st.external_bytes.get();
         let total_live = gc.runtime.bytes_allocated.saturating_add(ext_live);
+        let old_live = gc
+            .runtime
+            .bytes_allocated
+            .saturating_sub(gc.runtime.young_bytes)
+            .saturating_add(ext_live);
         let noted_ext = st.noted_external_since_major.get();
 
+        // Avoid minor-GC thrashing when old-gen live bytes sit just below the major
+        // threshold: wait until either old-gen/external bytes exceed the major threshold
+        // on their own, the nursery fills to `nursery_threshold`, or total live bytes
+        // exceed the major threshold with at least `MIN_NURSERY_THRESHOLD` in the nursery.
         if young_pressure > gc.config.nursery_threshold
-            || total_live > gc.config.threshold
+            || old_live > gc.config.threshold
             || noted_ext > gc.config.threshold
+            || (total_live > gc.config.threshold && young_pressure >= MIN_NURSERY_THRESHOLD)
         {
             Collector::collect_minor(st, gc);
 

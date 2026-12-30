@@ -219,12 +219,14 @@ pub struct OrdinaryFunction {
     has_lazy_prototype: std::cell::Cell<bool>,
 }
 
-/// Cached initial instance shape for an [`OrdinaryFunction`] constructor.
+/// Cached initial (and optional leaf-constructor final) instance shape for an
+/// [`OrdinaryFunction`] constructor, plus `instanceof` metadata.
 ///
 /// Sound against mutations to `ctor.prototype` (checked via `ctor_shape_addr`,
-/// `proto_slot_index`, and `proto_obj_addr`) and against GC address reuse (checked via
-/// `epoch == boa_gc::collection_epoch()` plus `instance_shape.upgrade()` holding the
-/// prototype object alive).
+/// `proto_slot_index`, and `proto_obj_addr`), against prototype-chain mutations
+/// (every prototype on the chain is marked `is_prototype = true` so mutations bump
+/// `collection_epoch()`), and against GC address reuse (checked via
+/// `epoch == boa_gc::collection_epoch()`).
 #[derive(Debug, Trace, Finalize)]
 struct CachedInstanceShape {
     #[unsafe_ignore_trace]
@@ -235,7 +237,14 @@ struct CachedInstanceShape {
     proto_slot_index: u32,
     #[unsafe_ignore_trace]
     proto_obj_addr: usize,
+    /// `true` when `ctor` has no own `@@hasInstance` property and its `[[Prototype]]` is
+    /// its realm's `%Function.prototype%` (whose `@@hasInstance` is non-writable & non-configurable).
+    #[unsafe_ignore_trace]
+    has_default_has_instance: bool,
     instance_shape: WeakShape,
+    /// Pre-transitioned final [`Shape`] for [`crate::vm::code_block::LeafCtorFastPath`]
+    /// when none of the initialized keys exist on the instance prototype chain.
+    leaf_ctor_shape: Option<Shape>,
 }
 
 #[inline]
@@ -420,12 +429,22 @@ impl OrdinaryFunction {
     /// when `new.target === ctor_obj`.
     #[inline]
     pub(crate) fn cached_instance_shape_for(&self, ctor_obj: &JsObject) -> Option<Shape> {
+        self.cached_instance_shape_for_at_epoch(ctor_obj, boa_gc::collection_epoch())
+    }
+
+    /// Validates and upgrades the cached initial instance [`Shape`] at a known `ic_epoch`.
+    #[inline]
+    pub(crate) fn cached_instance_shape_for_at_epoch(
+        &self,
+        ctor_obj: &JsObject,
+        ic_epoch: u64,
+    ) -> Option<Shape> {
         if self.has_lazy_prototype.get() {
             return None;
         }
         let guard = self.cached_instance_shape.borrow();
         let entry = guard.as_ref()?;
-        if entry.epoch != boa_gc::collection_epoch() {
+        if entry.epoch != ic_epoch {
             return None;
         }
         let ctor_borrowed = ctor_obj.borrow();
@@ -441,6 +460,208 @@ impl OrdinaryFunction {
             return None;
         }
         entry.instance_shape.upgrade()
+    }
+
+    /// Validates and returns the cached final [`Shape`] for a zero-frame leaf constructor
+    /// (`LeafCtorFastPath`) at `ic_epoch`.
+    #[inline]
+    pub(crate) fn cached_leaf_ctor_shape_for(
+        &self,
+        ctor_obj: &JsObject,
+        ic_epoch: u64,
+    ) -> Option<Shape> {
+        if self.has_lazy_prototype.get() || self.code.leaf_ctor.count == 0 {
+            return None;
+        }
+        let guard = self.cached_instance_shape.borrow();
+        let entry = guard.as_ref()?;
+        if entry.epoch != ic_epoch {
+            return None;
+        }
+        let leaf_shape = entry.leaf_ctor_shape.as_ref()?;
+        let ctor_borrowed = ctor_obj.borrow();
+        if ctor_borrowed.shape().to_addr_usize() != entry.ctor_shape_addr {
+            return None;
+        }
+        let proto_val = ctor_borrowed
+            .properties()
+            .storage
+            .get(entry.proto_slot_index as usize)?;
+        let proto_obj = proto_val.as_object_borrowed()?;
+        if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+            return None;
+        }
+        Some(leaf_shape.clone())
+    }
+
+    /// Validates and returns the cached `ctor.prototype` object pointer address for
+    /// fast `x instanceof ctor` when `ctor` uses the default `Function.prototype[@@hasInstance]`.
+    #[inline]
+    pub(crate) fn cached_has_instance_proto(
+        &self,
+        ctor_erased: &crate::object::Object<crate::object::ErasedObjectData>,
+        ic_epoch: u64,
+    ) -> Option<usize> {
+        if self.has_lazy_prototype.get() {
+            return None;
+        }
+        let guard = self.cached_instance_shape.borrow();
+        let entry = guard.as_ref()?;
+        if !entry.has_default_has_instance || entry.epoch != ic_epoch {
+            return None;
+        }
+        if ctor_erased.shape().to_addr_usize() != entry.ctor_shape_addr {
+            return None;
+        }
+        let proto_val = ctor_erased
+            .properties()
+            .storage
+            .get(entry.proto_slot_index as usize)?;
+        let proto_obj = proto_val.as_object_borrowed()?;
+        if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+            return None;
+        }
+        Some(entry.proto_obj_addr)
+    }
+
+    /// Returns `true` if `ctor_obj` uses ordinary property get semantics suitable for
+    /// caching `ctor.prototype` and `@@hasInstance`.
+    #[inline]
+    pub(crate) fn has_ordinary_ctor_get(ctor_obj: &JsObject) -> bool {
+        let ctor_get: fn(
+            &JsObject,
+            &PropertyKey,
+            JsValue,
+            &mut InternalMethodPropertyContext<'_>,
+        ) -> JsResult<JsValue> = constructor_get;
+        std::ptr::fn_addr_eq(ctor_obj.vtable().__get__, ORDINARY_INTERNAL_METHODS.__get__)
+            || std::ptr::fn_addr_eq(ctor_obj.vtable().__get__, ctor_get)
+    }
+
+    /// Recomputes and stores `cached_instance_shape` (initial shape, optional leaf-ctor
+    /// final shape, and `instanceof` metadata) from `ctor_obj`'s current own `"prototype"`
+    /// data property without executing JS.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refresh_cached_instance_shape(
+        &self,
+        ctor_obj: &JsObject,
+        root_shape: &crate::object::shape::RootShape,
+    ) -> Option<(Shape, Option<Shape>, Option<usize>)> {
+        if self.has_lazy_prototype.get() || !Self::has_ordinary_ctor_get(ctor_obj) {
+            return None;
+        }
+        let (ctor_shape_addr, proto_slot_index, proto_obj, has_default_has_instance) = {
+            let borrowed = ctor_obj.borrow();
+            let shape = borrowed.shape();
+            if shape.is_unique() {
+                return None;
+            }
+            let proto_slot = shape.lookup(&PropertyKey::from(PROTOTYPE))?;
+            if proto_slot.attributes.is_accessor_descriptor() {
+                return None;
+            }
+            let proto_obj = borrowed.properties().storage[proto_slot.index as usize]
+                .as_object_borrowed()?
+                .clone();
+            let fn_proto = self
+                .realm
+                .intrinsics()
+                .constructors()
+                .function()
+                .prototype();
+            let default_has_instance = shape
+                .lookup(&PropertyKey::Symbol(JsSymbol::has_instance()))
+                .is_none()
+                && shape
+                    .prototype()
+                    .is_some_and(|p| JsObject::equals(&p, &fn_proto));
+            (
+                shape.to_addr_usize(),
+                proto_slot.index,
+                proto_obj,
+                default_has_instance,
+            )
+        };
+        let proto_obj_addr = std::ptr::from_ref(&**proto_obj.inner()) as usize;
+        let initial_shape: Shape = root_shape
+            .shape()
+            .change_prototype_transition(Some(proto_obj.clone()))
+            .into();
+        let leaf_ctor_shape = self.build_leaf_ctor_shape(&initial_shape, &proto_obj);
+        let weak_shape = WeakShape::from(&initial_shape);
+        *self.cached_instance_shape.borrow_mut() = Some(CachedInstanceShape {
+            epoch: boa_gc::collection_epoch(),
+            ctor_shape_addr,
+            proto_slot_index,
+            proto_obj_addr,
+            has_default_has_instance,
+            instance_shape: weak_shape,
+            leaf_ctor_shape: leaf_ctor_shape.clone(),
+        });
+        Some((
+            initial_shape,
+            leaf_ctor_shape,
+            has_default_has_instance.then_some(proto_obj_addr),
+        ))
+    }
+
+    /// Computes the pre-transitioned final [`Shape`] for a `LeafCtorFastPath` constructor
+    /// after verifying none of its initialized keys exist anywhere on `proto_obj`'s
+    /// prototype chain and marking every prototype on the chain with `is_prototype = true`.
+    fn build_leaf_ctor_shape(&self, initial_shape: &Shape, proto_obj: &JsObject) -> Option<Shape> {
+        let count = self.code.leaf_ctor.count as usize;
+        if count == 0
+            || self.has_instance_elements()
+            || self.code.is_lazy()
+            || self.code.is_derived_constructor()
+            || !self.environments.is_empty()
+        {
+            return None;
+        }
+        let mut keys: arrayvec::ArrayVec<PropertyKey, 4> = arrayvec::ArrayVec::new();
+        for i in 0..count {
+            let ic_idx = self.code.leaf_ctor.ic_indices[i] as usize;
+            let key = PropertyKey::from(self.code.ic.get(ic_idx)?.name.clone());
+            if matches!(key, PropertyKey::Index(_)) {
+                return None;
+            }
+            keys.push(key);
+        }
+        let mut cur = Some(proto_obj.clone());
+        while let Some(p) = cur {
+            if !crate::vm::inline_cache::has_ordinary_proto_lookup(&p) {
+                return None;
+            }
+            let next = {
+                let borrowed = p.borrow();
+                borrowed.mark_as_prototype();
+                let s = borrowed.shape();
+                for k in &keys {
+                    if s.lookup(k).is_some() {
+                        return None;
+                    }
+                }
+                s.prototype()
+            };
+            cur = next;
+        }
+        let attrs = crate::object::shape::slot::SlotAttributes::WRITABLE
+            | crate::object::shape::slot::SlotAttributes::ENUMERABLE
+            | crate::object::shape::slot::SlotAttributes::CONFIGURABLE;
+        let mut final_shape = initial_shape.clone();
+        for key in keys {
+            final_shape = final_shape.insert_property_transition(
+                crate::object::shape::shared_shape::TransitionKey {
+                    property_key: key,
+                    attributes: attrs,
+                },
+            );
+            if final_shape.is_unique() {
+                return None;
+            }
+        }
+        Some(final_shape)
     }
 
     pub(crate) fn new(
@@ -1428,52 +1649,13 @@ pub(crate) fn function_construct(
         )
         .upcast();
 
-        let ctor_get: fn(
-            &JsObject,
-            &PropertyKey,
-            JsValue,
-            &mut InternalMethodPropertyContext<'_>,
-        ) -> JsResult<JsValue> = constructor_get;
-        if same_new_target
-            && (std::ptr::fn_addr_eq(
-                this_function_object.vtable().__get__,
-                ORDINARY_INTERNAL_METHODS.__get__,
-            ) || std::ptr::fn_addr_eq(this_function_object.vtable().__get__, ctor_get))
-        {
-            let cache_meta = {
-                let key = PropertyKey::from(PROTOTYPE);
-                let borrowed = this_function_object.borrow();
-                let shape = borrowed.shape();
-                if !shape.is_unique() {
-                    shape.lookup(&key).and_then(|slot| {
-                        if slot.attributes.is_accessor_descriptor() {
-                            return None;
-                        }
-                        let proto_obj = borrowed.properties().storage[slot.index as usize]
-                            .as_object_borrowed()?;
-                        Some((
-                            shape.to_addr_usize(),
-                            slot.index,
-                            std::ptr::from_ref(&**proto_obj.inner()) as usize,
-                        ))
-                    })
-                } else {
-                    None
-                }
-            };
-            if let Some((ctor_shape_addr, proto_slot_index, proto_obj_addr)) = cache_meta {
-                let weak_shape = WeakShape::from(this.borrow().shape());
-                if let Some(func) = this_function_object.downcast_ref::<OrdinaryFunction>()
-                    && !func.has_lazy_prototype.get()
-                {
-                    *func.cached_instance_shape.borrow_mut() = Some(CachedInstanceShape {
-                        epoch: boa_gc::collection_epoch(),
-                        ctor_shape_addr,
-                        proto_slot_index,
-                        proto_obj_addr,
-                        instance_shape: weak_shape,
-                    });
-                }
+        if same_new_target && OrdinaryFunction::has_ordinary_ctor_get(this_function_object) {
+            if let Some(func) = this_function_object.downcast_ref::<OrdinaryFunction>()
+                && !func.has_lazy_prototype.get()
+            {
+                drop(
+                    func.refresh_cached_instance_shape(this_function_object, context.root_shape()),
+                );
             }
         }
 

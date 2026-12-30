@@ -2,7 +2,6 @@ use boa_gc::{Finalize, Trace};
 use thin_vec::ThinVec;
 
 use crate::{
-    JsValue,
     object::{
         IndexedProperties, JsObject, NativeObject, Object, ObjectData, PropertyMap,
         shape::slot::SlotAttributes,
@@ -107,7 +106,11 @@ impl ObjectTemplate {
     /// Create an object from the [`ObjectTemplate`]
     ///
     /// The storage must match the properties provided.
-    pub(crate) fn create<T: NativeObject>(&self, data: T, storage: Vec<JsValue>) -> JsObject {
+    pub(crate) fn create<T: NativeObject>(
+        &self,
+        data: T,
+        storage: impl Into<crate::object::ObjectStorage>,
+    ) -> JsObject {
         let internal_methods = data.internal_methods();
 
         let mut object = Object {
@@ -118,7 +121,7 @@ impl ObjectTemplate {
             private_elements: ThinVec::new(),
         };
 
-        object.properties.storage = storage;
+        object.properties.storage = storage.into();
 
         JsObject::from_object_and_vtable(object, internal_methods)
     }
@@ -130,7 +133,7 @@ impl ObjectTemplate {
     pub(crate) fn create_with_indexed_properties<T: NativeObject>(
         &self,
         data: T,
-        storage: Vec<JsValue>,
+        storage: impl Into<crate::object::ObjectStorage>,
         indexed_properties: IndexedProperties,
     ) -> JsObject {
         let internal_methods = data.internal_methods();
@@ -142,7 +145,7 @@ impl ObjectTemplate {
             private_elements: ThinVec::new(),
         };
 
-        object.properties.storage = storage;
+        object.properties.storage = storage.into();
 
         JsObject::from_object_and_vtable(object, internal_methods)
     }

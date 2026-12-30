@@ -159,4 +159,42 @@ mod miri {
             assert_eq!(after.major_threshold, crate::MIN_MAJOR_THRESHOLD);
         });
     }
+
+    #[test]
+    fn no_minor_gc_thrashing_near_major_threshold() {
+        run_test(|| {
+            #[derive(Trace, Finalize)]
+            struct Payload {
+                #[unsafe_ignore_trace]
+                _buf: [u64; 16],
+            }
+
+            // Fill old generation close to MIN_MAJOR_THRESHOLD (~6 MiB) and promote it.
+            let mut old_keep = Vec::new();
+            let target_old = crate::MIN_MAJOR_THRESHOLD - 1_500_000;
+            while crate::stats().bytes_allocated < target_old {
+                old_keep.push(Gc::new(Payload { _buf: [1; 16] }));
+            }
+            force_collect();
+
+            let before = crate::stats();
+            // Churn ~6 MiB of short-lived young allocations. Without the thrashing guard,
+            // minor GC would fire on every tiny increment above major_threshold (dozens of times).
+            let obj_size = size_of::<Payload>() + 32;
+            let churn_count = (6 * 1_048_576) / obj_size;
+            for _ in 0..churn_count {
+                let tmp = Gc::new(Payload { _buf: [2; 16] });
+                std::hint::black_box(&tmp);
+            }
+            let after = crate::stats();
+            let minors = after.minor_collections - before.minor_collections;
+            assert!(
+                minors <= 6,
+                "expected at most 6 minor collections for 6 MiB churn near major threshold, got {minors} ({after:?})"
+            );
+
+            drop(old_keep);
+            force_collect();
+        });
+    }
 }
