@@ -785,11 +785,11 @@ fn cheaper_js_calls_edge_cases() {
         // 5. Stack traces & Error.stack preserve ALL frames across tail-return chains + try/finally.
         TestAction::run(indoc! {r#"
             function ChainNode(next) { this.next = next; }
-            ChainNode.prototype.step5 = function () { throw new Error("boom"); };
-            ChainNode.prototype.step4 = function () { return this.next.step5(); };
-            ChainNode.prototype.step3 = function () { return this.next.step4(); };
-            ChainNode.prototype.step2 = function () { return this.next.step3(); };
-            ChainNode.prototype.step1 = function () { return this.next.step2(); };
+            ChainNode.prototype.step5 = function step5() { throw new Error("boom"); };
+            ChainNode.prototype.step4 = function step4() { return this.next.step5(); };
+            ChainNode.prototype.step3 = function step3() { return this.next.step4(); };
+            ChainNode.prototype.step2 = function step2() { return this.next.step3(); };
+            ChainNode.prototype.step1 = function step1() { return this.next.step2(); };
             var n5 = new ChainNode(null);
             var n4 = new ChainNode(n5);
             var n3 = new ChainNode(n4);
