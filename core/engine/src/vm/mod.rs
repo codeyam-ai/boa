@@ -1662,7 +1662,7 @@ impl Context {
                             let src = read_u32!(bytes_ptr, pc + 5) as usize;
                             let stack = &mut self.vm.stack.stack;
                             let val = unsafe { stack.get_unchecked(rp + src).clone() };
-                            unsafe { write_reg_cold(stack.as_mut_ptr().add(rp + dst), val) };
+                            unsafe { *stack.get_unchecked_mut(rp + dst) = val };
                             pc += 9;
                             continue;
                         }
@@ -2845,6 +2845,82 @@ impl Context {
                                 }
                             }
                         }
+                        Opcode::LoopIncJumpIfLtBinding => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let c_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let b_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let max = self.vm.runtime_limits.loop_iteration_limit();
+                            if loop_iter <= max {
+                                let locator = unsafe { &(*code_block_ptr).bindings[b_idx] };
+                                if !cur_is_fast
+                                    || matches!(
+                                        locator.scope(),
+                                        boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+                                    )
+                                {
+                                    let c_i32 = unsafe {
+                                        self.vm.stack.stack.get_unchecked(rp + c_r).as_i32()
+                                    };
+                                    if let Some(c) = c_i32
+                                        && c < i32::MAX
+                                        && let Some(lim_val) = self.get_static_binding(locator)
+                                        && let Some(l) = lim_val.as_i32()
+                                    {
+                                        loop_iter = loop_iter.wrapping_add(1);
+                                        let next = c + 1;
+                                        unsafe {
+                                            *self.vm.stack.stack.get_unchecked_mut(rp + c_r) =
+                                                JsValue::new(next);
+                                        }
+                                        if next < l {
+                                            safepoint!(safepoint_ticks);
+                                            pc = target;
+                                        } else {
+                                            pc += 13;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        Opcode::LoopIncJumpIfLeBinding => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let c_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let b_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let max = self.vm.runtime_limits.loop_iteration_limit();
+                            if loop_iter <= max {
+                                let locator = unsafe { &(*code_block_ptr).bindings[b_idx] };
+                                if !cur_is_fast
+                                    || matches!(
+                                        locator.scope(),
+                                        boa_ast::scope::BindingLocatorScope::GlobalDeclarative
+                                    )
+                                {
+                                    let c_i32 = unsafe {
+                                        self.vm.stack.stack.get_unchecked(rp + c_r).as_i32()
+                                    };
+                                    if let Some(c) = c_i32
+                                        && c < i32::MAX
+                                        && let Some(lim_val) = self.get_static_binding(locator)
+                                        && let Some(l) = lim_val.as_i32()
+                                    {
+                                        loop_iter = loop_iter.wrapping_add(1);
+                                        let next = c + 1;
+                                        unsafe {
+                                            *self.vm.stack.stack.get_unchecked_mut(rp + c_r) =
+                                                JsValue::new(next);
+                                        }
+                                        if next <= l {
+                                            safepoint!(safepoint_ticks);
+                                            pc = target;
+                                        } else {
+                                            pc += 13;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         Opcode::GetPropertyByName => {
                             let dst = read_u32!(bytes_ptr, pc + 1) as usize;
                             let obj_r = read_u32!(bytes_ptr, pc + 5) as usize;
@@ -2860,10 +2936,7 @@ impl Context {
                                     drop(borrowed);
                                     drop(obj_ref);
                                     unsafe {
-                                        write_reg_cold(
-                                            self.vm.stack.stack.as_mut_ptr().add(rp + dst),
-                                            result,
-                                        );
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = result;
                                     }
                                     pc += 13;
                                     continue;
@@ -3196,10 +3269,7 @@ impl Context {
                                     drop(borrowed);
                                     drop(obj_ref);
                                     unsafe {
-                                        write_reg_cold(
-                                            self.vm.stack.stack.as_mut_ptr().add(rp + dst),
-                                            result,
-                                        );
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = result;
                                     }
                                     pc += 13;
                                     continue;
@@ -4413,10 +4483,7 @@ impl Context {
                                 };
                                 if let Some(element) = fast_val {
                                     unsafe {
-                                        write_reg_cold(
-                                            self.vm.stack.stack.as_mut_ptr().add(rp + dst),
-                                            element,
-                                        );
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = element;
                                     }
                                     pc += 17;
                                     continue;
@@ -4685,14 +4752,11 @@ impl Context {
                                         if rd < RET_DISCARD {
                                             let val = self.vm.stack.pop();
                                             unsafe {
-                                                write_reg_cold(
-                                                    self.vm
-                                                        .stack
-                                                        .stack
-                                                        .as_mut_ptr()
-                                                        .add(rp + rd as usize),
-                                                    val,
-                                                );
+                                                *self
+                                                    .vm
+                                                    .stack
+                                                    .stack
+                                                    .get_unchecked_mut(rp + rd as usize) = val;
                                             }
                                             pc = next_pc + 5;
                                         } else if rd == RET_DISCARD {

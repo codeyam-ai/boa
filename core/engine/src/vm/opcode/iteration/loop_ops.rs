@@ -232,6 +232,98 @@ impl_loop_dec_jump!(
     ge
 );
 
+macro_rules! impl_loop_inc_jump_binding {
+    ($name:ident, $doc:literal, $cmp_op:tt, $fast_cmp:ident, $slow_cmp:ident) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy)]
+        pub(crate) struct $name;
+
+        impl $name {
+            #[inline(always)]
+            pub(crate) fn operation(
+                (address, counter, limit_binding): (Address, RegisterOperand, IndexOperand),
+                context: &mut Context,
+            ) -> JsResult<()> {
+                let max = context.vm.runtime_limits.loop_iteration_limit();
+                let frame = context.vm.frame_mut();
+                let previous_iteration_count = frame.loop_iteration_count;
+                if previous_iteration_count > max {
+                    return Err(RuntimeLimitError::LoopIteration.into());
+                }
+                frame.loop_iteration_count = previous_iteration_count.wrapping_add(1);
+
+                let c_val = context.vm.get_register(counter.into());
+                let locator =
+                    &context.vm.frame().code_block().bindings[usize::from(limit_binding)];
+                if let Some(c) = c_val.as_i32()
+                    && c < i32::MAX
+                    && let Some(lim_val) = context.get_static_binding(locator)
+                    && let Some(l) = lim_val.as_i32()
+                {
+                    let next = c + 1;
+                    context.vm.set_register(counter.into(), JsValue::new(next));
+                    if next $cmp_op l {
+                        context.vm.frame_mut().pc = u32::from(address);
+                    }
+                    return Ok(());
+                }
+
+                Self::slow_path(address, counter, limit_binding, context)
+            }
+
+            #[cold]
+            #[inline(never)]
+            fn slow_path(
+                address: Address,
+                counter: RegisterOperand,
+                limit_binding: IndexOperand,
+                context: &mut Context,
+            ) -> JsResult<()> {
+                Inc::operation((counter, counter), context)?;
+                let mut binding_locator =
+                    context.vm.frame().code_block.bindings[usize::from(limit_binding)].clone();
+                context.find_runtime_binding(&mut binding_locator)?;
+                let lim_val = context.get_binding(&binding_locator)?.ok_or_else(|| {
+                    let name = binding_locator.name().to_std_string_escaped();
+                    crate::JsNativeError::reference().with_message(format!("{name} is not defined"))
+                })?;
+                let lhs = context.vm.get_register(counter.into());
+                let cont = if let Some(r) = lhs.$fast_cmp(&lim_val) {
+                    r
+                } else {
+                    let lhs = lhs.clone();
+                    lhs.$slow_cmp(&lim_val, context)?
+                };
+                if cont {
+                    context.vm.frame_mut().pc = u32::from(address);
+                }
+                Ok(())
+            }
+        }
+
+        impl Operation for $name {
+            const NAME: &'static str = stringify!($name);
+            const INSTRUCTION: &'static str = concat!("INST - ", stringify!($name));
+            const COST: u8 = 4;
+        }
+    };
+}
+
+impl_loop_inc_jump_binding!(
+    LoopIncJumpIfLtBinding,
+    "Fused `IncrementLoopIteration` + `++counter` + read `limit_binding` + jump to `address` if `counter < limit`.",
+    <,
+    lt_fast,
+    lt
+);
+impl_loop_inc_jump_binding!(
+    LoopIncJumpIfLeBinding,
+    "Fused `IncrementLoopIteration` + `++counter` + read `limit_binding` + jump to `address` if `counter <= limit`.",
+    <=,
+    le_fast,
+    le
+);
+
 /// Fused numeric accumulation loop superinstruction for
 /// `for (let i = ...; i < limit; i++) { binding += i; }` (and `binding = binding + i`).
 ///

@@ -19,7 +19,7 @@ use crate::{
     bytecompiler::{
         Access, BindingAccessOpcode, BindingKind, ByteCompiler, HoistedOperand, Label, ToJsString,
     },
-    vm::opcode::BindingOpcode,
+    vm::opcode::{BindingOpcode, RegisterOperand},
 };
 
 impl ByteCompiler<'_> {
@@ -284,17 +284,32 @@ impl ByteCompiler<'_> {
             None
         };
 
-        let limit_op = if let Some(h) = hoisted
+        enum FusedLimit {
+            Reg(RegisterOperand),
+            Binding(u32),
+        }
+
+        let fused_limit = if let Some(h) = hoisted
             && h.is_rhs
         {
-            h.register.variable()
+            FusedLimit::Reg(h.register.variable())
         } else if let Expression::Identifier(rhs_ident) = binary.rhs().flatten() {
             let rhs_name = rhs_ident.to_js_string(self.interner());
             let rhs_binding = self.lexical_scope.get_identifier_reference(rhs_name);
-            let BindingKind::Local(Some(limit_reg)) = self.get_binding(&rhs_binding) else {
-                return false;
-            };
-            limit_reg.into()
+            match self.get_binding(&rhs_binding) {
+                BindingKind::Local(Some(limit_reg)) => FusedLimit::Reg(limit_reg.into()),
+                BindingKind::Stack(binding_index)
+                    if !self.in_with
+                        && is_inc
+                        && matches!(
+                            rel_op,
+                            RelationalOp::LessThan | RelationalOp::LessThanOrEqual
+                        ) =>
+                {
+                    FusedLimit::Binding(binding_index)
+                }
+                _ => return false,
+            }
         } else {
             return false;
         };
@@ -303,33 +318,73 @@ impl ByteCompiler<'_> {
             .expect("jump_control must exist as it was just pushed")
             .set_label(label);
 
-        let exit_index = self.next_opcode_location();
-        match rel_op {
-            RelationalOp::LessThan => {
-                self.bytecode
-                    .emit_jump_if_not_less_than(Self::DUMMY_ADDRESS, counter_op, limit_op)
+        let exit_index = match fused_limit {
+            FusedLimit::Reg(limit_op) => {
+                let idx = self.next_opcode_location();
+                match rel_op {
+                    RelationalOp::LessThan => self.bytecode.emit_jump_if_not_less_than(
+                        Self::DUMMY_ADDRESS,
+                        counter_op,
+                        limit_op,
+                    ),
+                    RelationalOp::LessThanOrEqual => {
+                        self.bytecode.emit_jump_if_not_less_than_or_equal(
+                            Self::DUMMY_ADDRESS,
+                            counter_op,
+                            limit_op,
+                        )
+                    }
+                    RelationalOp::GreaterThan => self.bytecode.emit_jump_if_not_greater_than(
+                        Self::DUMMY_ADDRESS,
+                        counter_op,
+                        limit_op,
+                    ),
+                    RelationalOp::GreaterThanOrEqual => {
+                        self.bytecode.emit_jump_if_not_greater_than_or_equal(
+                            Self::DUMMY_ADDRESS,
+                            counter_op,
+                            limit_op,
+                        )
+                    }
+                    _ => unreachable!(),
+                }
+                idx
             }
-            RelationalOp::LessThanOrEqual => self.bytecode.emit_jump_if_not_less_than_or_equal(
-                Self::DUMMY_ADDRESS,
-                counter_op,
-                limit_op,
-            ),
-            RelationalOp::GreaterThan => self.bytecode.emit_jump_if_not_greater_than(
-                Self::DUMMY_ADDRESS,
-                counter_op,
-                limit_op,
-            ),
-            RelationalOp::GreaterThanOrEqual => self
-                .bytecode
-                .emit_jump_if_not_greater_than_or_equal(Self::DUMMY_ADDRESS, counter_op, limit_op),
-            _ => unreachable!(),
-        }
+            FusedLimit::Binding(binding_index) => {
+                let tmp_limit = self.register_allocator.alloc();
+                self.bytecode
+                    .emit_get_name(tmp_limit.variable(), binding_index.into());
+                let idx = self.next_opcode_location();
+                match rel_op {
+                    RelationalOp::LessThan => self.bytecode.emit_jump_if_not_less_than(
+                        Self::DUMMY_ADDRESS,
+                        counter_op,
+                        tmp_limit.variable(),
+                    ),
+                    RelationalOp::LessThanOrEqual => {
+                        self.bytecode.emit_jump_if_not_less_than_or_equal(
+                            Self::DUMMY_ADDRESS,
+                            counter_op,
+                            tmp_limit.variable(),
+                        )
+                    }
+                    _ => unreachable!(),
+                }
+                self.register_allocator.dealloc(tmp_limit);
+                idx
+            }
+        };
         let exit = Label { index: exit_index };
 
         // Detect single-statement `acc += counter` or `acc = acc + counter` body inside
         // `for (...; counter < limit; counter++)` and fuse body + increment + branch into
         // a single `LoopAddAssignLocalIncLt` / `LoopAddAssignBindingIncLt` superinstruction.
-        if !use_expr && !self.in_with && is_inc && rel_op == RelationalOp::LessThan {
+        if let FusedLimit::Reg(limit_op) = fused_limit
+            && !use_expr
+            && !self.in_with
+            && is_inc
+            && rel_op == RelationalOp::LessThan
+        {
             let single_expr = match for_loop.body() {
                 Statement::Expression(expr) => Some(expr),
                 Statement::Block(block) => {
@@ -415,24 +470,44 @@ impl ByteCompiler<'_> {
             .expect("jump_control must exist as it was just pushed")
             .set_start_address(continue_target);
 
-        match rel_op {
-            RelationalOp::LessThan => {
-                self.bytecode
-                    .emit_loop_inc_jump_if_less_than(body_start, counter_op, limit_op);
-            }
-            RelationalOp::LessThanOrEqual => {
-                self.bytecode
-                    .emit_loop_inc_jump_if_less_than_or_equal(body_start, counter_op, limit_op);
-            }
-            RelationalOp::GreaterThan => {
-                self.bytecode
-                    .emit_loop_dec_jump_if_greater_than(body_start, counter_op, limit_op);
-            }
-            RelationalOp::GreaterThanOrEqual => {
-                self.bytecode
-                    .emit_loop_dec_jump_if_greater_than_or_equal(body_start, counter_op, limit_op);
-            }
-            _ => unreachable!(),
+        match fused_limit {
+            FusedLimit::Reg(limit_op) => match rel_op {
+                RelationalOp::LessThan => {
+                    self.bytecode
+                        .emit_loop_inc_jump_if_less_than(body_start, counter_op, limit_op);
+                }
+                RelationalOp::LessThanOrEqual => {
+                    self.bytecode
+                        .emit_loop_inc_jump_if_less_than_or_equal(body_start, counter_op, limit_op);
+                }
+                RelationalOp::GreaterThan => {
+                    self.bytecode
+                        .emit_loop_dec_jump_if_greater_than(body_start, counter_op, limit_op);
+                }
+                RelationalOp::GreaterThanOrEqual => {
+                    self.bytecode.emit_loop_dec_jump_if_greater_than_or_equal(
+                        body_start, counter_op, limit_op,
+                    );
+                }
+                _ => unreachable!(),
+            },
+            FusedLimit::Binding(binding_index) => match rel_op {
+                RelationalOp::LessThan => {
+                    self.bytecode.emit_loop_inc_jump_if_lt_binding(
+                        body_start,
+                        counter_op,
+                        binding_index.into(),
+                    );
+                }
+                RelationalOp::LessThanOrEqual => {
+                    self.bytecode.emit_loop_inc_jump_if_le_binding(
+                        body_start,
+                        counter_op,
+                        binding_index.into(),
+                    );
+                }
+                _ => unreachable!(),
+            },
         }
 
         self.patch_jump(exit);

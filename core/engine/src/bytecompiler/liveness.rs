@@ -698,6 +698,15 @@ pub(crate) fn rewrite_last_use_moves(
                 push_uses!(counter, limit);
                 targets.push(address.as_u32());
             }
+            Instruction::LoopIncJumpIfLtBinding {
+                address, counter, ..
+            }
+            | Instruction::LoopIncJumpIfLeBinding {
+                address, counter, ..
+            } => {
+                push_uses!(counter);
+                targets.push(address.as_u32());
+            }
             Instruction::LoopAddAssignLocalIncLt {
                 address,
                 acc,
@@ -748,9 +757,7 @@ pub(crate) fn rewrite_last_use_moves(
             | Instruction::PushGlobalFunc { .. }
             | Instruction::PushThisMethodByName { .. } => {}
 
-            Instruction::Reserved14
-            | Instruction::Reserved15
-            | Instruction::Reserved16
+            Instruction::Reserved16
             | Instruction::Reserved17
             | Instruction::Reserved18
             | Instruction::Reserved19

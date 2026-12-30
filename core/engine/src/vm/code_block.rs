@@ -708,6 +708,22 @@ impl CodeBlock {
             } => {
                 format!("counter:{counter}, limit:{limit}, address:{address}")
             }
+            Instruction::LoopIncJumpIfLtBinding {
+                address,
+                counter,
+                limit_binding,
+            }
+            | Instruction::LoopIncJumpIfLeBinding {
+                address,
+                counter,
+                limit_binding,
+            } => {
+                let index = usize::from(*limit_binding);
+                format!(
+                    "counter:{counter}, binding:{index:04}:'{}', address:{address}",
+                    self.bindings[index].name().to_std_string_escaped()
+                )
+            }
             Instruction::AddAssignBinding { binding_index, rhs }
             | Instruction::SubAssignBinding { binding_index, rhs } => {
                 let index = usize::from(*binding_index);
@@ -1182,9 +1198,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved14
-            | Instruction::Reserved15
-            | Instruction::Reserved16
+            Instruction::Reserved16
             | Instruction::Reserved17
             | Instruction::Reserved18
             | Instruction::Reserved19

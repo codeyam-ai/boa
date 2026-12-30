@@ -2257,10 +2257,18 @@ generate_opcodes! {
         lhs: RegisterOperand,
         rhs: u8
     },
-    /// Reserved [`Opcode`].
-    Reserved14 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved15 => Reserved,
+    /// Fused `IncrementLoopIteration` + `++counter` + read `limit_binding` + jump if `counter < limit`.
+    LoopIncJumpIfLtBinding {
+        address: Address,
+        counter: RegisterOperand,
+        limit_binding: IndexOperand
+    },
+    /// Fused `IncrementLoopIteration` + `++counter` + read `limit_binding` + jump if `counter <= limit`.
+    LoopIncJumpIfLeBinding {
+        address: Address,
+        counter: RegisterOperand,
+        limit_binding: IndexOperand
+    },
     /// Reserved [`Opcode`].
     Reserved16 => Reserved,
     /// Reserved [`Opcode`].

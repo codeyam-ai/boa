@@ -693,7 +693,7 @@ impl JsValue {
     }
 
     /// Fast path for the binary `+` operator (numeric and string/i32 concatenation).
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::float_cmp)]
     pub(crate) fn add_fast(&self, other: &Self) -> Option<Self> {
         if let Some(x) = self.0.as_integer32() {
@@ -732,7 +732,7 @@ impl JsValue {
     }
 
     /// Fast path for the binary `-` operator.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn sub_fast(&self, other: &Self) -> Option<Self> {
         if let Some(x) = self.0.as_integer32() {
             if let Some(y) = other.0.as_integer32() {
@@ -758,7 +758,7 @@ impl JsValue {
     }
 
     /// Fast path for the binary `*` operator.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn mul_fast(&self, other: &Self) -> Option<Self> {
         if let Some(x) = self.0.as_float64() {
             if let Some(y) = other.0.as_float64() {
@@ -785,7 +785,7 @@ impl JsValue {
     }
 
     /// Fast path for the binary `/` operator.
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::float_cmp)]
     pub(crate) fn div_fast(&self, other: &Self) -> Option<Self> {
         if let Some(x) = self.0.as_float64() {
@@ -910,7 +910,7 @@ impl JsValue {
     }
 
     /// Fast path for the `<` operator.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn lt_fast(&self, other: &Self) -> Option<bool> {
         if let Some(x) = self.0.as_integer32() {
             if let Some(y) = other.0.as_integer32() {
@@ -933,7 +933,7 @@ impl JsValue {
     }
 
     /// Fast path for the `<=` operator.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn le_fast(&self, other: &Self) -> Option<bool> {
         if let Some(x) = self.0.as_integer32() {
             if let Some(y) = other.0.as_integer32() {
@@ -956,7 +956,7 @@ impl JsValue {
     }
 
     /// Fast path for the `>` operator.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn gt_fast(&self, other: &Self) -> Option<bool> {
         if let Some(x) = self.0.as_integer32() {
             if let Some(y) = other.0.as_integer32() {
@@ -979,7 +979,7 @@ impl JsValue {
     }
 
     /// Fast path for the `>=` operator.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn ge_fast(&self, other: &Self) -> Option<bool> {
         if let Some(x) = self.0.as_integer32() {
             if let Some(y) = other.0.as_integer32() {
