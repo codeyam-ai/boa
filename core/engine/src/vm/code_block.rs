@@ -1000,6 +1000,9 @@ impl CodeBlock {
             } => {
                 format!("dst:{dst}, object:{object}, receiver:{receiver}, key:{key}")
             }
+            Instruction::IncGetByVal { dst, key, object } => {
+                format!("dst:{dst}, object:{object}, key:{key}")
+            }
             Instruction::SetPropertyByValue {
                 value,
                 key,
@@ -1198,8 +1201,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved16
-            | Instruction::Reserved17
+            Instruction::Reserved17
             | Instruction::Reserved18
             | Instruction::Reserved19
             | Instruction::Reserved20

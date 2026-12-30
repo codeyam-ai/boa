@@ -4490,6 +4490,61 @@ impl Context {
                                 }
                             }
                         }
+                        Opcode::IncGetByVal => {
+                            let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let key_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let obj_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            if let Some(k) =
+                                unsafe { self.vm.stack.stack.get_unchecked(rp + key_r).as_i32() }
+                                && k >= -1
+                                && k < i32::MAX
+                            {
+                                let next = k + 1;
+                                let idx = next as u32;
+                                let fast_val = {
+                                    let base_ref =
+                                        unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
+                                    if let Some(obj_ref) = base_ref.as_object_borrowed() {
+                                        if obj_ref.is_array() {
+                                            let borrowed = obj_ref.borrow();
+                                            borrowed
+                                                .properties()
+                                                .get_fast_indexed_property(idx, false)
+                                        } else if obj_ref.is_typed_array() {
+                                            // SAFETY: `is_typed_array()` checks the exact TypedArray vtable.
+                                            let ta_obj =
+                                                unsafe {
+                                                    boa_gc::GcRef::cast::<
+                                                    crate::object::Object<
+                                                        crate::builtins::typed_array::TypedArray,
+                                                    >,
+                                                >(obj_ref.borrow())
+                                                };
+                                            Some(ta_obj.data().get_element_fast_u32(idx))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(element) = fast_val {
+                                    unsafe {
+                                        // SAFETY: `key_r` was verified to hold an `i32` (non-pointer).
+                                        std::ptr::write(
+                                            self.vm.stack.stack.as_mut_ptr().add(rp + key_r),
+                                            JsValue::new(next),
+                                        );
+                                        write_reg_cold(
+                                            self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                            element,
+                                        );
+                                    }
+                                    pc += 13;
+                                    continue;
+                                }
+                            }
+                        }
                         Opcode::SetPropertyByValue => {
                             let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
                             let key_r = read_u32!(bytes_ptr, pc + 5) as usize;

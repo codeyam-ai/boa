@@ -2269,8 +2269,12 @@ generate_opcodes! {
         counter: RegisterOperand,
         limit_binding: IndexOperand
     },
-    /// Reserved [`Opcode`].
-    Reserved16 => Reserved,
+    /// Fused `++key` followed by `dst = object[key]`.
+    IncGetByVal {
+        dst: RegisterOperand,
+        key: RegisterOperand,
+        object: RegisterOperand
+    },
     /// Reserved [`Opcode`].
     Reserved17 => Reserved,
     /// Reserved [`Opcode`].

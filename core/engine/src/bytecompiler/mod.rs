@@ -1614,16 +1614,20 @@ impl<'ctx> ByteCompiler<'ctx> {
                                     compiler.try_pre_update_local(expr)
                                 {
                                     if is_inc {
-                                        compiler.bytecode.emit_inc(key_op, key_op);
+                                        compiler.bytecode.emit_inc_get_by_val(
+                                            dst.variable(),
+                                            key_op,
+                                            obj_op,
+                                        );
                                     } else {
                                         compiler.bytecode.emit_dec(key_op, key_op);
+                                        compiler.bytecode.emit_get_property_by_value(
+                                            dst.variable(),
+                                            key_op,
+                                            obj_op,
+                                            obj_op,
+                                        );
                                     }
-                                    compiler.bytecode.emit_get_property_by_value(
-                                        dst.variable(),
-                                        key_op,
-                                        obj_op,
-                                        obj_op,
-                                    );
                                 } else {
                                     compiler.compile_expr_operand(expr, |compiler, key_op| {
                                         compiler.bytecode.emit_get_property_by_value(
@@ -1642,16 +1646,20 @@ impl<'ctx> ByteCompiler<'ctx> {
                                     compiler.try_pre_update_local(expr)
                                 {
                                     if is_inc {
-                                        compiler.bytecode.emit_inc(key_op, key_op);
+                                        compiler.bytecode.emit_inc_get_by_val(
+                                            dst.variable(),
+                                            key_op,
+                                            obj_op,
+                                        );
                                     } else {
                                         compiler.bytecode.emit_dec(key_op, key_op);
+                                        compiler.bytecode.emit_get_property_by_value(
+                                            dst.variable(),
+                                            key_op,
+                                            obj_op,
+                                            obj_op,
+                                        );
                                     }
-                                    compiler.bytecode.emit_get_property_by_value(
-                                        dst.variable(),
-                                        key_op,
-                                        obj_op,
-                                        obj_op,
-                                    );
                                 } else {
                                     compiler.compile_expr_operand(expr, |compiler, key_op| {
                                         compiler.bytecode.emit_get_property_by_value(

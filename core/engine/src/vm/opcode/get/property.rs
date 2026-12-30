@@ -538,3 +538,27 @@ impl Operation for GetPropertyByValuePush {
     const INSTRUCTION: &'static str = "INST - GetPropertyByValuePush";
     const COST: u8 = 4;
 }
+
+/// `IncGetByVal` implements the Opcode Operation for `Opcode::IncGetByVal`.
+///
+/// Operation:
+///  - Pre-increment `key` (`++key`) and get `object[key]` into `dst`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IncGetByVal;
+
+impl IncGetByVal {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, key, object): (RegisterOperand, RegisterOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        crate::vm::opcode::Inc::operation((key, key), context)?;
+        get_by_value::<false>((dst, key, object, object), context)
+    }
+}
+
+impl Operation for IncGetByVal {
+    const NAME: &'static str = "IncGetByVal";
+    const INSTRUCTION: &'static str = "INST - IncGetByVal";
+    const COST: u8 = 5;
+}
