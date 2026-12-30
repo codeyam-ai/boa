@@ -30,8 +30,10 @@ fn prototype_shape_of(shape: &Shape) -> Option<Shape> {
     })
 }
 
-/// Maximum prototype-chain depth cached for property reads in inline caches.
-pub(crate) const PROTO_IC_MAX_DEPTH: usize = 4;
+/// Maximum prototype-chain depth cached for property reads and prototype accessor writes in
+/// inline caches (covers deep DOM chains such as `HTML*Element -> HTMLElement -> Element -> Node
+/// -> EventTarget -> Object`).
+pub(crate) const PROTO_IC_MAX_DEPTH: usize = 6;
 
 /// Marks every prototype along `depth` hops starting from `shape` with `is_prototype = true`,
 /// so any subsequent mutation to their properties or prototypes bumps `collection_epoch()`.
@@ -196,6 +198,36 @@ fn with_proto_chain_slot<R>(
                 })
             })
         }),
+        5 | 6 => {
+            fn walk<R>(
+                shape: &Shape,
+                expected: &[usize],
+                slot_index: usize,
+                f: impl FnOnce(&crate::JsValue) -> R,
+            ) -> Option<R> {
+                match expected {
+                    &[addr] => shape.with_prototype(|proto| {
+                        let proto = proto?.borrow();
+                        if proto.shape().to_addr_usize() != addr {
+                            return None;
+                        }
+                        proto.mark_as_prototype();
+                        Some(f(&proto.properties().storage[slot_index]))
+                    }),
+                    &[addr, ref rest @ ..] => shape.with_prototype(|proto| {
+                        let proto = proto?.borrow();
+                        let s = proto.shape();
+                        if s.to_addr_usize() != addr {
+                            return None;
+                        }
+                        proto.mark_as_prototype();
+                        walk(s, rest, slot_index, f)
+                    }),
+                    [] => None,
+                }
+            }
+            walk(shape, &expected_addrs[..depth as usize], slot_index, f)
+        }
         _ => None,
     }
 }
@@ -315,7 +347,7 @@ impl MegamorphicCache {
             return None;
         }
         if entry.proto_depth > 0 {
-            if IS_SET && entry.proto_depth > 1 {
+            if IS_SET && entry.proto_depth > 1 && !entry.slot.attributes.is_accessor_descriptor() {
                 return None;
             }
             if !validate_proto_chain_addrs(shape, entry.proto_depth, &entry.proto_shape_addrs) {
@@ -323,6 +355,59 @@ impl MegamorphicCache {
             }
         }
         Some(entry.slot)
+    }
+
+    #[inline]
+    pub(crate) fn get_setter(
+        &self,
+        object: &crate::object::Object<crate::object::ErasedObjectData>,
+        name: &JsString,
+        name_hash: u64,
+        epoch: u64,
+    ) -> Option<(Slot, Option<crate::JsValue>)> {
+        let table = self.entries.as_deref()?;
+        let shape = object.shape();
+        let shape_addr = shape.to_addr_usize();
+        let idx = megamorphic_index(shape_addr, name_hash, true);
+        let entry = unsafe { table.get_unchecked(idx) };
+        if entry.shape_addr != shape_addr
+            || entry.epoch != epoch
+            || !entry.is_set
+            || entry.name_hash != name_hash
+            || entry.name != *name
+        {
+            return None;
+        }
+        if entry.proto_depth == 0 {
+            if entry.slot.attributes.is_accessor_descriptor() {
+                let setter = object.properties().storage[entry.slot.index as usize + 1].clone();
+                return Some((entry.slot, Some(setter)));
+            }
+            return Some((entry.slot, None));
+        }
+        if entry.slot.attributes.is_accessor_descriptor() {
+            if !entry.proto_val.is_empty() {
+                #[cfg(not(feature = "jsvalue-enum"))]
+                {
+                    let borrowed =
+                        unsafe { crate::JsValue::from_raw_bits_borrowed(entry.proto_val) };
+                    return Some((entry.slot, Some((*borrowed).clone())));
+                }
+            }
+            let setter = with_proto_chain_slot(
+                shape,
+                entry.proto_depth,
+                &entry.proto_shape_addrs,
+                entry.slot.index as usize + 1,
+                Clone::clone,
+            )?;
+            return Some((entry.slot, Some(setter)));
+        }
+        if entry.proto_depth == 1 && validate_proto_chain_addrs(shape, 1, &entry.proto_shape_addrs)
+        {
+            return Some((entry.slot, None));
+        }
+        None
     }
 
     #[inline]
@@ -386,12 +471,24 @@ impl MegamorphicCache {
                 return;
             };
             proto_shape_addrs[0] = prototype_shape.to_addr_usize();
-            if !IS_SET && !slot.attributes.is_accessor_descriptor() {
+            if !IS_SET && (!slot.attributes.is_accessor_descriptor() || slot.attributes.has_get()) {
                 proto_val = with_proto_chain_slot(
                     shape,
                     1,
                     &proto_shape_addrs,
                     slot.index as usize,
+                    crate::JsValue::to_raw_bits,
+                )
+                .unwrap_or(RawJsValueBits::EMPTY);
+            } else if IS_SET
+                && slot.attributes.is_accessor_descriptor()
+                && slot.attributes.has_set()
+            {
+                proto_val = with_proto_chain_slot(
+                    shape,
+                    1,
+                    &proto_shape_addrs,
+                    slot.index as usize + 1,
                     crate::JsValue::to_raw_bits,
                 )
                 .unwrap_or(RawJsValueBits::EMPTY);
@@ -412,7 +509,7 @@ impl MegamorphicCache {
     }
 
     #[inline]
-    pub(crate) fn set_proto_chain(
+    pub(crate) fn set_proto_chain<const IS_SET: bool>(
         &mut self,
         shape: &Shape,
         proto_shapes: &[Shape],
@@ -429,7 +526,9 @@ impl MegamorphicCache {
         }
         let depth = proto_shapes.len() as u8;
         mark_proto_chain_depth(shape, proto_shapes.len());
-        let proto_val = if !slot.attributes.is_accessor_descriptor() {
+        let proto_val = if !IS_SET
+            && (!slot.attributes.is_accessor_descriptor() || slot.attributes.has_get())
+        {
             with_proto_chain_slot(
                 shape,
                 depth,
@@ -438,10 +537,19 @@ impl MegamorphicCache {
                 crate::JsValue::to_raw_bits,
             )
             .unwrap_or(RawJsValueBits::EMPTY)
+        } else if IS_SET && slot.attributes.is_accessor_descriptor() && slot.attributes.has_set() {
+            with_proto_chain_slot(
+                shape,
+                depth,
+                &proto_shape_addrs,
+                slot.index as usize + 1,
+                crate::JsValue::to_raw_bits,
+            )
+            .unwrap_or(RawJsValueBits::EMPTY)
         } else {
             RawJsValueBits::EMPTY
         };
-        self.set_raw::<false>(
+        self.set_raw::<IS_SET>(
             shape,
             depth,
             proto_shape_addrs,
@@ -952,7 +1060,7 @@ impl InlineCache {
     }
 
     pub(crate) fn set(&self, shape: &Shape, slot: Slot) {
-        self.set_in_pic(shape, slot);
+        self.set_in_pic::<false>(shape, slot);
     }
 
     pub(crate) fn set_with_table<const IS_SET: bool>(
@@ -965,12 +1073,12 @@ impl InlineCache {
             mega.set::<IS_SET>(shape, &self.name, self.name_hash, slot);
             return;
         }
-        if !self.set_in_pic(shape, slot) {
+        if !self.set_in_pic::<IS_SET>(shape, slot) {
             mega.set::<IS_SET>(shape, &self.name, self.name_hash, slot);
         }
     }
 
-    pub(crate) fn set_proto_chain_with_table(
+    pub(crate) fn set_proto_chain_with_table<const IS_SET: bool>(
         &self,
         shape: &Shape,
         proto_shapes: &[Shape],
@@ -981,16 +1089,21 @@ impl InlineCache {
             return;
         }
         if self.megamorphic.get() {
-            mega.set_proto_chain(shape, proto_shapes, &self.name, self.name_hash, slot);
+            mega.set_proto_chain::<IS_SET>(shape, proto_shapes, &self.name, self.name_hash, slot);
             return;
         }
-        if !self.set_proto_chain_in_pic(shape, proto_shapes, slot) {
-            mega.set_proto_chain(shape, proto_shapes, &self.name, self.name_hash, slot);
+        if !self.set_proto_chain_in_pic::<IS_SET>(shape, proto_shapes, slot) {
+            mega.set_proto_chain::<IS_SET>(shape, proto_shapes, &self.name, self.name_hash, slot);
         }
     }
 
     /// Inserts a multi-hop prototype entry into the per-site PIC; returns `false` if full.
-    fn set_proto_chain_in_pic(&self, shape: &Shape, proto_shapes: &[Shape], slot: Slot) -> bool {
+    fn set_proto_chain_in_pic<const IS_SET: bool>(
+        &self,
+        shape: &Shape,
+        proto_shapes: &[Shape],
+        slot: Slot,
+    ) -> bool {
         if self.megamorphic.get() {
             return false;
         }
@@ -1003,7 +1116,8 @@ impl InlineCache {
         }
         let proto_depth = proto_shapes.len() as u8;
         mark_proto_chain_depth(shape, proto_shapes.len());
-        let (proto_val, fast_cb, cb_realm) = if !slot.attributes.is_accessor_descriptor() {
+        let (proto_val, fast_cb, cb_realm) = if !IS_SET && !slot.attributes.is_accessor_descriptor()
+        {
             with_proto_chain_slot(
                 shape,
                 proto_depth,
@@ -1013,6 +1127,24 @@ impl InlineCache {
                     let (cb, realm) = extract_fast_cb_from_value(v);
                     (v.to_raw_bits(), cb, realm)
                 },
+            )
+            .unwrap_or((RawJsValueBits::EMPTY, std::ptr::null(), 0))
+        } else if !IS_SET && slot.attributes.has_get() {
+            with_proto_chain_slot(
+                shape,
+                proto_depth,
+                &proto_shape_addrs,
+                slot.index as usize,
+                |v| (v.to_raw_bits(), std::ptr::null(), 0),
+            )
+            .unwrap_or((RawJsValueBits::EMPTY, std::ptr::null(), 0))
+        } else if IS_SET && slot.attributes.is_accessor_descriptor() && slot.attributes.has_set() {
+            with_proto_chain_slot(
+                shape,
+                proto_depth,
+                &proto_shape_addrs,
+                slot.index as usize + 1,
+                |v| (v.to_raw_bits(), std::ptr::null(), 0),
             )
             .unwrap_or((RawJsValueBits::EMPTY, std::ptr::null(), 0))
         } else {
@@ -1054,7 +1186,7 @@ impl InlineCache {
     }
 
     /// Inserts into the per-site PIC; returns `false` if the PIC overflowed into megamorphic.
-    fn set_in_pic(&self, shape: &Shape, slot: Slot) -> bool {
+    fn set_in_pic<const IS_SET: bool>(&self, shape: &Shape, slot: Slot) -> bool {
         if self.megamorphic.get() {
             return false;
         }
@@ -1071,16 +1203,40 @@ impl InlineCache {
             };
             proto_shape_addrs[0] = prototype_shape.to_addr_usize();
             proto_shapes.push(WeakShape::from(&prototype_shape));
-            if !slot.attributes.is_accessor_descriptor()
-                && let Some((raw, cb, realm)) =
+            if !IS_SET && !slot.attributes.is_accessor_descriptor() {
+                if let Some((raw, cb, realm)) =
                     with_proto_chain_slot(shape, 1, &proto_shape_addrs, slot.index as usize, |v| {
                         let (cb, realm) = extract_fast_cb_from_value(v);
                         (v.to_raw_bits(), cb, realm)
                     })
+                {
+                    proto_val = raw;
+                    fast_cb = cb;
+                    cb_realm = realm;
+                }
+            } else if !IS_SET && slot.attributes.has_get() {
+                if let Some(raw) = with_proto_chain_slot(
+                    shape,
+                    1,
+                    &proto_shape_addrs,
+                    slot.index as usize,
+                    crate::JsValue::to_raw_bits,
+                ) {
+                    proto_val = raw;
+                }
+            } else if IS_SET
+                && slot.attributes.is_accessor_descriptor()
+                && slot.attributes.has_set()
             {
-                proto_val = raw;
-                fast_cb = cb;
-                cb_realm = realm;
+                if let Some(raw) = with_proto_chain_slot(
+                    shape,
+                    1,
+                    &proto_shape_addrs,
+                    slot.index as usize + 1,
+                    crate::JsValue::to_raw_bits,
+                ) {
+                    proto_val = raw;
+                }
             }
             1
         } else {
@@ -1395,6 +1551,8 @@ impl InlineCache {
                                     if !entry.slot.attributes.is_accessor_descriptor() {
                                         let (cb, realm) = extract_fast_cb_from_value(v);
                                         (v.to_raw_bits(), cb, realm)
+                                    } else if entry.slot.attributes.has_get() {
+                                        (v.to_raw_bits(), std::ptr::null(), 0)
                                     } else {
                                         (RawJsValueBits::EMPTY, std::ptr::null(), 0)
                                     };
@@ -1445,6 +1603,172 @@ impl InlineCache {
             object.properties().storage[slot.index as usize].clone()
         };
         Some((slot, val))
+    }
+
+    /// Fast combined lookup for `SetPropertyByName` / `SetThisPropertyByName` using a caller-cached
+    /// `ic_epoch`:
+    /// - Own or depth-1 data slots: returns `Some((slot, None))` without reading storage.
+    /// - Own or multi-hop (depth 1..=6) prototype accessor slots: returns `Some((slot, Some(setter)))`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn get_setter_fast(
+        &self,
+        object: &crate::object::Object<crate::object::ErasedObjectData>,
+        ic_epoch: u64,
+        mega: &MegamorphicCache,
+    ) -> Option<(Slot, Option<crate::JsValue>)> {
+        let shape = object.shape();
+        let shape_addr = shape.to_addr_usize();
+        if let Some(entry) = self.lookup_fast_slot(shape_addr, ic_epoch) {
+            if entry.proto_depth == 0 {
+                if !entry.slot_attrs.is_accessor_descriptor() {
+                    return Some((entry.slot(), None));
+                }
+                let setter = object.properties().storage[entry.slot_index as usize + 1].clone();
+                return Some((entry.slot(), Some(setter)));
+            }
+            if entry.slot_attrs.is_accessor_descriptor() {
+                if !entry.proto_val.is_empty() {
+                    #[cfg(not(feature = "jsvalue-enum"))]
+                    {
+                        let borrowed =
+                            unsafe { crate::JsValue::from_raw_bits_borrowed(entry.proto_val) };
+                        return Some((entry.slot(), Some((*borrowed).clone())));
+                    }
+                }
+            } else if entry.proto_depth == 1 {
+                return Some((entry.slot(), None));
+            }
+        }
+        self.get_setter_with_table_slow(object, shape, shape_addr, ic_epoch, mega)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn get_setter_with_table(
+        &self,
+        object: &crate::object::Object<crate::object::ErasedObjectData>,
+        mega: &MegamorphicCache,
+    ) -> Option<(Slot, Option<crate::JsValue>)> {
+        self.get_setter_fast(object, boa_gc::collection_epoch(), mega)
+    }
+
+    #[inline(never)]
+    fn get_setter_with_table_slow(
+        &self,
+        object: &crate::object::Object<crate::object::ErasedObjectData>,
+        shape: &Shape,
+        shape_addr: usize,
+        epoch: u64,
+        mega: &MegamorphicCache,
+    ) -> Option<(Slot, Option<crate::JsValue>)> {
+        if self.megamorphic.get() {
+            return mega.get_setter(object, &self.name, self.name_hash, epoch);
+        }
+
+        {
+            let slow = self.slow.borrow();
+            let entries = &slow.as_deref()?.entries;
+            let mut has_stale = false;
+            for entry in entries.iter() {
+                if entry.is_for(shape_addr, epoch) {
+                    if entry.proto_depth > 0 {
+                        if !entry.slot.attributes.is_accessor_descriptor() && entry.proto_depth > 1
+                        {
+                            return None;
+                        }
+                        if entry.epoch != epoch
+                            && entry.proto_shapes.iter().any(|cached| !cached.is_alive())
+                        {
+                            has_stale = true;
+                            break;
+                        }
+                        if entry.slot.attributes.is_accessor_descriptor() {
+                            if let Some((raw, setter)) = with_proto_chain_slot(
+                                shape,
+                                entry.proto_depth,
+                                &entry.proto_shape_addrs,
+                                entry.slot.index as usize + 1,
+                                |v| {
+                                    let raw = if entry.slot.attributes.has_set() {
+                                        v.to_raw_bits()
+                                    } else {
+                                        RawJsValueBits::EMPTY
+                                    };
+                                    (raw, v.clone())
+                                },
+                            ) {
+                                self.update_fast(
+                                    shape_addr,
+                                    entry.proto_depth,
+                                    raw,
+                                    std::ptr::null(),
+                                    0,
+                                    entry.slot,
+                                    epoch,
+                                );
+                                return Some((entry.slot, Some(setter)));
+                            }
+                            has_stale = true;
+                            break;
+                        }
+                        if validate_proto_chain_addrs(shape, 1, &entry.proto_shape_addrs) {
+                            mark_proto_chain_depth(shape, 1);
+                            self.update_fast(
+                                shape_addr,
+                                1,
+                                RawJsValueBits::EMPTY,
+                                std::ptr::null(),
+                                0,
+                                entry.slot,
+                                epoch,
+                            );
+                            return Some((entry.slot, None));
+                        }
+                        has_stale = true;
+                        break;
+                    }
+                    self.update_fast(
+                        shape_addr,
+                        0,
+                        RawJsValueBits::EMPTY,
+                        std::ptr::null(),
+                        0,
+                        entry.slot,
+                        epoch,
+                    );
+                    if entry.slot.attributes.is_accessor_descriptor() {
+                        let setter =
+                            object.properties().storage[entry.slot.index as usize + 1].clone();
+                        return Some((entry.slot, Some(setter)));
+                    }
+                    return Some((entry.slot, None));
+                }
+                if entry.epoch != epoch && !entry.shape.is_alive() {
+                    has_stale = true;
+                }
+            }
+            if !has_stale {
+                return None;
+            }
+        }
+        let (slot, depth, addrs) = self.cleanup_pic(shape, shape_addr, epoch)?;
+        if depth == 0 {
+            if slot.attributes.is_accessor_descriptor() {
+                let setter = object.properties().storage[slot.index as usize + 1].clone();
+                return Some((slot, Some(setter)));
+            }
+            return Some((slot, None));
+        }
+        if slot.attributes.is_accessor_descriptor() {
+            let setter =
+                with_proto_chain_slot(shape, depth, &addrs, slot.index as usize + 1, Clone::clone)?;
+            return Some((slot, Some(setter)));
+        }
+        if depth == 1 && validate_proto_chain_addrs(shape, 1, &addrs) {
+            return Some((slot, None));
+        }
+        None
     }
 
     #[cold]

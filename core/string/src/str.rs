@@ -234,14 +234,103 @@ impl<'a> JsStr<'a> {
         }
 
         // 6. Let searchLen be the length of searchValue.
-        // 7. For each integer i starting with fromIndex such that i ≤ len - searchLen, in ascending order, do
-        // a. Let candidate be the substring of string from i to i + searchLen.
-        // b. If candidate is the same sequence of code units as searchValue, return i.
-        // 8. Return -1.
-        self.windows(search_value.len())
-            .skip(from_index)
-            .position(|s| s == search_value)
-            .map(|i| i + from_index)
+        let search_len = search_value.len();
+        if from_index > len || search_len > len - from_index {
+            return None;
+        }
+
+        // Fast SIMD path for Latin1-in-Latin1 search.
+        match (self.variant(), search_value.variant()) {
+            (JsStrVariant::Latin1(hay), JsStrVariant::Latin1(needle)) => {
+                let slice = &hay[from_index..];
+                let pos = if needle.len() == 1 {
+                    memchr::memchr(needle[0], slice)
+                } else {
+                    memchr::memmem::find(slice, needle)
+                };
+                return pos.map(|i| i + from_index);
+            }
+            (JsStrVariant::Utf16(hay), JsStrVariant::Latin1(needle)) => {
+                let first = u16::from(needle[0]);
+                let slice = &hay[from_index..];
+                let last_start = slice.len() - search_len;
+                if search_len == 1 {
+                    return slice
+                        .iter()
+                        .position(|&c| c == first)
+                        .map(|i| i + from_index);
+                }
+                let mut i = 0;
+                while i <= last_start {
+                    if slice[i] == first {
+                        let mut matched = true;
+                        let mut j = 1;
+                        while j < search_len {
+                            if slice[i + j] != u16::from(needle[j]) {
+                                matched = false;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        if matched {
+                            return Some(i + from_index);
+                        }
+                    }
+                    i += 1;
+                }
+                return None;
+            }
+            (JsStrVariant::Utf16(hay), JsStrVariant::Utf16(needle)) => {
+                let first = needle[0];
+                let slice = &hay[from_index..];
+                let last_start = slice.len() - search_len;
+                if search_len == 1 {
+                    return slice
+                        .iter()
+                        .position(|&c| c == first)
+                        .map(|i| i + from_index);
+                }
+                let mut i = 0;
+                while i <= last_start {
+                    if slice[i] == first && slice[i + 1..i + search_len] == needle[1..] {
+                        return Some(i + from_index);
+                    }
+                    i += 1;
+                }
+                return None;
+            }
+            (JsStrVariant::Latin1(hay), JsStrVariant::Utf16(needle)) => {
+                // If any code unit in needle exceeds 0xFF it cannot exist in a Latin1 string.
+                let first = needle[0];
+                if first > 0xFF {
+                    return None;
+                }
+                let first_byte = first as u8;
+                let slice = &hay[from_index..];
+                let last_start = slice.len() - search_len;
+                let mut offset = 0;
+                while offset <= last_start {
+                    let Some(rel) = memchr::memchr(first_byte, &slice[offset..=last_start]) else {
+                        return None;
+                    };
+                    let idx = offset + rel;
+                    let mut matched = true;
+                    let mut j = 1;
+                    while j < search_len {
+                        if u16::from(slice[idx + j]) != needle[j] {
+                            matched = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if matched {
+                        return Some(idx + from_index);
+                    }
+                    offset = idx + 1;
+                }
+                return None;
+            }
+        }
     }
 
     /// Abstract operation `CodePointAt( string, position )`.

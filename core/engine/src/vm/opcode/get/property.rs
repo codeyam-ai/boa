@@ -103,7 +103,12 @@ pub(crate) fn get_by_name_value<const LENGTH: bool>(
         let ic = &vm.frames.last().expect("frame").code_block.ic[usize::from(index)];
         let object_borrowed = object.borrow();
         let shape = object_borrowed.shape();
-        ic.set_proto_chain_with_table(shape, &proto_shapes, holder_slot, &mut vm.megamorphic_cache);
+        ic.set_proto_chain_with_table::<false>(
+            shape,
+            &proto_shapes,
+            holder_slot,
+            &mut vm.megamorphic_cache,
+        );
     }
 
     Ok(result)

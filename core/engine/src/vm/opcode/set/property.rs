@@ -26,27 +26,31 @@ fn set_by_name_value(
                 .is_some_and(|r| crate::JsObject::equals(&obj_ref, &r));
         let ic = &context.vm.frame().code_block().ic[usize::from(index)];
         let object_borrowed = obj_ref.borrow();
-        if let Some(slot) =
-            ic.get_with_table::<true>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+        if let Some((slot, setter_opt)) =
+            ic.get_setter_with_table(&object_borrowed, &context.vm.megamorphic_cache)
         {
             let slot_index = slot.index as usize;
             if slot.attributes.is_accessor_descriptor() {
-                let result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-                    object_borrowed.shape().with_prototype(|prototype| {
-                        let prototype = prototype.expect("prototype should have value").borrow();
-                        prototype.properties().storage[slot_index + 1].clone()
-                    })
-                } else {
-                    object_borrowed.properties().storage[slot_index + 1].clone()
-                };
-
                 drop(object_borrowed);
-                if slot.attributes.has_set() && result.is_object() {
-                    result.as_object().expect("should contain getter").call(
+                if slot.attributes.has_set()
+                    && let Some(setter) = setter_opt
+                    && setter.is_object()
+                {
+                    setter.as_object().expect("should contain setter").call(
                         receiver,
                         std::slice::from_ref(&value),
                         context,
                     )?;
+                } else if context.vm.frame().code_block.strict() {
+                    let name = context.vm.frame().code_block().ic[usize::from(index)]
+                        .name
+                        .clone();
+                    return Err(JsNativeError::typ()
+                        .with_message(format!(
+                            "cannot set non-writable property: {}",
+                            name.to_std_string_escaped()
+                        ))
+                        .into());
                 }
             } else if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
                 object_borrowed.shape().with_prototype(|prototype| {
@@ -135,6 +139,27 @@ fn set_by_name_value(
             ic.set_transition(&before_shape, shape, before_len, proto_shapes);
         } else if slot.is_cacheable() {
             ic.set_with_table::<true>(shape, slot, &mut vm.megamorphic_cache);
+        } else if slot
+            .attributes
+            .contains(SlotAttributes::PROTOTYPE | SlotAttributes::FOUND)
+        {
+            drop(object_borrowed);
+            if let Some((proto_shapes, holder_slot)) =
+                crate::vm::inline_cache::collect_holder_proto_chain(&object, &name)
+                && holder_slot.attributes.is_accessor_descriptor()
+                && holder_slot.attributes.has_set()
+            {
+                let vm = &mut context.vm;
+                let ic = &vm.frames.last().expect("frame").code_block.ic[usize::from(index)];
+                let object_borrowed = object.borrow();
+                let shape = object_borrowed.shape();
+                ic.set_proto_chain_with_table::<true>(
+                    shape,
+                    &proto_shapes,
+                    holder_slot,
+                    &mut vm.megamorphic_cache,
+                );
+            }
         }
     }
 

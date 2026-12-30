@@ -40,6 +40,106 @@ pub(crate) use continuation::{CoroutineBranch, CoroutineState, NativeCoroutine};
 /// - The last argument is the engine [`Context`].
 pub type NativeFunctionPointer = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
 
+/// Fast 0-argument unboxed native function pointer. Returning `None` falls back to the general
+/// `NativeFunctionPointer`.
+pub type FastNativeFn0 = fn() -> Option<JsResult<JsValue>>;
+
+/// Fast 1-argument unboxed `i32` native function pointer. Returning `None` falls back to the
+/// general `NativeFunctionPointer`.
+pub type FastNativeFn1I32 = fn(i32) -> Option<JsResult<JsValue>>;
+
+/// Fast 1-argument borrowed `&JsString` native function pointer. Returning `None` falls back to
+/// the general `NativeFunctionPointer`.
+pub type FastNativeFn1Str = fn(&JsString) -> Option<JsResult<JsValue>>;
+
+/// Fast 2-argument unboxed `(i32, bool)` native function pointer. Returning `None` falls back to
+/// the general `NativeFunctionPointer`.
+pub type FastNativeFn2I32Bool = fn(i32, bool) -> Option<JsResult<JsValue>>;
+
+/// Fast 2-argument unboxed `(i32, &JsString)` native function pointer. Returning `None` falls back
+/// to the general `NativeFunctionPointer`.
+pub type FastNativeFn2I32Str = fn(i32, &JsString) -> Option<JsResult<JsValue>>;
+
+/// Fast 3-argument unboxed `(i32, i32, bool)` native function pointer. Returning `None` falls back
+/// to the general `NativeFunctionPointer`.
+pub type FastNativeFn3I32I32Bool = fn(i32, i32, bool) -> Option<JsResult<JsValue>>;
+
+/// Fast 3-argument unboxed `(i32, &JsString, &JsString)` native function pointer. Returning `None`
+/// falls back to the general `NativeFunctionPointer`.
+pub type FastNativeFn3I32StrStr = fn(i32, &JsString, &JsString) -> Option<JsResult<JsValue>>;
+
+/// Fast stack-slice native function pointer invoked directly on a borrowed stack argument slice
+/// without `ArrayVec` copying, shadow-stack pushes, or realm swaps when called in-realm.
+pub type FastNativeSliceFn = fn(&[JsValue], &mut Context) -> JsResult<JsValue>;
+
+/// Compact, copyable fast-dispatch descriptor for host natives registered via fixed-arity or
+/// stack-slice entrypoints.
+#[derive(Clone, Copy)]
+pub(crate) enum FastNativeDispatch {
+    Fn0(FastNativeFn0),
+    I32_1(FastNativeFn1I32),
+    Str1(FastNativeFn1Str),
+    I32Bool(FastNativeFn2I32Bool),
+    I32Str(FastNativeFn2I32Str),
+    I32I32Bool(FastNativeFn3I32I32Bool),
+    I32StrStr(FastNativeFn3I32StrStr),
+    Slice(FastNativeSliceFn),
+}
+
+impl FastNativeDispatch {
+    /// Attempts to invoke a non-context unboxed fast native directly from borrowed argument
+    /// references without touching `Context` or cloning arguments. Returns `None` when the
+    /// variant requires `Context`, argument types do not match, or the handler requested fallback.
+    #[inline]
+    pub(crate) fn try_call_no_ctx(
+        self,
+        a0: Option<&JsValue>,
+        a1: Option<&JsValue>,
+        a2: Option<&JsValue>,
+    ) -> Option<JsResult<JsValue>> {
+        #[inline(always)]
+        fn exact_i32(v: &JsValue) -> Option<i32> {
+            if let Some(i) = v.as_i32() {
+                return Some(i);
+            }
+            let n = v.as_number()?;
+            let i = n as i32;
+            if f64::from(i) == n { Some(i) } else { None }
+        }
+        match self {
+            Self::Fn0(f) => f(),
+            Self::I32_1(f) => f(exact_i32(a0?)?),
+            Self::Str1(f) => f(&a0?.as_string()?),
+            Self::I32Bool(f) => {
+                let id = exact_i32(a0?)?;
+                let flag = a1.is_some_and(JsValue::to_boolean);
+                f(id, flag)
+            }
+            Self::I32Str(f) => {
+                let id = exact_i32(a0?)?;
+                let s = a1?.as_string()?;
+                f(id, &s)
+            }
+            Self::I32I32Bool(f) => {
+                let id = exact_i32(a0?)?;
+                let dir = match a1 {
+                    Some(v) => exact_i32(v)?,
+                    None => 1,
+                };
+                let flag = a2.is_some_and(JsValue::to_boolean);
+                f(id, dir, flag)
+            }
+            Self::I32StrStr(f) => {
+                let id = exact_i32(a0?)?;
+                let s1 = a1?.as_string()?;
+                let s2 = a2?.as_string()?;
+                f(id, &s1, &s2)
+            }
+            Self::Slice(_) => None,
+        }
+    }
+}
+
 trait TraceableClosure: Trace {
     fn call(&self, this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue>;
 }
@@ -157,6 +257,10 @@ pub struct NativeFunction {
 #[derive(Clone)]
 enum Inner {
     PointerFn(NativeFunctionPointer),
+    FastNative {
+        fast: FastNativeDispatch,
+        fallback: NativeFunctionPointer,
+    },
     Closure(Gc<dyn TraceableClosure>),
 }
 
@@ -208,12 +312,118 @@ impl NativeFunction {
         }
     }
 
+    /// Creates a `NativeFunction` with a zero-argument unboxed fast path and a general fallback.
+    #[inline]
+    pub fn from_fast_fn0(fast: FastNativeFn0, fallback: NativeFunctionPointer) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::Fn0(fast),
+                fallback,
+            },
+        }
+    }
+
+    /// Creates a `NativeFunction` with a 1-arg `i32` unboxed fast path and a general fallback.
+    #[inline]
+    pub fn from_fast_i32_1(fast: FastNativeFn1I32, fallback: NativeFunctionPointer) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::I32_1(fast),
+                fallback,
+            },
+        }
+    }
+
+    /// Creates a `NativeFunction` with a 1-arg `&JsString` fast path and a general fallback.
+    #[inline]
+    pub fn from_fast_str_1(fast: FastNativeFn1Str, fallback: NativeFunctionPointer) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::Str1(fast),
+                fallback,
+            },
+        }
+    }
+
+    /// Creates a `NativeFunction` with a 2-arg `(i32, bool)` unboxed fast path and a fallback.
+    #[inline]
+    pub fn from_fast_i32_bool(fast: FastNativeFn2I32Bool, fallback: NativeFunctionPointer) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::I32Bool(fast),
+                fallback,
+            },
+        }
+    }
+
+    /// Creates a `NativeFunction` with a 2-arg `(i32, &JsString)` unboxed fast path and a fallback.
+    #[inline]
+    pub fn from_fast_i32_str(fast: FastNativeFn2I32Str, fallback: NativeFunctionPointer) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::I32Str(fast),
+                fallback,
+            },
+        }
+    }
+
+    /// Creates a `NativeFunction` with a 3-arg `(i32, i32, bool)` unboxed fast path and a fallback.
+    #[inline]
+    pub fn from_fast_i32_i32_bool(
+        fast: FastNativeFn3I32I32Bool,
+        fallback: NativeFunctionPointer,
+    ) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::I32I32Bool(fast),
+                fallback,
+            },
+        }
+    }
+
+    /// Creates a `NativeFunction` with a 3-arg `(i32, &JsString, &JsString)` unboxed fast path
+    /// and a fallback.
+    #[inline]
+    pub fn from_fast_i32_str_str(
+        fast: FastNativeFn3I32StrStr,
+        fallback: NativeFunctionPointer,
+    ) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::I32StrStr(fast),
+                fallback,
+            },
+        }
+    }
+
+    /// Creates a `NativeFunction` with a stack-slice fast path (no `ArrayVec` copy or shadow-stack
+    /// churn when called in-realm) and a general fallback.
+    #[inline]
+    pub fn from_fast_slice(fast: FastNativeSliceFn, fallback: NativeFunctionPointer) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::Slice(fast),
+                fallback,
+            },
+        }
+    }
+
+    /// Returns the fast-native dispatch descriptor if this `NativeFunction` was registered via a
+    /// fast-arity or stack-slice constructor.
+    #[inline]
+    pub(crate) const fn fast_dispatch(&self) -> Option<FastNativeDispatch> {
+        match self.inner {
+            Inner::FastNative { fast, .. } => Some(fast),
+            Inner::PointerFn(_) | Inner::Closure(_) => None,
+        }
+    }
+
     /// Returns the raw function pointer if this `NativeFunction` is a plain function pointer.
     #[inline]
     pub(crate) const fn as_fn_ptr(&self) -> Option<NativeFunctionPointer> {
         match self.inner {
             Inner::PointerFn(f) => Some(f),
-            Inner::Closure(_) => None,
+            Inner::FastNative { .. } | Inner::Closure(_) => None,
         }
     }
 
@@ -362,6 +572,15 @@ impl NativeFunction {
     ) -> JsResult<JsValue> {
         match self.inner {
             Inner::PointerFn(f) => f(this, args, context),
+            Inner::FastNative { fast, fallback } => {
+                if let FastNativeDispatch::Slice(f) = fast {
+                    return f(args, context);
+                }
+                if let Some(res) = fast.try_call_no_ctx(args.first(), args.get(1), args.get(2)) {
+                    return res;
+                }
+                fallback(this, args, context)
+            }
             Inner::Closure(ref c) => c.call(this, args, context),
         }
     }

@@ -82,6 +82,13 @@ pub struct CallFrame {
     /// \[\[Realm\]\]
     pub(crate) realm: Realm,
 
+    /// Optional direct return destination for materialized accessor `FastFrame`s:
+    /// - [`Self::DIRECT_RET_STACK`]: standard stack return (push to `stack[fp]`).
+    /// - [`Self::DIRECT_RET_DISCARD`]: discard return value and truncate to `fp` (setter).
+    /// - Otherwise: write return value into `caller.rp + direct_ret_dst` and truncate to `fp` (getter).
+    #[unsafe_ignore_trace]
+    pub(crate) direct_ret_dst: u32,
+
     // SAFETY: Nothing in `CallFrameFlags` requires tracing, so this is safe.
     #[unsafe_ignore_trace]
     pub(crate) flags: CallFrameFlags,
@@ -118,6 +125,8 @@ impl CallFrame {
     pub(crate) const PROMISE_CAPABILITY_RESOLVE_REGISTER_INDEX: usize = 2;
     pub(crate) const PROMISE_CAPABILITY_REJECT_REGISTER_INDEX: usize = 3;
     pub(crate) const ASYNC_GENERATOR_OBJECT_REGISTER_INDEX: usize = 4;
+    pub(crate) const DIRECT_RET_STACK: u32 = u32::MAX;
+    pub(crate) const DIRECT_RET_DISCARD: u32 = u32::MAX - 1;
 
     pub(crate) fn undefined_register() -> Register {
         Register::persistent(Self::UNDEFINED_REGISTER_INDEX as u32)
@@ -159,6 +168,7 @@ impl CallFrame {
             active_runnable,
             environments,
             realm,
+            direct_ret_dst: Self::DIRECT_RET_STACK,
             flags: CallFrameFlags::empty(),
         }
     }

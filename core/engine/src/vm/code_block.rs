@@ -129,6 +129,14 @@ pub(crate) enum LeafFastPath {
     /// Body is `StoreFalse/StoreTrue r0; SetThisPropertyByName r0, ic_idx; CheckReturn; Return;`
     /// (sets a boolean field on `this` and returns `undefined`).
     SetThisPropBool(u32, bool),
+    /// Body is `GetArgument 0, r_a; SetThisPropertyByName r_a, ic_idx; CheckReturn; Return;`
+    /// (sets `this.<prop> = arg0` and returns `undefined`, e.g., trivial setter).
+    SetThisPropArg0(u32),
+    /// Body is `GetArgument 0, r_a; GetArgument 1, r_b; Sub r_d, r_a, r_b; ReturnValue r_d;`
+    /// (or reversed `r_b - r_a`), used by `Array.prototype.sort` / `toSorted` numeric fast path.
+    SubArgs {
+        reversed: bool,
+    },
     /// Body is `GetArgument 0, r_a; GetThisPropertyByName r0, prop_ic; CallMethod1 _, r0, push_ic, r_a; CheckReturn; Return;`
     /// (forwards a single-arg `.push(arg0)` onto an Array field on `this`).
     ThisPropArrayPush(u32, u32),

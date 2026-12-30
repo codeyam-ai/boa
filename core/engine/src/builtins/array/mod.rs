@@ -384,7 +384,7 @@ impl Array {
 
     /// Utility for constructing `Array` objects directly from an [`IndexedProperties`] buffer.
     #[inline]
-    fn create_dense_array(
+    pub(crate) fn create_dense_array(
         indexed: IndexedProperties,
         length: usize,
         context: &Context,
@@ -3282,6 +3282,520 @@ impl Array {
         Ok(JsValue::new(false))
     }
 
+    /// Detects whether `comparefn` is a pure numeric subtraction comparator `(a, b) => a - b`
+    /// (`Some(false)`) or `(a, b) => b - a` (`Some(true)`), compiling lazy code blocks first.
+    fn detect_numeric_sub_comparator(comparefn: &JsObject, context: &mut Context) -> Option<bool> {
+        use crate::builtins::function::{OrdinaryFunction, function_call};
+        use crate::vm::LeafFastPath;
+
+        let ordinary_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> = function_call;
+        if !std::ptr::fn_addr_eq(comparefn.vtable().__call__, ordinary_call) {
+            return None;
+        }
+        let code = {
+            let func = comparefn.downcast_ref::<OrdinaryFunction>()?;
+            if func.code.is_class_constructor()
+                || !func.code.is_ordinary()
+                || func.code.has_binding_identifier()
+                || func.code.has_function_scope()
+            {
+                return None;
+            }
+            func.code.clone()
+        };
+        let code = if code.is_lazy() {
+            let compiled = code.compile_lazy(context.interner_mut());
+            if let Some(mut func_mut) = comparefn.downcast_mut::<OrdinaryFunction>() {
+                func_mut.code = compiled.clone();
+            }
+            compiled
+        } else {
+            code
+        };
+        match code.leaf_fast_path {
+            LeafFastPath::SubArgs { reversed } => Some(reversed),
+            _ => None,
+        }
+    }
+
+    /// Compares two `i32` values by their decimal ASCII representation without heap allocation.
+    #[inline]
+    fn cmp_i32_lex(a: i32, b: i32) -> Ordering {
+        let mut ba = itoa::Buffer::new();
+        let mut bb = itoa::Buffer::new();
+        ba.format(a).as_bytes().cmp(bb.format(b).as_bytes())
+    }
+
+    /// Sorts a slice of non-`undefined` `JsValue`s using a pooled `OrdinaryCallbackRunner`
+    /// when `comparefn` is an eligible ordinary JS function, or falling back to standard
+    /// `compare_array_elements` otherwise.
+    fn sort_values_with_comparator(
+        items: &mut [JsValue],
+        comparefn: &JsObject,
+        context: &mut Context,
+    ) -> JsResult<()> {
+        if items.len() <= 1 {
+            return Ok(());
+        }
+        if let Some(runner) = crate::vm::OrdinaryCallbackRunner::try_new(
+            comparefn,
+            &JsValue::undefined(),
+            2,
+            None,
+            context,
+        )? {
+            let mut sort_err: JsResult<()> = Ok(());
+            items.sort_by(|x, y| {
+                if sort_err.is_err() {
+                    return Ordering::Equal;
+                }
+                match runner.call_2(x.clone(), y.clone(), context) {
+                    Ok(val) => {
+                        if let Some(i) = val.as_i32() {
+                            return i.cmp(&0);
+                        }
+                        if let Some(f) = val.as_number_cheap() {
+                            return f.partial_cmp(&0.0).unwrap_or(Ordering::Equal);
+                        }
+                        match val.to_number(context) {
+                            Ok(v) => v.partial_cmp(&0.0).unwrap_or(Ordering::Equal),
+                            Err(e) => {
+                                sort_err = Err(e);
+                                Ordering::Equal
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        sort_err = Err(e);
+                        Ordering::Equal
+                    }
+                }
+            });
+            runner.finish(context);
+            return sort_err;
+        }
+        let mut sort_err: JsResult<()> = Ok(());
+        items.sort_by(|x, y| {
+            if sort_err.is_ok() {
+                compare_array_elements(x, y, Some(comparefn), context).unwrap_or_else(|err| {
+                    sort_err = Err(err);
+                    Ordering::Equal
+                })
+            } else {
+                Ordering::Equal
+            }
+        });
+        sort_err
+    }
+
+    /// Attempts to sort a dense `IndexedProperties` buffer in place (for `sort`) or into a
+    /// cloned dense `IndexedProperties` (for `toSorted`). Returns `Ok(Some(sorted_props))` when
+    /// a dense fast path succeeded, or `Ok(None)` to fall back to the spec indexed path.
+    fn try_sort_dense_array(
+        obj: &JsObject,
+        len: u64,
+        comparefn: Option<&JsObject>,
+        in_place: bool,
+        context: &mut Context,
+    ) -> JsResult<Option<IndexedProperties>> {
+        let Some(dense_len) = Self::dense_array_len(obj, context) else {
+            return Ok(None);
+        };
+        if u64::from(dense_len) != len {
+            return Ok(None);
+        }
+
+        // Case 1: pure numeric subtraction comparator `(a, b) => a - b` or `b - a`.
+        if let Some(cmp) = comparefn
+            && let Some(reversed) = Self::detect_numeric_sub_comparator(cmp, context)
+        {
+            if in_place {
+                let mut borrowed = obj.borrow_mut();
+                match &mut borrowed.properties_mut().indexed_properties {
+                    IndexedProperties::DenseI32(vec) => {
+                        if reversed {
+                            vec.sort_unstable_by(|a, b| b.cmp(a));
+                        } else {
+                            vec.sort_unstable();
+                        }
+                        return Ok(Some(IndexedProperties::DenseI32(ThinVec::new())));
+                    }
+                    IndexedProperties::DenseF64(vec) => {
+                        if !vec.iter().any(|x| x.is_nan()) {
+                            if reversed {
+                                vec.sort_by(|a, b| b.partial_cmp(a).unwrap_or(Ordering::Equal));
+                            } else {
+                                vec.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                            }
+                            return Ok(Some(IndexedProperties::DenseF64(ThinVec::new())));
+                        }
+                    }
+                    IndexedProperties::DenseElement(vec) => {
+                        let all_num_or_undef = vec.iter().all(|v| {
+                            v.is_undefined() || v.as_number_cheap().is_some_and(|n| !n.is_nan())
+                        });
+                        if all_num_or_undef {
+                            let mut undefs = 0usize;
+                            let mut nums: Vec<(f64, JsValue)> = Vec::with_capacity(vec.len());
+                            for v in vec.iter() {
+                                if v.is_undefined() {
+                                    undefs += 1;
+                                } else {
+                                    nums.push((v.as_number_cheap().unwrap_or(0.0), v.clone()));
+                                }
+                            }
+                            if reversed {
+                                nums.sort_by(|a, b| {
+                                    b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
+                                });
+                            } else {
+                                nums.sort_by(|a, b| {
+                                    a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal)
+                                });
+                            }
+                            vec.clear();
+                            vec.extend(nums.into_iter().map(|(_, v)| v));
+                            for _ in 0..undefs {
+                                vec.push(JsValue::undefined());
+                            }
+                            return Ok(Some(IndexedProperties::DenseElement(ThinVec::new())));
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let cloned_props = {
+                    let borrowed = obj.borrow();
+                    match &borrowed.properties().indexed_properties {
+                        IndexedProperties::DenseI32(vec) => {
+                            let mut out = vec.clone();
+                            if reversed {
+                                out.sort_unstable_by(|a, b| b.cmp(a));
+                            } else {
+                                out.sort_unstable();
+                            }
+                            Some(IndexedProperties::DenseI32(out))
+                        }
+                        IndexedProperties::DenseF64(vec) if !vec.iter().any(|x| x.is_nan()) => {
+                            let mut out = vec.clone();
+                            if reversed {
+                                out.sort_by(|a, b| b.partial_cmp(a).unwrap_or(Ordering::Equal));
+                            } else {
+                                out.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+                            }
+                            Some(IndexedProperties::DenseF64(out))
+                        }
+                        IndexedProperties::DenseElement(vec)
+                            if vec.iter().all(|v| {
+                                v.is_undefined() || v.as_number_cheap().is_some_and(|n| !n.is_nan())
+                            }) =>
+                        {
+                            let mut undefs = 0usize;
+                            let mut nums: Vec<(f64, JsValue)> = Vec::with_capacity(vec.len());
+                            for v in vec.iter() {
+                                if v.is_undefined() {
+                                    undefs += 1;
+                                } else {
+                                    nums.push((v.as_number_cheap().unwrap_or(0.0), v.clone()));
+                                }
+                            }
+                            if reversed {
+                                nums.sort_by(|a, b| {
+                                    b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal)
+                                });
+                            } else {
+                                nums.sort_by(|a, b| {
+                                    a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal)
+                                });
+                            }
+                            let mut out = ThinVec::with_capacity(vec.len());
+                            out.extend(nums.into_iter().map(|(_, v)| v));
+                            for _ in 0..undefs {
+                                out.push(JsValue::undefined());
+                            }
+                            Some(IndexedProperties::DenseElement(out))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(props) = cloned_props {
+                    return Ok(Some(props));
+                }
+            }
+        }
+
+        // Case 2: Default lexicographic sort (`comparefn` is `None`).
+        if comparefn.is_none() {
+            if in_place {
+                let mut borrowed = obj.borrow_mut();
+                match &mut borrowed.properties_mut().indexed_properties {
+                    IndexedProperties::DenseI32(vec) => {
+                        vec.sort_unstable_by(|&a, &b| Self::cmp_i32_lex(a, b));
+                        return Ok(Some(IndexedProperties::DenseI32(ThinVec::new())));
+                    }
+                    IndexedProperties::DenseF64(vec) => {
+                        let mut keyed: Vec<([u8; 32], u8, f64)> = Vec::with_capacity(vec.len());
+                        let mut ryu_buf = ryu_js::Buffer::new();
+                        for &n in vec.iter() {
+                            let s = ryu_buf.format(n).as_bytes();
+                            let mut buf = [0u8; 32];
+                            let nlen = s.len().min(32);
+                            buf[..nlen].copy_from_slice(&s[..nlen]);
+                            keyed.push((buf, nlen as u8, n));
+                        }
+                        keyed.sort_by(|a, b| a.0[..a.1 as usize].cmp(&b.0[..b.1 as usize]));
+                        vec.clear();
+                        vec.extend(keyed.into_iter().map(|(_, _, n)| n));
+                        return Ok(Some(IndexedProperties::DenseF64(ThinVec::new())));
+                    }
+                    IndexedProperties::DenseElement(vec) => {
+                        if vec.iter().all(|v| v.is_undefined() || v.is_string()) {
+                            let mut undefs = 0usize;
+                            let mut strs: Vec<JsString> = Vec::with_capacity(vec.len());
+                            for v in vec.iter() {
+                                if v.is_undefined() {
+                                    undefs += 1;
+                                } else {
+                                    strs.push(v.as_string().expect("checked string").clone());
+                                }
+                            }
+                            strs.sort();
+                            vec.clear();
+                            vec.extend(strs.into_iter().map(JsValue::from));
+                            for _ in 0..undefs {
+                                vec.push(JsValue::undefined());
+                            }
+                            return Ok(Some(IndexedProperties::DenseElement(ThinVec::new())));
+                        }
+                        // Pure primitives (no objects, no symbols): `ToString` cannot throw or
+                        // have side effects, so pre-stringify once (Schwartzian transform).
+                        let all_pure_prim = vec.iter().all(|v| !v.is_object() && !v.is_symbol());
+                        if all_pure_prim {
+                            let mut undefs = 0usize;
+                            let mut keyed: Vec<(JsString, JsValue)> = Vec::with_capacity(vec.len());
+                            for v in vec.iter() {
+                                if v.is_undefined() {
+                                    undefs += 1;
+                                } else {
+                                    keyed.push((v.to_string(context)?, v.clone()));
+                                }
+                            }
+                            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                            vec.clear();
+                            vec.extend(keyed.into_iter().map(|(_, v)| v));
+                            for _ in 0..undefs {
+                                vec.push(JsValue::undefined());
+                            }
+                            return Ok(Some(IndexedProperties::DenseElement(ThinVec::new())));
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                let kind_out = {
+                    let borrowed = obj.borrow();
+                    match &borrowed.properties().indexed_properties {
+                        IndexedProperties::DenseI32(vec) => {
+                            let mut out = vec.clone();
+                            out.sort_unstable_by(|&a, &b| Self::cmp_i32_lex(a, b));
+                            Ok(Some(IndexedProperties::DenseI32(out)))
+                        }
+                        IndexedProperties::DenseF64(vec) => {
+                            let mut keyed: Vec<([u8; 32], u8, f64)> = Vec::with_capacity(vec.len());
+                            let mut ryu_buf = ryu_js::Buffer::new();
+                            for &n in vec.iter() {
+                                let s = ryu_buf.format(n).as_bytes();
+                                let mut buf = [0u8; 32];
+                                let nlen = s.len().min(32);
+                                buf[..nlen].copy_from_slice(&s[..nlen]);
+                                keyed.push((buf, nlen as u8, n));
+                            }
+                            keyed.sort_by(|a, b| a.0[..a.1 as usize].cmp(&b.0[..b.1 as usize]));
+                            let mut out = ThinVec::with_capacity(vec.len());
+                            out.extend(keyed.into_iter().map(|(_, _, n)| n));
+                            Ok(Some(IndexedProperties::DenseF64(out)))
+                        }
+                        IndexedProperties::DenseElement(vec)
+                            if vec.iter().all(|v| v.is_undefined() || v.is_string()) =>
+                        {
+                            let mut undefs = 0usize;
+                            let mut strs: Vec<JsString> = Vec::with_capacity(vec.len());
+                            for v in vec.iter() {
+                                if v.is_undefined() {
+                                    undefs += 1;
+                                } else {
+                                    strs.push(v.as_string().expect("checked string").clone());
+                                }
+                            }
+                            strs.sort();
+                            let mut out = ThinVec::with_capacity(vec.len());
+                            out.extend(strs.into_iter().map(JsValue::from));
+                            for _ in 0..undefs {
+                                out.push(JsValue::undefined());
+                            }
+                            Ok(Some(IndexedProperties::DenseElement(out)))
+                        }
+                        IndexedProperties::DenseElement(vec)
+                            if vec.iter().all(|v| !v.is_object() && !v.is_symbol()) =>
+                        {
+                            let mut undefs = 0usize;
+                            let mut keyed: Vec<(JsString, JsValue)> = Vec::with_capacity(vec.len());
+                            let mut err = None;
+                            for v in vec.iter() {
+                                if v.is_undefined() {
+                                    undefs += 1;
+                                } else {
+                                    match v.to_string(context) {
+                                        Ok(s) => keyed.push((s, v.clone())),
+                                        Err(e) => {
+                                            err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(e) = err {
+                                Err(e)
+                            } else {
+                                keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                                let mut out = ThinVec::with_capacity(vec.len());
+                                out.extend(keyed.into_iter().map(|(_, v)| v));
+                                for _ in 0..undefs {
+                                    out.push(JsValue::undefined());
+                                }
+                                Ok(Some(IndexedProperties::DenseElement(out)))
+                            }
+                        }
+                        _ => Ok(None),
+                    }
+                }?;
+                if let Some(props) = kind_out {
+                    return Ok(Some(props));
+                }
+            }
+        }
+
+        // Case 3: General comparator on dense array — extract in one borrow, partition
+        // `undefined`s out (spec never passes `undefined` to `comparefn`), sort via pooled
+        // `OrdinaryCallbackRunner`, and write back densely if `obj` was not mutated.
+        if let Some(cmp) = comparefn {
+            let (mut non_undefs, undef_count, was_i32, was_f64) = {
+                let borrowed = obj.borrow();
+                match &borrowed.properties().indexed_properties {
+                    IndexedProperties::DenseI32(vec) => (
+                        vec.iter().copied().map(JsValue::from).collect::<Vec<_>>(),
+                        0usize,
+                        true,
+                        false,
+                    ),
+                    IndexedProperties::DenseF64(vec) => (
+                        vec.iter().copied().map(JsValue::from).collect::<Vec<_>>(),
+                        0usize,
+                        false,
+                        true,
+                    ),
+                    IndexedProperties::DenseElement(vec) => {
+                        let mut items = Vec::with_capacity(vec.len());
+                        let mut undefs = 0usize;
+                        for v in vec.iter() {
+                            if v.is_undefined() {
+                                undefs += 1;
+                            } else {
+                                items.push(v.clone());
+                            }
+                        }
+                        (items, undefs, false, false)
+                    }
+                    _ => return Ok(None),
+                }
+            };
+
+            Self::sort_values_with_comparator(&mut non_undefs, cmp, context)?;
+
+            if !in_place {
+                let props = if was_i32 {
+                    let mut out = ThinVec::with_capacity(non_undefs.len());
+                    for v in non_undefs {
+                        out.push(v.as_i32().expect("was DenseI32"));
+                    }
+                    IndexedProperties::DenseI32(out)
+                } else if was_f64 {
+                    let mut out = ThinVec::with_capacity(non_undefs.len());
+                    for v in non_undefs {
+                        out.push(v.as_number_cheap().expect("was DenseF64"));
+                    }
+                    IndexedProperties::DenseF64(out)
+                } else {
+                    let mut out = ThinVec::with_capacity(non_undefs.len() + undef_count);
+                    out.extend(non_undefs);
+                    for _ in 0..undef_count {
+                        out.push(JsValue::undefined());
+                    }
+                    IndexedProperties::DenseElement(out)
+                };
+                return Ok(Some(props));
+            }
+
+            // Re-verify `obj` is still dense, extensible, and unchanged in length after
+            // running user comparator code (which may have mutated/frozen/shrunk `obj`).
+            if Self::dense_array_len(obj, context) == Some(dense_len) {
+                let mut borrowed = obj.borrow_mut();
+                if borrowed.extensible {
+                    let props = borrowed.properties_mut();
+                    match &mut props.indexed_properties {
+                        IndexedProperties::DenseI32(vec)
+                            if was_i32 && vec.len() == non_undefs.len() =>
+                        {
+                            for (dst, src) in vec.iter_mut().zip(non_undefs) {
+                                *dst = src.as_i32().expect("was DenseI32");
+                            }
+                            return Ok(Some(IndexedProperties::DenseI32(ThinVec::new())));
+                        }
+                        IndexedProperties::DenseF64(vec)
+                            if was_f64 && vec.len() == non_undefs.len() =>
+                        {
+                            for (dst, src) in vec.iter_mut().zip(non_undefs) {
+                                *dst = src.as_number_cheap().expect("was DenseF64");
+                            }
+                            return Ok(Some(IndexedProperties::DenseF64(ThinVec::new())));
+                        }
+                        IndexedProperties::DenseElement(vec)
+                            if !was_i32
+                                && !was_f64
+                                && vec.len() == non_undefs.len() + undef_count =>
+                        {
+                            vec.clear();
+                            vec.extend(non_undefs);
+                            for _ in 0..undef_count {
+                                vec.push(JsValue::undefined());
+                            }
+                            return Ok(Some(IndexedProperties::DenseElement(ThinVec::new())));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Comparator mutated `obj`: perform spec writeback with the already-sorted list.
+            let mut j = 0usize;
+            for item in non_undefs {
+                obj.set(j, item, true, context)?;
+                j += 1;
+            }
+            for _ in 0..undef_count {
+                obj.set(j, JsValue::undefined(), true, context)?;
+                j += 1;
+            }
+            return Ok(Some(IndexedProperties::DenseElement(ThinVec::new())));
+        }
+
+        Ok(None)
+    }
+
     /// [`SortIndexedProperties ( obj, len, SortCompare, holes )`][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-sortindexedproperties
@@ -3380,15 +3894,36 @@ impl Array {
             return Ok(obj.into());
         }
 
-        // 5. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
-        let sort_compare =
-            |x: &JsValue, y: &JsValue, context: &mut Context| -> JsResult<Ordering> {
-                // a. Return ? CompareArrayElements(x, y, comparefn).
-                compare_array_elements(x, y, comparefn.as_ref(), context)
-            };
+        // Fast path for packed dense arrays (numeric comparator, default lexicographic, or
+        // pooled CallFrame comparator).
+        if Self::try_sort_dense_array(&obj, len, comparefn.as_ref(), true, context)?.is_some() {
+            return Ok(obj.into());
+        }
 
-        // 5. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, skip-holes).
-        let sorted = Self::sort_indexed_properties(&obj, len, sort_compare, true, context)?;
+        // 5. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
+        let sorted = if let Some(cmp) = comparefn.as_ref() {
+            let mut non_undefs = Vec::with_capacity(len as usize);
+            let mut undefs = 0usize;
+            for i in 0..len {
+                if obj.has_property(i, context)? {
+                    let v = obj.get(i, context)?;
+                    if v.is_undefined() {
+                        undefs += 1;
+                    } else {
+                        non_undefs.push(v);
+                    }
+                }
+            }
+            Self::sort_values_with_comparator(&mut non_undefs, cmp, context)?;
+            non_undefs.resize(non_undefs.len() + undefs, JsValue::undefined());
+            non_undefs
+        } else {
+            let sort_compare =
+                |x: &JsValue, y: &JsValue, context: &mut Context| -> JsResult<Ordering> {
+                    compare_array_elements(x, y, None, context)
+                };
+            Self::sort_indexed_properties(&obj, len, sort_compare, true, context)?
+        };
 
         let sorted_len = sorted.len() as u64;
 
@@ -3443,18 +3978,40 @@ impl Array {
         // 3. Let len be ? LengthOfArrayLike(O).
         let len = o.length_of_array_like(context)?;
 
+        // Fast path for dense arrays: sort directly into a dense `IndexedProperties` buffer and
+        // wrap via `create_dense_array` (validate `len <= u32::MAX` per `ArrayCreate` first).
+        if len <= u64::from(u32::MAX)
+            && let Some(sorted_props) =
+                Self::try_sort_dense_array(&o, len, comparefn.as_ref(), false, context)?
+        {
+            return Ok(Self::create_dense_array(sorted_props, len as usize, context).into());
+        }
+
         // 4. Let A be ? ArrayCreate(len).
         let arr = Array::array_create(len, None, context)?;
 
         // 5. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
-        let sort_compare =
-            |x: &JsValue, y: &JsValue, context: &mut Context| -> JsResult<Ordering> {
-                // a. Return ? CompareArrayElements(x, y, comparefn).
-                compare_array_elements(x, y, comparefn.as_ref(), context)
-            };
-
-        // 6. Let sortedList be ? SortIndexedProperties(O, len, SortCompare, read-through-holes).
-        let sorted = Self::sort_indexed_properties(&o, len, sort_compare, false, context)?;
+        let sorted = if let Some(cmp) = comparefn.as_ref() {
+            let mut non_undefs = Vec::with_capacity(len as usize);
+            let mut undefs = 0usize;
+            for i in 0..len {
+                let v = o.get(i, context)?;
+                if v.is_undefined() {
+                    undefs += 1;
+                } else {
+                    non_undefs.push(v);
+                }
+            }
+            Self::sort_values_with_comparator(&mut non_undefs, cmp, context)?;
+            non_undefs.resize(non_undefs.len() + undefs, JsValue::undefined());
+            non_undefs
+        } else {
+            let sort_compare =
+                |x: &JsValue, y: &JsValue, context: &mut Context| -> JsResult<Ordering> {
+                    compare_array_elements(x, y, None, context)
+                };
+            Self::sort_indexed_properties(&o, len, sort_compare, false, context)?
+        };
 
         // 7. Let j be 0.
         // 8. Repeat, while j < len,

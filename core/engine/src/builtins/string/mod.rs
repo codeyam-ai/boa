@@ -1057,6 +1057,37 @@ impl String {
         // 7. Let searchLength be the length of searchString.
         let search_length = search_string.len();
 
+        // Fast path for non-functional literal string replacement without `$` substitutions
+        // over Latin1 storage (flattens rope strings once).
+        if let CallableOrString::ReplaceValue(ref replace_str) = replace_value {
+            let hay_str = string.as_str();
+            let needle_str = search_string.as_str();
+            let repl_str = replace_str.as_str();
+            if let (
+                boa_string::JsStrVariant::Latin1(hay),
+                boa_string::JsStrVariant::Latin1(needle),
+                boa_string::JsStrVariant::Latin1(repl),
+            ) = (hay_str.variant(), needle_str.variant(), repl_str.variant())
+                && memchr::memchr(b'$', repl).is_none()
+            {
+                let pos = if needle.is_empty() {
+                    Some(0)
+                } else if needle.len() == 1 {
+                    memchr::memchr(needle[0], hay)
+                } else {
+                    memchr::memmem::find(hay, needle)
+                };
+                let Some(position) = pos else {
+                    return Ok(string.into());
+                };
+                let mut out = Vec::with_capacity(hay.len() - needle.len() + repl.len());
+                out.extend_from_slice(&hay[..position]);
+                out.extend_from_slice(repl);
+                out.extend_from_slice(&hay[position + needle.len()..]);
+                return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+            }
+        }
+
         // 8. Let position be ! StringIndexOf(string, searchString, 0).
         // 9. If position is -1, return string.
         let Some(position) = string.index_of(search_string.as_str(), 0) else {
@@ -1181,6 +1212,91 @@ impl String {
 
         // 7. Let searchLength be the length of searchString.
         let search_length = search_string.len();
+
+        // Fast path for non-functional literal replacement without `$` substitutions:
+        // flattens rope strings once, scans via SIMD memchr/memmem, and copies slices directly
+        // into a single flat output buffer without per-match JsString or u16 allocations.
+        if let Err(ref replace_str) = replace {
+            let hay_str = string.as_str();
+            let needle_str = search_string.as_str();
+            let repl_str = replace_str.as_str();
+            if let (
+                boa_string::JsStrVariant::Latin1(hay),
+                boa_string::JsStrVariant::Latin1(needle),
+                boa_string::JsStrVariant::Latin1(repl),
+            ) = (hay_str.variant(), needle_str.variant(), repl_str.variant())
+                && memchr::memchr(b'$', repl).is_none()
+            {
+                if needle.is_empty() {
+                    let out_len = hay
+                        .len()
+                        .saturating_add(hay.len().saturating_add(1).saturating_mul(repl.len()));
+                    let mut out = Vec::with_capacity(out_len);
+                    for &b in hay {
+                        out.extend_from_slice(repl);
+                        out.push(b);
+                    }
+                    out.extend_from_slice(repl);
+                    return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                }
+                if needle.len() == 1 {
+                    let b = needle[0];
+                    let mut iter = memchr::memchr_iter(b, hay);
+                    let Some(first) = iter.next() else {
+                        return Ok(string.into());
+                    };
+                    let mut out = Vec::with_capacity(hay.len());
+                    out.extend_from_slice(&hay[..first]);
+                    out.extend_from_slice(repl);
+                    let mut last_end = first + 1;
+                    for pos in iter {
+                        out.extend_from_slice(&hay[last_end..pos]);
+                        out.extend_from_slice(repl);
+                        last_end = pos + 1;
+                    }
+                    out.extend_from_slice(&hay[last_end..]);
+                    return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                }
+                let finder = memchr::memmem::Finder::new(needle);
+                let mut iter = finder.find_iter(hay);
+                let Some(first) = iter.next() else {
+                    return Ok(string.into());
+                };
+                let mut out = Vec::with_capacity(hay.len());
+                out.extend_from_slice(&hay[..first]);
+                out.extend_from_slice(repl);
+                let mut last_end = first + needle.len();
+                for pos in iter {
+                    out.extend_from_slice(&hay[last_end..pos]);
+                    out.extend_from_slice(repl);
+                    last_end = pos + needle.len();
+                }
+                out.extend_from_slice(&hay[last_end..]);
+                return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+            }
+
+            if search_length > 0 && !replace_str.contains(b'$') {
+                let mut pos = hay_str.index_of(needle_str, 0);
+                let Some(first) = pos else {
+                    return Ok(string.into());
+                };
+                let mut out: Vec<u16> = Vec::with_capacity(hay_str.len());
+                let mut last_end = 0;
+                pos = Some(first);
+                while let Some(p) = pos {
+                    if let Some(chunk) = hay_str.get(last_end..p) {
+                        out.extend(chunk.iter());
+                    }
+                    out.extend(repl_str.iter());
+                    last_end = p + search_length;
+                    pos = hay_str.index_of(needle_str, last_end);
+                }
+                if let Some(tail) = hay_str.get(last_end..) {
+                    out.extend(tail.iter());
+                }
+                return Ok(js_string!(&out[..]).into());
+            }
+        }
 
         // 8. Let advanceBy be max(1, searchLength).
         let advance_by = max(1, search_length);
@@ -1997,6 +2113,21 @@ impl String {
 
         // 9. If separatorLength is 0, then
         if separator_length == 0 {
+            let take = lim.min(this_str.len());
+            if let boa_string::JsStrVariant::Latin1(hay) = this_str.as_str().variant() {
+                let mut elems = thin_vec::ThinVec::with_capacity(take);
+                for &b in &hay[..take] {
+                    elems.push(JsValue::from(JsString::from(boa_string::JsStr::latin1(&[
+                        b,
+                    ]))));
+                }
+                return Ok(Array::create_dense_array(
+                    crate::object::IndexedProperties::DenseElement(elems),
+                    take,
+                    context,
+                )
+                .into());
+            }
             // a. Let head be the substring of S from 0 to lim.
             // b. Let codeUnits be a List consisting of the sequence of code units that are the elements of head.
             let head_str = this_str.get(..lim).unwrap_or(this_str);
@@ -2011,6 +2142,66 @@ impl String {
         // 10. If S is the empty String, return ! CreateArrayFromList(« S »).
         if this_str.is_empty() {
             return Ok(Array::create_array_from_list([this_str.into()], context).into());
+        }
+
+        // Fast SIMD Latin1 split: flattens rope once, scans with memchr/memmem, and populates a
+        // dense `ThinVec<JsValue>` array directly.
+        {
+            let hay_str = this_str.as_str();
+            let sep_str = separator_str.as_str();
+            if let (boa_string::JsStrVariant::Latin1(hay), boa_string::JsStrVariant::Latin1(sep)) =
+                (hay_str.variant(), sep_str.variant())
+            {
+                #[inline]
+                fn latin1_chunk_to_val(chunk: &[u8]) -> JsValue {
+                    if chunk.is_empty() {
+                        JsValue::from(js_string!())
+                    } else {
+                        JsValue::from(JsString::from(boa_string::JsStr::latin1(chunk)))
+                    }
+                }
+
+                let mut elems = thin_vec::ThinVec::new();
+                let mut start = 0usize;
+                if sep.len() == 1 {
+                    for pos in memchr::memchr_iter(sep[0], hay) {
+                        elems.push(latin1_chunk_to_val(&hay[start..pos]));
+                        if elems.len() == lim {
+                            let n = elems.len();
+                            return Ok(Array::create_dense_array(
+                                crate::object::IndexedProperties::DenseElement(elems),
+                                n,
+                                context,
+                            )
+                            .into());
+                        }
+                        start = pos + 1;
+                    }
+                } else {
+                    let finder = memchr::memmem::Finder::new(sep);
+                    for pos in finder.find_iter(hay) {
+                        elems.push(latin1_chunk_to_val(&hay[start..pos]));
+                        if elems.len() == lim {
+                            let n = elems.len();
+                            return Ok(Array::create_dense_array(
+                                crate::object::IndexedProperties::DenseElement(elems),
+                                n,
+                                context,
+                            )
+                            .into());
+                        }
+                        start = pos + sep.len();
+                    }
+                }
+                elems.push(latin1_chunk_to_val(&hay[start..]));
+                let n = elems.len();
+                return Ok(Array::create_dense_array(
+                    crate::object::IndexedProperties::DenseElement(elems),
+                    n,
+                    context,
+                )
+                .into());
+            }
         }
 
         // 11. Let substrings be a new empty List.
@@ -2649,6 +2840,11 @@ pub(crate) fn get_substitution(
     replacement: &JsString,
     context: &mut Context,
 ) -> JsResult<JsString> {
+    // Fast path: if `replacement` contains no `$`, no substitution occurs.
+    if !replacement.contains(b'$') {
+        return Ok(replacement.clone());
+    }
+
     let mut buf = [0; 2];
     // 1. Assert: Type(matched) is String.
 

@@ -260,9 +260,9 @@ impl Map {
 
         // 1. Let M be the this value.
         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
-        let obj = this.as_object().ok_or_else(|| {
-            js_error!(TypeError: "method `Map.prototype.set` called on incompatible receiver")
-        })?;
+        let obj = this.as_object().ok_or_else(
+            || js_error!(TypeError: "method `Map.prototype.set` called on incompatible receiver"),
+        )?;
         {
             let mut map = obj.downcast_mut::<OrderedMap<JsValue>>().ok_or_else(|| {
                 js_error!(TypeError: "method `Map.prototype.set` called on incompatible receiver")
@@ -360,12 +360,12 @@ impl Map {
     pub(crate) fn get(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Let M be the this value.
         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
-        let obj = this.as_object().ok_or_else(|| {
-            js_error!(TypeError: "method `Map.prototype.get` called on incompatible receiver")
-        })?;
-        let map = obj.downcast_ref::<OrderedMap<JsValue>>().ok_or_else(|| {
-            js_error!(TypeError: "method `Map.prototype.get` called on incompatible receiver")
-        })?;
+        let obj = this.as_object().ok_or_else(
+            || js_error!(TypeError: "method `Map.prototype.get` called on incompatible receiver"),
+        )?;
+        let map = obj.downcast_ref::<OrderedMap<JsValue>>().ok_or_else(
+            || js_error!(TypeError: "method `Map.prototype.get` called on incompatible receiver"),
+        )?;
 
         // 3. Set key to CanonicalizeKeyedCollectionKey(key).
         let key = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());
@@ -420,12 +420,12 @@ impl Map {
     pub(crate) fn has(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Let M be the this value.
         // 2. Perform ? RequireInternalSlot(M, [[MapData]]).
-        let obj = this.as_object().ok_or_else(|| {
-            js_error!(TypeError: "method `Map.prototype.has` called on incompatible receiver")
-        })?;
-        let map = obj.downcast_ref::<OrderedMap<JsValue>>().ok_or_else(|| {
-            js_error!(TypeError: "method `Map.prototype.has` called on incompatible receiver")
-        })?;
+        let obj = this.as_object().ok_or_else(
+            || js_error!(TypeError: "method `Map.prototype.has` called on incompatible receiver"),
+        )?;
+        let map = obj.downcast_ref::<OrderedMap<JsValue>>().ok_or_else(
+            || js_error!(TypeError: "method `Map.prototype.has` called on incompatible receiver"),
+        )?;
 
         // 3. Set key to CanonicalizeKeyedCollectionKey(key).
         let key = canonicalize_keyed_collection_key(args.get_or_undefined(0).clone());

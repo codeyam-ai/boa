@@ -3577,6 +3577,33 @@ impl<'ctx> ByteCompiler<'ctx> {
                         i32::from(rem[5] as i8),
                     )
                 } else if param_count == 1
+                    && rem.len() >= 11
+                    && rem[0] == Opcode::SetThisPropertyByName as u8
+                    && rem[9] == Opcode::CheckReturn as u8
+                    && rem[10] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) == u32::from(param_regs[0])
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::SetThisPropArg0(read_u32_at(entry_pc + 5))
+                } else if param_count == 2
+                    && rem.len() >= 18
+                    && rem[0] == Opcode::Sub as u8
+                    && rem[13] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 14)
+                    && read_u32_at(entry_pc + 5) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 9) == u32::from(param_regs[1])
+                {
+                    LeafFastPath::SubArgs { reversed: false }
+                } else if param_count == 2
+                    && rem.len() >= 18
+                    && rem[0] == Opcode::Sub as u8
+                    && rem[13] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 14)
+                    && read_u32_at(entry_pc + 5) == u32::from(param_regs[1])
+                    && read_u32_at(entry_pc + 9) == u32::from(param_regs[0])
+                {
+                    LeafFastPath::SubArgs { reversed: true }
+                } else if param_count == 1
                     && rem.len() >= 28
                     && rem[0] == Opcode::GetThisPropertyByName as u8
                     && rem[9] == Opcode::CallMethod1 as u8

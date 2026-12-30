@@ -289,9 +289,9 @@ impl Set {
     pub(crate) fn add(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Let S be the this value.
         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
-        let obj = this.as_object().ok_or_else(|| {
-            js_error!(TypeError: "method `Set.prototype.add` called on incompatible receiver")
-        })?;
+        let obj = this.as_object().ok_or_else(
+            || js_error!(TypeError: "method `Set.prototype.add` called on incompatible receiver"),
+        )?;
         {
             let mut set = obj.downcast_mut::<OrderedSet>().ok_or_else(|| {
                 js_error!(TypeError: "method `Set.prototype.add` called on incompatible receiver")
@@ -532,12 +532,12 @@ impl Set {
     pub(crate) fn has(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         // 1. Let M be the this value.
         // 2. Perform ? RequireInternalSlot(S, [[SetData]]).
-        let obj = this.as_object().ok_or_else(|| {
-            js_error!(TypeError: "method `Set.prototype.has` called on incompatible receiver")
-        })?;
-        let set = obj.downcast_ref::<OrderedSet>().ok_or_else(|| {
-            js_error!(TypeError: "method `Set.prototype.has` called on incompatible receiver")
-        })?;
+        let obj = this.as_object().ok_or_else(
+            || js_error!(TypeError: "method `Set.prototype.has` called on incompatible receiver"),
+        )?;
+        let set = obj.downcast_ref::<OrderedSet>().ok_or_else(
+            || js_error!(TypeError: "method `Set.prototype.has` called on incompatible receiver"),
+        )?;
 
         // 3. Set value to CanonicalizeKeyedCollectionKey(key).
         let value = args.get_or_undefined(0);
