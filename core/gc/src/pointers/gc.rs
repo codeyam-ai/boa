@@ -353,9 +353,26 @@ impl<T: Trace + ?Sized> Gc<T> {
         self.inner_ptr
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn inner(&self) -> &GcBox<T> {
         // SAFETY: Please see Gc::inner_ptr()
         unsafe { self.inner_ptr().as_ref() }
+    }
+
+    /// Drops this `Gc<T>` handle assuming [`finalizer_safe()`] has already been verified `true`.
+    ///
+    /// # Safety
+    /// The caller must guarantee that the collector is not currently sweeping/finalizing on this thread.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub unsafe fn drop_when_finalizer_safe(self) {
+        debug_assert!(finalizer_safe());
+        // SAFETY: caller guarantees finalizer_safe() is true and `inner_ptr` is live.
+        unsafe {
+            self.inner_ptr.as_ref().dec_ref_count();
+        }
+        std::mem::forget(self);
     }
 }
 
@@ -368,6 +385,8 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
         false
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn finalize(&self) {
         // SAFETY: inner_ptr should be alive when calling finalize.
         // We don't call inner_ptr() to avoid overhead of calling finalizer_safe().
@@ -420,6 +439,8 @@ unsafe impl<T: Trace + ?Sized> Trace for Gc<T> {
 }
 
 impl<T: Trace + ?Sized> Clone for Gc<T> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn clone(&self) -> Self {
         let ptr = self.inner_ptr();
         // SAFETY: though `ptr` doesn't come from a `into_raw` call, it essentially does the same,
@@ -435,12 +456,16 @@ impl<T: Trace + ?Sized> Clone for Gc<T> {
 impl<T: Trace + ?Sized> Deref for Gc<T> {
     type Target = T;
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn deref(&self) -> &T {
         self.inner().value()
     }
 }
 
 impl<T: Trace + ?Sized> Drop for Gc<T> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn drop(&mut self) {
         if finalizer_safe() {
             Finalize::finalize(self);

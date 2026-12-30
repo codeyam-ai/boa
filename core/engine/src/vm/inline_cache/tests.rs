@@ -330,7 +330,7 @@ fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let (function, code) = get_codeblock(&function).unwrap();
 
     assert_eq!(code.ic.len(), 1);
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
+    assert_eq!(code.ic[0].entry_count(), 0);
 
     let o = ObjectInitializer::new(context)
         .property(js_string!("test"), 0, Attribute::all())
@@ -339,9 +339,9 @@ fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
 
     function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
 
-    assert_eq!(code.ic[0].entries.borrow().len(), 1);
+    assert_eq!(code.ic[0].entry_count(), 1);
     assert_eq!(
-        code.ic[0].entries.borrow()[0]
+        code.ic[0].slow.borrow().as_ref().unwrap().entries[0]
             .shape
             .upgrade()
             .unwrap()
@@ -359,7 +359,7 @@ fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let (function, code) = get_codeblock(&function).unwrap();
 
     assert_eq!(code.ic.len(), 1);
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
+    assert_eq!(code.ic[0].entry_count(), 0);
 
     let o = ObjectInitializer::new(context)
         .property(js_string!("test"), 0, Attribute::all())
@@ -368,9 +368,9 @@ fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
 
     function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
 
-    assert_eq!(code.ic[0].entries.borrow().len(), 1);
+    assert_eq!(code.ic[0].entry_count(), 1);
     assert_eq!(
-        code.ic[0].entries.borrow()[0]
+        code.ic[0].slow.borrow().as_ref().unwrap().entries[0]
             .shape
             .upgrade()
             .unwrap()
@@ -388,7 +388,7 @@ fn test_polymorphic_inline_cache() -> JsResult<()> {
     let (function, code) = get_codeblock(&function).unwrap();
 
     assert_eq!(code.ic.len(), 1);
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
+    assert_eq!(code.ic[0].entry_count(), 0);
     assert!(!code.ic[0].megamorphic.get());
 
     let shapes = vec![
@@ -413,7 +413,7 @@ fn test_polymorphic_inline_cache() -> JsResult<()> {
         function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
     }
 
-    assert_eq!(code.ic[0].entries.borrow().len(), 4);
+    assert_eq!(code.ic[0].entry_count(), 4);
     assert!(!code.ic[0].megamorphic.get());
 
     Ok(())
@@ -445,22 +445,38 @@ fn test_megamorphic_inline_cache() -> JsResult<()> {
             .property(js_string!("d"), 1, Attribute::all())
             .property(js_string!("test"), 1, Attribute::all())
             .build(),
+        ObjectInitializer::new(context)
+            .property(js_string!("e"), 1, Attribute::all())
+            .property(js_string!("test"), 1, Attribute::all())
+            .build(),
+        ObjectInitializer::new(context)
+            .property(js_string!("f"), 1, Attribute::all())
+            .property(js_string!("test"), 1, Attribute::all())
+            .build(),
+        ObjectInitializer::new(context)
+            .property(js_string!("g"), 1, Attribute::all())
+            .property(js_string!("test"), 1, Attribute::all())
+            .build(),
+        ObjectInitializer::new(context)
+            .property(js_string!("h"), 1, Attribute::all())
+            .property(js_string!("test"), 1, Attribute::all())
+            .build(),
     ];
 
     for o in &shapes {
         function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
     }
 
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
+    assert_eq!(code.ic[0].entry_count(), 0);
     assert!(code.ic[0].megamorphic.get());
 
     // Regression check: repeated miss should remain empty
-    let o6 = ObjectInitializer::new(context)
-        .property(js_string!("e"), 1, Attribute::all())
+    let o10 = ObjectInitializer::new(context)
+        .property(js_string!("i"), 1, Attribute::all())
         .property(js_string!("test"), 1, Attribute::all())
         .build();
-    function.call(&JsValue::undefined(), &[o6.clone().into()], context)?;
-    assert_eq!(code.ic[0].entries.borrow().len(), 0);
+    function.call(&JsValue::undefined(), &[o10.clone().into()], context)?;
+    assert_eq!(code.ic[0].entry_count(), 0);
     assert!(code.ic[0].megamorphic.get());
 
     Ok(())
@@ -545,7 +561,8 @@ fn cache_entry_records_shape_address() {
     let ic = super::InlineCache::new(js_string!("x"));
     ic.set(&shape, own_slot(0));
 
-    let entries = ic.entries.borrow();
+    let slow = ic.slow.borrow();
+    let entries = &slow.as_ref().unwrap().entries;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].shape_addr, shape.to_addr_usize());
     assert_eq!(entries[0].prototype_shape_addr, 0);
@@ -569,7 +586,7 @@ fn get_hits_recorded_shape_and_misses_others() {
 
     assert_eq!(ic.get(&a_shape), Some(own_slot(0)));
     assert_eq!(ic.get(&b_shape), None);
-    assert_eq!(ic.entries.borrow().len(), 1);
+    assert_eq!(ic.entry_count(), 1);
 }
 
 /// Two shapes cached at one site each get their own slot back.
@@ -612,12 +629,13 @@ fn entry_for_dead_shape_never_hits_reused_address() {
     }
     boa_gc::force_collect();
     // Simulate the dead shape's allocation being reused by `live_shape`.
-    ic.entries.borrow_mut()[0].shape_addr = live_shape.to_addr_usize();
-    assert!(!ic.entries.borrow()[0].shape.is_alive());
+    ic.slow.borrow_mut().as_mut().unwrap().entries[0].shape_addr = live_shape.to_addr_usize();
+    assert!(
+        !ic.slow.borrow().as_ref().unwrap().entries[0]
+            .shape
+            .is_alive()
+    );
 
     assert_eq!(ic.get(&live_shape), None);
-    assert!(
-        ic.entries.borrow().is_empty(),
-        "the dead entry is cleaned up"
-    );
+    assert_eq!(ic.entry_count(), 0, "the dead entry is cleaned up");
 }

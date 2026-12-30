@@ -18,17 +18,54 @@ use crate::{
             slot::{Slot, SlotAttributes},
         },
     },
+    value::RawJsValueBits,
 };
 
 /// The current shape of `shape`'s prototype, if it has one.
 fn prototype_shape_of(shape: &Shape) -> Option<Shape> {
-    shape
-        .prototype()
-        .map(|prototype| prototype.borrow().shape().clone())
+    shape.prototype().map(|prototype| {
+        let borrowed = prototype.borrow();
+        borrowed.mark_as_prototype();
+        borrowed.shape().clone()
+    })
 }
 
 /// Maximum prototype-chain depth cached for property reads in inline caches.
 pub(crate) const PROTO_IC_MAX_DEPTH: usize = 4;
+
+/// Marks every prototype along `depth` hops starting from `shape` with `is_prototype = true`,
+/// so any subsequent mutation to their properties or prototypes bumps `collection_epoch()`.
+#[inline]
+fn mark_proto_chain_depth(shape: &Shape, depth: usize) {
+    fn walk(shape: &Shape, remaining: usize) {
+        if remaining == 0 {
+            return;
+        }
+        shape.with_prototype(|proto| {
+            if let Some(proto) = proto {
+                let borrowed = proto.borrow();
+                borrowed.mark_as_prototype();
+                walk(borrowed.shape(), remaining - 1);
+            }
+        });
+    }
+    walk(shape, depth);
+}
+
+/// Marks every prototype on the full prototype chain starting from `shape` with `is_prototype = true`.
+#[inline]
+fn mark_all_protos_on_chain(shape: &Shape) {
+    fn walk(shape: &Shape) {
+        shape.with_prototype(|proto| {
+            if let Some(proto) = proto {
+                let borrowed = proto.borrow();
+                borrowed.mark_as_prototype();
+                walk(borrowed.shape());
+            }
+        });
+    }
+    walk(shape);
+}
 
 /// Walks an ordinary object's prototype chain up to [`PROTO_IC_MAX_DEPTH`] hops to locate the
 /// prototype holding `key`. Returns `Some((proto_shapes, slot))` when `object` does not own
@@ -68,7 +105,8 @@ pub(crate) fn collect_holder_proto_chain(
 }
 
 /// Validates `depth` (1..=4) prototype hops starting from `shape` against `expected_addrs`,
-/// and invokes `f` with a borrowed reference to `storage[slot_index]` on the target prototype.
+/// marks each visited prototype with `is_prototype = true`, and invokes `f` with a borrowed
+/// reference to `storage[slot_index]` on the target prototype.
 #[inline]
 fn with_proto_chain_slot<R>(
     shape: &Shape,
@@ -83,6 +121,7 @@ fn with_proto_chain_slot<R>(
             if proto.shape().to_addr_usize() != expected_addrs[0] {
                 return None;
             }
+            proto.mark_as_prototype();
             Some(f(&proto.properties().storage[slot_index]))
         }),
         2 => shape.with_prototype(|p1| {
@@ -91,11 +130,13 @@ fn with_proto_chain_slot<R>(
             if s1.to_addr_usize() != expected_addrs[0] {
                 return None;
             }
+            p1.mark_as_prototype();
             s1.with_prototype(|p2| {
                 let p2 = p2?.borrow();
                 if p2.shape().to_addr_usize() != expected_addrs[1] {
                     return None;
                 }
+                p2.mark_as_prototype();
                 Some(f(&p2.properties().storage[slot_index]))
             })
         }),
@@ -105,17 +146,20 @@ fn with_proto_chain_slot<R>(
             if s1.to_addr_usize() != expected_addrs[0] {
                 return None;
             }
+            p1.mark_as_prototype();
             s1.with_prototype(|p2| {
                 let p2 = p2?.borrow();
                 let s2 = p2.shape();
                 if s2.to_addr_usize() != expected_addrs[1] {
                     return None;
                 }
+                p2.mark_as_prototype();
                 s2.with_prototype(|p3| {
                     let p3 = p3?.borrow();
                     if p3.shape().to_addr_usize() != expected_addrs[2] {
                         return None;
                     }
+                    p3.mark_as_prototype();
                     Some(f(&p3.properties().storage[slot_index]))
                 })
             })
@@ -126,23 +170,27 @@ fn with_proto_chain_slot<R>(
             if s1.to_addr_usize() != expected_addrs[0] {
                 return None;
             }
+            p1.mark_as_prototype();
             s1.with_prototype(|p2| {
                 let p2 = p2?.borrow();
                 let s2 = p2.shape();
                 if s2.to_addr_usize() != expected_addrs[1] {
                     return None;
                 }
+                p2.mark_as_prototype();
                 s2.with_prototype(|p3| {
                     let p3 = p3?.borrow();
                     let s3 = p3.shape();
                     if s3.to_addr_usize() != expected_addrs[2] {
                         return None;
                     }
+                    p3.mark_as_prototype();
                     s3.with_prototype(|p4| {
                         let p4 = p4?.borrow();
                         if p4.shape().to_addr_usize() != expected_addrs[3] {
                             return None;
                         }
+                        p4.mark_as_prototype();
                         Some(f(&p4.properties().storage[slot_index]))
                     })
                 })
@@ -184,6 +232,9 @@ mod tests;
 
 pub(crate) const PIC_CAPACITY: usize = 8;
 
+/// Maximum number of cached add-property transitions per `SetPropertyByName` site.
+const TRANSITION_CAPACITY: usize = 4;
+
 /// Number of entries in the direct-mapped megamorphic inline-cache table.
 const MEGAMORPHIC_CACHE_SIZE: usize = 4096;
 const MEGAMORPHIC_CACHE_MASK: usize = MEGAMORPHIC_CACHE_SIZE - 1;
@@ -212,6 +263,7 @@ struct MegamorphicEntry {
     name_hash: u64,
     name: JsString,
     slot: Slot,
+    proto_val: RawJsValueBits,
     is_set: bool,
 }
 
@@ -225,6 +277,7 @@ impl MegamorphicEntry {
             name_hash: 0,
             name: JsString::default(),
             slot: Slot::new(),
+            proto_val: RawJsValueBits::EMPTY,
             is_set: false,
         }
     }
@@ -232,8 +285,9 @@ impl MegamorphicEntry {
 
 /// Per-VM 4K-entry direct-mapped megamorphic inline-cache table.
 ///
-/// Stores no GC pointers — soundness against freed/reused shape addresses and
-/// in-place `UniqueShape` mutations is guaranteed by `epoch == boa_gc::collection_epoch()`.
+/// Stores no GC pointers — soundness against freed/reused shape addresses,
+/// in-place `UniqueShape` mutations, and prototype property mutations is guaranteed by
+/// `epoch == boa_gc::collection_epoch()`.
 #[derive(Debug, Default)]
 pub(crate) struct MegamorphicCache {
     entries: Option<Box<[MegamorphicEntry]>>,
@@ -251,8 +305,7 @@ impl MegamorphicCache {
         let shape_addr = shape.to_addr_usize();
         let epoch = boa_gc::collection_epoch();
         let idx = megamorphic_index(shape_addr, name_hash, IS_SET);
-        // SAFETY: `table` always has length `MEGAMORPHIC_CACHE_SIZE` and `idx < MEGAMORPHIC_CACHE_SIZE`.
-        let entry = &table[idx];
+        let entry = unsafe { table.get_unchecked(idx) };
         if entry.shape_addr != shape_addr
             || entry.epoch != epoch
             || entry.is_set != IS_SET
@@ -273,18 +326,19 @@ impl MegamorphicCache {
     }
 
     #[inline]
-    pub(crate) fn get_value(
+    pub(crate) fn with_value<R>(
         &self,
         object: &crate::object::Object<crate::object::ErasedObjectData>,
         name: &JsString,
         name_hash: u64,
-    ) -> Option<(Slot, crate::JsValue)> {
+        epoch: u64,
+        f: impl FnOnce(Slot, &crate::JsValue) -> R,
+    ) -> Option<R> {
         let table = self.entries.as_deref()?;
         let shape = object.shape();
         let shape_addr = shape.to_addr_usize();
-        let epoch = boa_gc::collection_epoch();
         let idx = megamorphic_index(shape_addr, name_hash, false);
-        let entry = &table[idx];
+        let entry = unsafe { table.get_unchecked(idx) };
         if entry.shape_addr != shape_addr
             || entry.epoch != epoch
             || entry.is_set
@@ -294,19 +348,27 @@ impl MegamorphicCache {
             return None;
         }
         if entry.proto_depth == 0 {
-            return Some((
-                entry.slot,
-                object.properties().storage[entry.slot.index as usize].clone(),
-            ));
+            let slot_idx = entry.slot.index as usize;
+            debug_assert!(slot_idx < object.properties().storage.len());
+            let val = unsafe { object.properties().storage.get_unchecked(slot_idx) };
+            return Some(f(entry.slot, val));
         }
-        let val = with_proto_chain_slot(
+        if !entry.proto_val.is_empty() {
+            // SAFETY: `entry.epoch == collection_epoch()` guarantees neither GC nor any
+            // `is_prototype` object on the chain has mutated since `proto_val` was recorded.
+            #[cfg(not(feature = "jsvalue-enum"))]
+            {
+                let borrowed = unsafe { crate::JsValue::from_raw_bits_borrowed(entry.proto_val) };
+                return Some(f(entry.slot, &borrowed));
+            }
+        }
+        with_proto_chain_slot(
             shape,
             entry.proto_depth,
             &entry.proto_shape_addrs,
             entry.slot.index as usize,
-            Clone::clone,
-        )?;
-        Some((entry.slot, val))
+            |v| f(entry.slot, v),
+        )
     }
 
     #[inline]
@@ -318,16 +380,35 @@ impl MegamorphicCache {
         slot: Slot,
     ) {
         let mut proto_shape_addrs = [0; PROTO_IC_MAX_DEPTH];
+        let mut proto_val = RawJsValueBits::EMPTY;
         let proto_depth = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
             let Some(prototype_shape) = prototype_shape_of(shape) else {
                 return;
             };
             proto_shape_addrs[0] = prototype_shape.to_addr_usize();
+            if !IS_SET && !slot.attributes.is_accessor_descriptor() {
+                proto_val = with_proto_chain_slot(
+                    shape,
+                    1,
+                    &proto_shape_addrs,
+                    slot.index as usize,
+                    crate::JsValue::to_raw_bits,
+                )
+                .unwrap_or(RawJsValueBits::EMPTY);
+            }
             1
         } else {
             0
         };
-        self.set_raw::<IS_SET>(shape, proto_depth, proto_shape_addrs, name, name_hash, slot);
+        self.set_raw::<IS_SET>(
+            shape,
+            proto_depth,
+            proto_shape_addrs,
+            proto_val,
+            name,
+            name_hash,
+            slot,
+        );
     }
 
     #[inline]
@@ -346,10 +427,25 @@ impl MegamorphicCache {
         for (i, s) in proto_shapes.iter().enumerate() {
             proto_shape_addrs[i] = s.to_addr_usize();
         }
+        let depth = proto_shapes.len() as u8;
+        mark_proto_chain_depth(shape, proto_shapes.len());
+        let proto_val = if !slot.attributes.is_accessor_descriptor() {
+            with_proto_chain_slot(
+                shape,
+                depth,
+                &proto_shape_addrs,
+                slot.index as usize,
+                crate::JsValue::to_raw_bits,
+            )
+            .unwrap_or(RawJsValueBits::EMPTY)
+        } else {
+            RawJsValueBits::EMPTY
+        };
         self.set_raw::<false>(
             shape,
-            proto_shapes.len() as u8,
+            depth,
             proto_shape_addrs,
+            proto_val,
             name,
             name_hash,
             slot,
@@ -357,11 +453,13 @@ impl MegamorphicCache {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn set_raw<const IS_SET: bool>(
         &mut self,
         shape: &Shape,
         proto_depth: u8,
         proto_shape_addrs: [usize; PROTO_IC_MAX_DEPTH],
+        proto_val: RawJsValueBits,
         name: &JsString,
         name_hash: u64,
         slot: Slot,
@@ -377,6 +475,7 @@ impl MegamorphicCache {
         entry.shape_addr = shape_addr;
         entry.proto_depth = proto_depth;
         entry.proto_shape_addrs = proto_shape_addrs;
+        entry.proto_val = proto_val;
         entry.name_hash = name_hash;
         entry.name = name.clone();
         entry.slot = slot;
@@ -389,9 +488,7 @@ impl MegamorphicCache {
 pub(crate) struct CacheEntry {
     /// A weak reference is kept to the shape to avoid the shape preventing deallocation.
     pub(crate) shape: WeakShape,
-    /// The address of [`Self::shape`] when the entry was recorded. A hit compares
-    /// addresses, and only then checks the weak shape is still alive, so a lookup
-    /// never takes (and releases) a reference to the shape.
+    /// The address of [`Self::shape`] when the entry was recorded.
     #[unsafe_ignore_trace]
     pub(crate) shape_addr: usize,
     #[unsafe_ignore_trace]
@@ -414,18 +511,11 @@ pub(crate) struct CacheEntry {
 }
 
 impl CacheEntry {
-    /// Whether this entry was recorded for `shape`, the live shape at `shape_addr`.
-    ///
-    /// A live allocation has a unique address, so an entry whose shape is still alive
-    /// and was recorded at the same address is the same shape. When `epoch == collection_epoch()`,
-    /// no shape has been freed since recording so we avoid chasing the `WeakShape` ephemeron.
     #[inline]
     fn is_for(&self, shape_addr: usize, epoch: u64) -> bool {
         self.shape_addr == shape_addr && (self.epoch == epoch || self.shape.is_alive())
     }
 
-    /// Whether this is a prototype entry whose prototype chain no longer matches the shapes
-    /// recorded when the entry was created.
     #[inline]
     fn is_prototype_stale(&self, shape: &Shape, epoch: u64) -> bool {
         if self.proto_depth == 0 {
@@ -488,32 +578,8 @@ pub(crate) fn collect_ordinary_proto_shapes(
     Some(addrs)
 }
 
-/// Verifies that the prototype chain of `shape` still matches `expected` (same length,
-/// all ordinary, identical shape addresses) without cloning intermediate `JsObject` handles.
-#[inline]
-fn proto_shapes_match(shape: &Shape, expected: &[usize]) -> bool {
-    fn check_chain(shape: &Shape, expected: &[usize]) -> bool {
-        shape.with_prototype(|proto| match (proto, expected) {
-            (None, []) => true,
-            (Some(proto), &[expected_addr, ref rest @ ..]) => {
-                if !has_ordinary_proto_lookup(proto) {
-                    return false;
-                }
-                let borrowed = proto.borrow();
-                let proto_shape = borrowed.shape();
-                if proto_shape.to_addr_usize() != expected_addr {
-                    return false;
-                }
-                check_chain(proto_shape, rest)
-            }
-            _ => false,
-        })
-    }
-    check_chain(shape, expected)
-}
-
 /// Cached add-property shape transition for `SetPropertyByName` on freshly constructed objects
-/// (such as `this.x = x; this.y = y;` in class constructors).
+/// (such as `this.x = x; this.y = y;` in constructors and super-constructors).
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) struct TransitionCacheEntry {
     #[unsafe_ignore_trace]
@@ -523,14 +589,120 @@ pub(crate) struct TransitionCacheEntry {
     #[unsafe_ignore_trace]
     pub(crate) slot_index: usize,
     #[unsafe_ignore_trace]
-    pub(crate) proto_shape_addrs: ArrayVec<usize, TRANSITION_PROTO_MAX_DEPTH>,
-    #[unsafe_ignore_trace]
     pub(crate) epoch: u64,
+}
+
+/// Extracts `(code_block_ptr, realm_addr)` if `val` is a compiled, fast-callable
+/// `OrdinaryFunction` with no captured environments and no slow-call flags.
+///
+/// Called only on the cold IC-population path so hot method calls skip `extract_fast_ordinary`.
+#[inline]
+fn extract_fast_cb_from_value(val: &crate::JsValue) -> (*const crate::vm::CodeBlock, usize) {
+    let Some(func_obj) = val.as_object_borrowed() else {
+        return (std::ptr::null(), 0);
+    };
+    let ordinary_call: fn(
+        &crate::JsObject,
+        usize,
+        &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+    ) -> crate::JsResult<crate::object::internal_methods::CallValue> =
+        crate::builtins::function::function_call;
+    if !std::ptr::fn_addr_eq(func_obj.vtable().__call__, ordinary_call) {
+        return (std::ptr::null(), 0);
+    }
+    let Some(func) = func_obj.downcast_ref::<crate::builtins::function::OrdinaryFunction>() else {
+        return (std::ptr::null(), 0);
+    };
+    let code_flags = func.code.flags.get();
+    if code_flags.intersects(crate::vm::CodeBlockFlags::SLOW_CALL_MASK)
+        || !func.environments.is_empty()
+    {
+        return (std::ptr::null(), 0);
+    }
+    (
+        std::ptr::from_ref(&*func.code),
+        func.realm().addr() as usize,
+    )
+}
+
+/// Compact inline flat-cache slot (32 bytes on 64-bit, power of two, no GC pointers, no `GcRefCell`).
+///
+/// Valid only when the owning `InlineCache::fast_epoch == boa_gc::collection_epoch()`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FastSlot {
+    /// `Shape::to_addr_usize()` of the receiver object (`0` = empty).
+    pub(crate) shape_addr: usize,
+    /// Cached raw NaN-boxed bits of a prototype data property value when `proto_depth > 0`
+    /// and `!slot_attrs.is_accessor_descriptor()`. `RawJsValueBits::EMPTY` for own properties
+    /// and accessors.
+    pub(crate) proto_val: RawJsValueBits,
+    /// Pre-resolved `CodeBlock` pointer when `proto_val` is a fast-callable `OrdinaryFunction`
+    /// matching `InlineCache::fast_realm` (null otherwise).
+    pub(crate) fast_cb: *const crate::vm::CodeBlock,
+    /// Cached property slot index.
+    pub(crate) slot_index: u32,
+    /// Cached property slot attributes.
+    pub(crate) slot_attrs: SlotAttributes,
+    /// Prototype depth (`0` = own property, `1..=4` = prototype chain hit).
+    pub(crate) proto_depth: u8,
+}
+
+#[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+const _: () = assert!(size_of::<FastSlot>() == 32);
+
+impl FastSlot {
+    const EMPTY: Self = Self {
+        shape_addr: 0,
+        proto_val: RawJsValueBits::EMPTY,
+        fast_cb: std::ptr::null(),
+        slot_index: 0,
+        slot_attrs: SlotAttributes::empty(),
+        proto_depth: 0,
+    };
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) const fn slot(self) -> Slot {
+        Slot {
+            index: self.slot_index,
+            attributes: self.slot_attrs,
+        }
+    }
+}
+
+/// Cold out-of-line storage for PIC entries and add-property transitions.
+///
+/// Boxing this shrinks `InlineCache` from ~1,432 bytes to ~192 bytes so hot access sites stay
+/// resident in L1 data cache.
+#[derive(Clone, Debug, Default, Trace, Finalize)]
+pub(crate) struct InlineCacheSlow {
+    pub(crate) entries: ArrayVec<CacheEntry, PIC_CAPACITY>,
+    pub(crate) transitions: ArrayVec<TransitionCacheEntry, TRANSITION_CAPACITY>,
 }
 
 /// An inline cache entry for a property access.
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) struct InlineCache {
+    /// Collection/prototype epoch at which [`Self::fast`] entries were validated.
+    #[unsafe_ignore_trace]
+    fast_epoch: Cell<u64>,
+
+    /// Realm address shared by non-null `FastSlot::fast_cb` entries (`0` = unset).
+    #[unsafe_ignore_trace]
+    fast_realm: Cell<usize>,
+
+    /// 4-way inline flat fast-path cache (no GC pointers, no `GcRefCell` borrow).
+    #[unsafe_ignore_trace]
+    fast: [Cell<FastSlot>; 4],
+
+    /// Round-robin insertion cursor (`0..4`) into [`Self::fast`].
+    #[unsafe_ignore_trace]
+    fast_next: Cell<u8>,
+
+    /// Whether this access site has seen too many shapes and probes the megamorphic table.
+    #[unsafe_ignore_trace]
+    pub(crate) megamorphic: Cell<bool>,
+
     /// The property that is accessed.
     pub(crate) name: JsString,
 
@@ -538,28 +710,8 @@ pub(crate) struct InlineCache {
     #[unsafe_ignore_trace]
     pub(crate) name_hash: u64,
 
-    /// Multiple cached shape-to-slot entries.
-    pub(crate) entries: GcRefCell<ArrayVec<CacheEntry, PIC_CAPACITY>>,
-
-    /// Cached add-property shape transition (for `SetPropertyByName`).
-    pub(crate) transition: GcRefCell<Option<TransitionCacheEntry>>,
-
-    /// Whether this access site has seen too many shapes and probes the megamorphic table.
-    #[unsafe_ignore_trace]
-    pub(crate) megamorphic: Cell<bool>,
-
-    /// Monomorphic fast-path snapshot (no GC pointers), valid only when
-    /// `mono_shape_addr == shape_addr && mono_epoch == boa_gc::collection_epoch()`.
-    #[unsafe_ignore_trace]
-    mono_epoch: Cell<u64>,
-    #[unsafe_ignore_trace]
-    mono_shape_addr: Cell<usize>,
-    #[unsafe_ignore_trace]
-    mono_proto_depth: Cell<u8>,
-    #[unsafe_ignore_trace]
-    mono_proto_shape_addrs: Cell<[usize; PROTO_IC_MAX_DEPTH]>,
-    #[unsafe_ignore_trace]
-    mono_slot: Cell<Slot>,
+    /// Lazily-allocated cold storage for PIC entries and add-property transitions.
+    pub(crate) slow: GcRefCell<Option<Box<InlineCacheSlow>>>,
 
     /// Cached `(realm_addr, global_lexical_slots)` pair for which `self.name` was verified
     /// absent from the realm's global declarative environment (`GetNameGlobal` fast path).
@@ -577,8 +729,13 @@ impl fmt::Display for InlineCache {
             return write!(f, "(megamorphic))");
         }
 
-        let entries = self.entries.borrow();
-        let entries = entries.iter().map(|e| e.shape.to_addr_usize()).format(", ");
+        let slow = self.slow.borrow();
+        let entries = slow
+            .as_deref()
+            .map_or(&[][..], |s| s.entries.as_slice())
+            .iter()
+            .map(|e| e.shape.to_addr_usize())
+            .format(", ");
 
         write!(f, "({entries:#x}))")
     }
@@ -588,16 +745,19 @@ impl InlineCache {
     pub(crate) fn new(name: JsString) -> Self {
         let name_hash = hash_js_string(&name);
         Self {
+            fast_epoch: Cell::new(u64::MAX),
+            fast_realm: Cell::new(0),
+            fast: [
+                Cell::new(FastSlot::EMPTY),
+                Cell::new(FastSlot::EMPTY),
+                Cell::new(FastSlot::EMPTY),
+                Cell::new(FastSlot::EMPTY),
+            ],
+            fast_next: Cell::new(0),
+            megamorphic: Cell::new(false),
             name,
             name_hash,
-            entries: GcRefCell::new(ArrayVec::new()),
-            transition: GcRefCell::new(None),
-            megamorphic: Cell::new(false),
-            mono_epoch: Cell::new(u64::MAX),
-            mono_shape_addr: Cell::new(0),
-            mono_proto_depth: Cell::new(0),
-            mono_proto_shape_addrs: Cell::new([0; PROTO_IC_MAX_DEPTH]),
-            mono_slot: Cell::new(Slot::new()),
+            slow: GcRefCell::new(None),
             no_global_lexical_realm: Cell::new(0),
             no_global_lexical_slots: Cell::new(usize::MAX),
         }
@@ -627,44 +787,132 @@ impl InlineCache {
     }
 
     #[inline]
-    fn invalidate_mono(&self) {
-        self.mono_epoch.set(u64::MAX);
-        self.mono_shape_addr.set(0);
+    fn invalidate_fast(&self) {
+        self.fast_epoch.set(u64::MAX);
+        self.fast_realm.set(0);
+        self.fast[0].set(FastSlot::EMPTY);
+        self.fast[1].set(FastSlot::EMPTY);
+        self.fast[2].set(FastSlot::EMPTY);
+        self.fast[3].set(FastSlot::EMPTY);
+        self.fast_next.set(0);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn fast_realm_matches(&self, caller_realm_addr: usize) -> bool {
+        self.fast_realm.get() == caller_realm_addr
     }
 
     #[inline]
-    fn update_mono(
+    fn update_fast(
         &self,
         shape_addr: usize,
         proto_depth: u8,
-        proto_shape_addrs: [usize; PROTO_IC_MAX_DEPTH],
+        proto_val: RawJsValueBits,
+        mut fast_cb: *const crate::vm::CodeBlock,
+        cb_realm: usize,
         slot: Slot,
         epoch: u64,
     ) {
-        self.mono_shape_addr.set(shape_addr);
-        self.mono_proto_depth.set(proto_depth);
-        self.mono_proto_shape_addrs.set(proto_shape_addrs);
-        self.mono_slot.set(slot);
-        self.mono_epoch.set(epoch);
+        let same_epoch = self.fast_epoch.get() == epoch;
+        if !same_epoch {
+            self.fast_realm
+                .set(if fast_cb.is_null() { 0 } else { cb_realm });
+        } else if !fast_cb.is_null() {
+            let cur_realm = self.fast_realm.get();
+            if cur_realm == 0 {
+                self.fast_realm.set(cb_realm);
+            } else if cur_realm != cb_realm {
+                // Cross-realm method at the same site: keep proto_val but skip fast_cb shortcut.
+                fast_cb = std::ptr::null();
+            }
+        }
+        let new_entry = FastSlot {
+            shape_addr,
+            proto_val,
+            fast_cb,
+            slot_index: slot.index,
+            slot_attrs: slot.attributes,
+            proto_depth,
+        };
+        if !same_epoch {
+            self.fast[0].set(new_entry);
+            self.fast[1].set(FastSlot::EMPTY);
+            self.fast[2].set(FastSlot::EMPTY);
+            self.fast[3].set(FastSlot::EMPTY);
+            self.fast_next.set(1);
+            self.fast_epoch.set(epoch);
+            return;
+        }
+        for cell in &self.fast {
+            let cur = cell.get();
+            if cur.shape_addr == shape_addr || cur.shape_addr == 0 {
+                cell.set(new_entry);
+                return;
+            }
+        }
+        let idx = (self.fast_next.get() as usize) & 3;
+        self.fast[idx].set(new_entry);
+        self.fast_next.set(((idx + 1) & 3) as u8);
+    }
+
+    /// Inline 4-way flat-slot lookup returning the matching [`FastSlot`] when `fast_epoch == ic_epoch`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn lookup_fast_slot(&self, shape_addr: usize, ic_epoch: u64) -> Option<FastSlot> {
+        if self.fast_epoch.get() == ic_epoch {
+            let f0 = self.fast[0].get();
+            if f0.shape_addr == shape_addr {
+                return Some(f0);
+            }
+            let f1 = self.fast[1].get();
+            if f1.shape_addr == shape_addr {
+                return Some(f1);
+            }
+            let f2 = self.fast[2].get();
+            if f2.shape_addr == shape_addr {
+                return Some(f2);
+            }
+            let f3 = self.fast[3].get();
+            if f3.shape_addr == shape_addr {
+                return Some(f3);
+            }
+        }
+        None
+    }
+
+    /// Attempts an add-property shape-transition cache hit for `shape` using a caller-supplied
+    /// `ic_epoch`. Because every prototype on `from_shape`'s chain was marked `is_prototype = true`
+    /// when the transition was cached, `entry.epoch == ic_epoch` guarantees the entire prototype
+    /// chain is unchanged without walking it.
+    #[inline]
+    pub(crate) fn get_transition_fast(
+        &self,
+        shape: &Shape,
+        ic_epoch: u64,
+    ) -> Option<(Shape, usize)> {
+        let slow = self.slow.borrow();
+        let transitions = &slow.as_deref()?.transitions;
+        if transitions.is_empty() {
+            return None;
+        }
+        let shape_addr = shape.to_addr_usize();
+        for entry in transitions {
+            if entry.from_shape_addr == shape_addr && entry.epoch == ic_epoch {
+                let to_shape = entry.to_shape.upgrade()?;
+                return Some((to_shape, entry.slot_index));
+            }
+        }
+        None
     }
 
     /// Attempts an add-property shape-transition cache hit for `shape`.
-    /// Returns `(new_shape, expected_storage_len)` on a valid hit.
     #[inline]
     pub(crate) fn get_transition(&self, shape: &Shape) -> Option<(Shape, usize)> {
-        let transition = self.transition.borrow();
-        let entry = transition.as_ref()?;
-        if entry.from_shape_addr != shape.to_addr_usize()
-            || entry.epoch != boa_gc::collection_epoch()
-            || !proto_shapes_match(shape, &entry.proto_shape_addrs)
-        {
-            return None;
-        }
-        let to_shape = entry.to_shape.upgrade()?;
-        Some((to_shape, entry.slot_index))
+        self.get_transition_fast(shape, boa_gc::collection_epoch())
     }
 
-    /// Records an add-property shape transition for `SetPropertyByName`.
+    /// Records an add-property shape transition for `SetPropertyByName` (up to 4 shapes per site).
     pub(crate) fn set_transition(
         &self,
         from_shape: &Shape,
@@ -672,14 +920,35 @@ impl InlineCache {
         slot_index: usize,
         proto_shape_addrs: ArrayVec<usize, TRANSITION_PROTO_MAX_DEPTH>,
     ) {
-        *self.transition.borrow_mut() = Some(TransitionCacheEntry {
-            from_shape_addr: from_shape.to_addr_usize(),
+        // Mark every prototype on `from_shape`'s chain so any future prototype mutation
+        // bumps `collection_epoch()` and invalidates this transition entry.
+        mark_all_protos_on_chain(from_shape);
+        let from_shape_addr = from_shape.to_addr_usize();
+        let epoch = boa_gc::collection_epoch();
+        let entry = TransitionCacheEntry {
+            from_shape_addr,
             from_shape: WeakShape::from(from_shape),
             to_shape: WeakShape::from(to_shape),
             slot_index,
-            proto_shape_addrs,
-            epoch: boa_gc::collection_epoch(),
-        });
+            epoch,
+        };
+        drop(proto_shape_addrs);
+        let mut slow_guard = self.slow.borrow_mut();
+        let slow = slow_guard.get_or_insert_with(|| Box::new(InlineCacheSlow::default()));
+        for existing in &mut slow.transitions {
+            if existing.from_shape_addr == from_shape_addr {
+                *existing = entry;
+                return;
+            }
+        }
+        if slow.transitions.try_push(entry.clone()).is_err() {
+            // Evict stale entries from older epochs first, otherwise replace slot 0.
+            if let Some(pos) = slow.transitions.iter().position(|e| e.epoch != epoch) {
+                slow.transitions[pos] = entry;
+            } else {
+                slow.transitions[0] = entry;
+            }
+        }
     }
 
     pub(crate) fn set(&self, shape: &Shape, slot: Slot) {
@@ -726,7 +995,6 @@ impl InlineCache {
             return false;
         }
         let shape_addr = shape.to_addr_usize();
-        let epoch = boa_gc::collection_epoch();
         let mut weak_protos = ArrayVec::new();
         let mut proto_shape_addrs = [0; PROTO_IC_MAX_DEPTH];
         for (i, s) in proto_shapes.iter().enumerate() {
@@ -734,8 +1002,27 @@ impl InlineCache {
             proto_shape_addrs[i] = s.to_addr_usize();
         }
         let proto_depth = proto_shapes.len() as u8;
-        let mut entries = self.entries.borrow_mut();
-        if entries
+        mark_proto_chain_depth(shape, proto_shapes.len());
+        let (proto_val, fast_cb, cb_realm) = if !slot.attributes.is_accessor_descriptor() {
+            with_proto_chain_slot(
+                shape,
+                proto_depth,
+                &proto_shape_addrs,
+                slot.index as usize,
+                |v| {
+                    let (cb, realm) = extract_fast_cb_from_value(v);
+                    (v.to_raw_bits(), cb, realm)
+                },
+            )
+            .unwrap_or((RawJsValueBits::EMPTY, std::ptr::null(), 0))
+        } else {
+            (RawJsValueBits::EMPTY, std::ptr::null(), 0)
+        };
+        let epoch = boa_gc::collection_epoch();
+        let mut slow_guard = self.slow.borrow_mut();
+        let slow = slow_guard.get_or_insert_with(|| Box::new(InlineCacheSlow::default()));
+        if slow
+            .entries
             .try_push(CacheEntry {
                 shape: shape.into(),
                 shape_addr,
@@ -750,13 +1037,19 @@ impl InlineCache {
             .is_err()
         {
             self.megamorphic.set(true);
-            self.invalidate_mono();
-            entries.clear();
+            self.invalidate_fast();
+            slow.entries.clear();
             return false;
         }
-        if entries.len() == 1 {
-            self.update_mono(shape_addr, proto_depth, proto_shape_addrs, slot, epoch);
-        }
+        self.update_fast(
+            shape_addr,
+            proto_depth,
+            proto_val,
+            fast_cb,
+            cb_realm,
+            slot,
+            epoch,
+        );
         true
     }
 
@@ -768,6 +1061,9 @@ impl InlineCache {
 
         let mut proto_shapes = ArrayVec::new();
         let mut proto_shape_addrs = [0; PROTO_IC_MAX_DEPTH];
+        let mut proto_val = RawJsValueBits::EMPTY;
+        let mut fast_cb = std::ptr::null();
+        let mut cb_realm = 0usize;
         let proto_depth = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
             let Some(prototype_shape) = prototype_shape_of(shape) else {
                 // A prototype slot without a prototype cannot be served from the cache.
@@ -775,6 +1071,17 @@ impl InlineCache {
             };
             proto_shape_addrs[0] = prototype_shape.to_addr_usize();
             proto_shapes.push(WeakShape::from(&prototype_shape));
+            if !slot.attributes.is_accessor_descriptor()
+                && let Some((raw, cb, realm)) =
+                    with_proto_chain_slot(shape, 1, &proto_shape_addrs, slot.index as usize, |v| {
+                        let (cb, realm) = extract_fast_cb_from_value(v);
+                        (v.to_raw_bits(), cb, realm)
+                    })
+            {
+                proto_val = raw;
+                fast_cb = cb;
+                cb_realm = realm;
+            }
             1
         } else {
             0
@@ -782,10 +1089,11 @@ impl InlineCache {
 
         let shape_addr = shape.to_addr_usize();
         let epoch = boa_gc::collection_epoch();
-        let mut entries = self.entries.borrow_mut();
+        let mut slow_guard = self.slow.borrow_mut();
+        let slow = slow_guard.get_or_insert_with(|| Box::new(InlineCacheSlow::default()));
 
-        // Add a new entry if there's space.
-        if entries
+        if slow
+            .entries
             .try_push(CacheEntry {
                 shape: shape.into(),
                 shape_addr,
@@ -799,15 +1107,20 @@ impl InlineCache {
             })
             .is_err()
         {
-            // Polymorphic cache is full: transition to megamorphic.
             self.megamorphic.set(true);
-            self.invalidate_mono();
-            entries.clear();
+            self.invalidate_fast();
+            slow.entries.clear();
             return false;
         }
-        if entries.len() == 1 {
-            self.update_mono(shape_addr, proto_depth, proto_shape_addrs, slot, epoch);
-        }
+        self.update_fast(
+            shape_addr,
+            proto_depth,
+            proto_val,
+            fast_cb,
+            cb_realm,
+            slot,
+            epoch,
+        );
         true
     }
 
@@ -819,21 +1132,46 @@ impl InlineCache {
         self.get_in_pic(shape)
     }
 
+    /// Fast inline 4-way slot lookup for `SetPropertyByName` / `GetPropertyByName` using a
+    /// caller-cached `ic_epoch`.
     #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn get_slot_fast<const IS_SET: bool>(
+        &self,
+        shape: &Shape,
+        ic_epoch: u64,
+        mega: &MegamorphicCache,
+    ) -> Option<Slot> {
+        let shape_addr = shape.to_addr_usize();
+        if self.fast_epoch.get() == ic_epoch {
+            let f0 = self.fast[0].get();
+            if f0.shape_addr == shape_addr && f0.proto_depth == 0 {
+                return Some(f0.slot());
+            }
+            let f1 = self.fast[1].get();
+            if f1.shape_addr == shape_addr && f1.proto_depth == 0 {
+                return Some(f1.slot());
+            }
+            let f2 = self.fast[2].get();
+            if f2.shape_addr == shape_addr && f2.proto_depth == 0 {
+                return Some(f2.slot());
+            }
+            let f3 = self.fast[3].get();
+            if f3.shape_addr == shape_addr && f3.proto_depth == 0 {
+                return Some(f3.slot());
+            }
+        }
+        self.get_with_table_slow::<IS_SET>(shape, shape_addr, ic_epoch, mega)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn get_with_table<const IS_SET: bool>(
         &self,
         shape: &Shape,
         mega: &MegamorphicCache,
     ) -> Option<Slot> {
-        let shape_addr = shape.to_addr_usize();
-        let epoch = boa_gc::collection_epoch();
-        if self.mono_shape_addr.get() == shape_addr
-            && self.mono_epoch.get() == epoch
-            && self.mono_proto_depth.get() == 0
-        {
-            return Some(self.mono_slot.get());
-        }
-        self.get_with_table_slow::<IS_SET>(shape, shape_addr, epoch, mega)
+        self.get_slot_fast::<IS_SET>(shape, boa_gc::collection_epoch(), mega)
     }
 
     #[inline(never)]
@@ -847,16 +1185,15 @@ impl InlineCache {
         if self.megamorphic.get() {
             return mega.get::<IS_SET>(shape, &self.name, self.name_hash);
         }
-        if self.mono_shape_addr.get() == shape_addr && self.mono_epoch.get() == epoch {
-            let depth = self.mono_proto_depth.get();
-            if depth == 1 {
-                let addrs = self.mono_proto_shape_addrs.get();
-                if validate_proto_chain_addrs(shape, 1, &addrs) {
-                    return Some(self.mono_slot.get());
+        if self.fast_epoch.get() == epoch {
+            for cell in &self.fast {
+                let entry = cell.get();
+                if entry.shape_addr == shape_addr {
+                    if entry.proto_depth <= 1 {
+                        return Some(entry.slot());
+                    }
+                    return None;
                 }
-                self.invalidate_mono();
-            } else {
-                return None;
             }
         }
         self.get_in_pic_slow(shape, shape_addr, epoch)
@@ -866,19 +1203,15 @@ impl InlineCache {
     fn get_in_pic(&self, shape: &Shape) -> Option<Slot> {
         let shape_addr = shape.to_addr_usize();
         let epoch = boa_gc::collection_epoch();
-        if self.mono_shape_addr.get() == shape_addr && self.mono_epoch.get() == epoch {
-            let depth = self.mono_proto_depth.get();
-            if depth == 0 {
-                return Some(self.mono_slot.get());
-            }
-            if depth == 1 {
-                let addrs = self.mono_proto_shape_addrs.get();
-                if validate_proto_chain_addrs(shape, 1, &addrs) {
-                    return Some(self.mono_slot.get());
+        if self.fast_epoch.get() == epoch {
+            for cell in &self.fast {
+                let entry = cell.get();
+                if entry.shape_addr == shape_addr {
+                    if entry.proto_depth <= 1 {
+                        return Some(entry.slot());
+                    }
+                    return None;
                 }
-                self.invalidate_mono();
-            } else {
-                return None;
             }
         }
         self.get_in_pic_slow(shape, shape_addr, epoch)
@@ -886,7 +1219,8 @@ impl InlineCache {
 
     fn get_in_pic_slow(&self, shape: &Shape, shape_addr: usize, epoch: u64) -> Option<Slot> {
         {
-            let entries = self.entries.borrow();
+            let slow = self.slow.borrow();
+            let entries = &slow.as_deref()?.entries;
             let mut has_stale = false;
             for entry in entries.iter() {
                 if entry.is_for(shape_addr, epoch) {
@@ -897,10 +1231,33 @@ impl InlineCache {
                         has_stale = true;
                         break;
                     }
-                    self.update_mono(
+                    let (proto_val, fast_cb, cb_realm) = if entry.proto_depth == 1
+                        && !entry.slot.attributes.is_accessor_descriptor()
+                    {
+                        with_proto_chain_slot(
+                            shape,
+                            1,
+                            &entry.proto_shape_addrs,
+                            entry.slot.index as usize,
+                            |v| {
+                                let (cb, realm) = extract_fast_cb_from_value(v);
+                                (v.to_raw_bits(), cb, realm)
+                            },
+                        )
+                        .unwrap_or((
+                            RawJsValueBits::EMPTY,
+                            std::ptr::null(),
+                            0,
+                        ))
+                    } else {
+                        (RawJsValueBits::EMPTY, std::ptr::null(), 0)
+                    };
+                    self.update_fast(
                         shape_addr,
                         entry.proto_depth,
-                        entry.proto_shape_addrs,
+                        proto_val,
+                        fast_cb,
+                        cb_realm,
                         entry.slot,
                         epoch,
                     );
@@ -921,7 +1278,7 @@ impl InlineCache {
         Some(slot)
     }
 
-    /// Monomorphic fast lookup that passes a borrowed `&JsValue` to `f` without cloning the
+    /// Monomorphic/4-way fast lookup that passes a borrowed `&JsValue` to `f` without cloning the
     /// property value (e.g. for inspecting a cached `NativeFunctionPointer` on method calls).
     #[inline]
     pub(crate) fn with_value_ref<R>(
@@ -932,61 +1289,72 @@ impl InlineCache {
         let shape = object.shape();
         let shape_addr = shape.to_addr_usize();
         let epoch = boa_gc::collection_epoch();
-        if self.mono_shape_addr.get() == shape_addr && self.mono_epoch.get() == epoch {
-            let slot = self.mono_slot.get();
-            let depth = self.mono_proto_depth.get();
-            if depth == 0 {
-                return Some(f(slot, &object.properties().storage[slot.index as usize]));
+        if self.fast_epoch.get() == epoch {
+            for cell in &self.fast {
+                let entry = cell.get();
+                if entry.shape_addr == shape_addr {
+                    if entry.proto_depth == 0 {
+                        let idx = entry.slot_index as usize;
+                        debug_assert!(idx < object.properties().storage.len());
+                        return Some(f(entry.slot(), unsafe {
+                            object.properties().storage.get_unchecked(idx)
+                        }));
+                    }
+                    if !entry.proto_val.is_empty() {
+                        #[cfg(not(feature = "jsvalue-enum"))]
+                        {
+                            let borrowed =
+                                unsafe { crate::JsValue::from_raw_bits_borrowed(entry.proto_val) };
+                            return Some(f(entry.slot(), &borrowed));
+                        }
+                    }
+                    return None;
+                }
             }
-            let addrs = self.mono_proto_shape_addrs.get();
-            if let Some(res) =
-                with_proto_chain_slot(shape, depth, &addrs, slot.index as usize, |v| f(slot, v))
-            {
-                return Some(res);
-            }
-            self.invalidate_mono();
         }
         None
     }
 
-    /// Fast combined lookup + value read for `GetPropertyByName`: validates and reads
-    /// prototype properties (up to depth 4) in a single pass per hop without cloning prototypes.
-    ///
-    /// Keeps the monomorphic depth-0/1 hot path tiny and inline while outlining polymorphic/deep
-    /// lookups to preserve L1 instruction cache locality in the VM dispatch loop.
+    /// Fast combined lookup + value read for `GetPropertyByName` using a caller-cached `ic_epoch`.
     #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn get_value_fast(
+        &self,
+        object: &crate::object::Object<crate::object::ErasedObjectData>,
+        ic_epoch: u64,
+        mega: &MegamorphicCache,
+    ) -> Option<(Slot, crate::JsValue)> {
+        let shape = object.shape();
+        let shape_addr = shape.to_addr_usize();
+        if let Some(entry) = self.lookup_fast_slot(shape_addr, ic_epoch) {
+            if entry.proto_depth == 0 {
+                let idx = entry.slot_index as usize;
+                debug_assert!(idx < object.properties().storage.len());
+                let val = unsafe { object.properties().storage.get_unchecked(idx).clone() };
+                return Some((entry.slot(), val));
+            }
+            if !entry.proto_val.is_empty() {
+                #[cfg(not(feature = "jsvalue-enum"))]
+                {
+                    let borrowed =
+                        unsafe { crate::JsValue::from_raw_bits_borrowed(entry.proto_val) };
+                    return Some((entry.slot(), (*borrowed).clone()));
+                }
+            }
+        }
+        self.get_value_with_table_slow(object, shape, shape_addr, ic_epoch, mega)
+    }
+
+    /// Fast combined lookup + value read for `GetPropertyByName`: validates and reads
+    /// own or prototype properties (up to depth 4).
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn get_value_with_table(
         &self,
         object: &crate::object::Object<crate::object::ErasedObjectData>,
         mega: &MegamorphicCache,
     ) -> Option<(Slot, crate::JsValue)> {
-        let shape = object.shape();
-        let shape_addr = shape.to_addr_usize();
-        let epoch = boa_gc::collection_epoch();
-        if self.mono_shape_addr.get() == shape_addr && self.mono_epoch.get() == epoch {
-            let slot = self.mono_slot.get();
-            let depth = self.mono_proto_depth.get();
-            if depth == 0 {
-                return Some((
-                    slot,
-                    object.properties().storage[slot.index as usize].clone(),
-                ));
-            }
-            if depth == 1 {
-                let expected = self.mono_proto_shape_addrs.get()[0];
-                if let Some(val) = shape.with_prototype(|proto| {
-                    let proto = proto?.borrow();
-                    if proto.shape().to_addr_usize() != expected {
-                        return None;
-                    }
-                    Some(proto.properties().storage[slot.index as usize].clone())
-                }) {
-                    return Some((slot, val));
-                }
-                self.invalidate_mono();
-            }
-        }
-        self.get_value_with_table_slow(object, shape, shape_addr, epoch, mega)
+        self.get_value_fast(object, boa_gc::collection_epoch(), mega)
     }
 
     #[inline(never)]
@@ -998,26 +1366,15 @@ impl InlineCache {
         epoch: u64,
         mega: &MegamorphicCache,
     ) -> Option<(Slot, crate::JsValue)> {
-        if self.mono_shape_addr.get() == shape_addr && self.mono_epoch.get() == epoch {
-            let slot = self.mono_slot.get();
-            let depth = self.mono_proto_depth.get();
-            if depth >= 2 {
-                let addrs = self.mono_proto_shape_addrs.get();
-                if let Some(val) =
-                    with_proto_chain_slot(shape, depth, &addrs, slot.index as usize, Clone::clone)
-                {
-                    return Some((slot, val));
-                }
-                self.invalidate_mono();
-            }
-        }
-
         if self.megamorphic.get() {
-            return mega.get_value(object, &self.name, self.name_hash);
+            return mega.with_value(object, &self.name, self.name_hash, epoch, |slot, v| {
+                (slot, v.clone())
+            });
         }
 
         {
-            let entries = self.entries.borrow();
+            let slow = self.slow.borrow();
+            let entries = &slow.as_deref()?.entries;
             let mut has_stale = false;
             for entry in entries.iter() {
                 if entry.is_for(shape_addr, epoch) {
@@ -1028,18 +1385,29 @@ impl InlineCache {
                             has_stale = true;
                             break;
                         }
-                        let proto_val = with_proto_chain_slot(
+                        let proto_res = with_proto_chain_slot(
                             shape,
                             entry.proto_depth,
                             &entry.proto_shape_addrs,
                             entry.slot.index as usize,
-                            Clone::clone,
+                            |v| {
+                                let (raw, cb, realm) =
+                                    if !entry.slot.attributes.is_accessor_descriptor() {
+                                        let (cb, realm) = extract_fast_cb_from_value(v);
+                                        (v.to_raw_bits(), cb, realm)
+                                    } else {
+                                        (RawJsValueBits::EMPTY, std::ptr::null(), 0)
+                                    };
+                                (raw, cb, realm, v.clone())
+                            },
                         );
-                        if let Some(val) = proto_val {
-                            self.update_mono(
+                        if let Some((proto_val, fast_cb, cb_realm, val)) = proto_res {
+                            self.update_fast(
                                 shape_addr,
                                 entry.proto_depth,
-                                entry.proto_shape_addrs,
+                                proto_val,
+                                fast_cb,
+                                cb_realm,
                                 entry.slot,
                                 epoch,
                             );
@@ -1048,8 +1416,18 @@ impl InlineCache {
                         has_stale = true;
                         break;
                     }
-                    self.update_mono(shape_addr, 0, [0; PROTO_IC_MAX_DEPTH], entry.slot, epoch);
-                    let val = object.properties().storage[entry.slot.index as usize].clone();
+                    self.update_fast(
+                        shape_addr,
+                        0,
+                        RawJsValueBits::EMPTY,
+                        std::ptr::null(),
+                        0,
+                        entry.slot,
+                        epoch,
+                    );
+                    let idx = entry.slot.index as usize;
+                    debug_assert!(idx < object.properties().storage.len());
+                    let val = unsafe { object.properties().storage.get_unchecked(idx).clone() };
                     return Some((entry.slot, val));
                 }
                 if entry.epoch != epoch && !entry.shape.is_alive() {
@@ -1077,8 +1455,9 @@ impl InlineCache {
         shape_addr: usize,
         epoch: u64,
     ) -> Option<(Slot, u8, [usize; PROTO_IC_MAX_DEPTH])> {
-        self.invalidate_mono();
-        let mut entries = self.entries.borrow_mut();
+        self.invalidate_fast();
+        let mut slow_guard = self.slow.borrow_mut();
+        let entries = &mut slow_guard.as_deref_mut()?.entries;
         let mut i = 0;
         while i < entries.len() {
             let entry = &entries[i];
@@ -1096,5 +1475,10 @@ impl InlineCache {
             }
         }
         None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.slow.borrow().as_deref().map_or(0, |s| s.entries.len())
     }
 }

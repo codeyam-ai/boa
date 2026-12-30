@@ -633,6 +633,8 @@ pub(crate) fn rewrite_last_use_moves(
             | Instruction::JumpIfFalse { address, value }
             | Instruction::JumpIfNotUndefined { address, value }
             | Instruction::JumpIfNullOrUndefined { address, value }
+            | Instruction::JumpIfLooseNull { address, value }
+            | Instruction::JumpIfNotLooseNull { address, value }
             | Instruction::LogicalAnd { address, value }
             | Instruction::LogicalOr { address, value }
             | Instruction::Coalesce { address, value } => {
@@ -643,7 +645,9 @@ pub(crate) fn rewrite_last_use_moves(
             Instruction::JumpIfNotLessThan { address, lhs, rhs }
             | Instruction::JumpIfNotLessThanOrEqual { address, lhs, rhs }
             | Instruction::JumpIfNotGreaterThan { address, lhs, rhs }
-            | Instruction::JumpIfNotGreaterThanOrEqual { address, lhs, rhs } => {
+            | Instruction::JumpIfNotGreaterThanOrEqual { address, lhs, rhs }
+            | Instruction::JumpIfNotLooseEq { address, lhs, rhs }
+            | Instruction::JumpIfLooseEq { address, lhs, rhs } => {
                 push_uses!(lhs, rhs);
                 targets.push(address.as_u32());
             }
@@ -761,11 +765,7 @@ pub(crate) fn rewrite_last_use_moves(
             | Instruction::PushGlobalFunc { .. }
             | Instruction::PushThisMethodByName { .. } => {}
 
-            Instruction::Reserved17
-            | Instruction::Reserved18
-            | Instruction::Reserved19
-            | Instruction::Reserved20
-            | Instruction::Reserved21
+            Instruction::Reserved21
             | Instruction::Reserved22
             | Instruction::Reserved23
             | Instruction::Reserved24

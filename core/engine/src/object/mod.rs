@@ -175,6 +175,10 @@ pub struct Object<T: ?Sized> {
     pub(crate) properties: PropertyMap,
     /// Whether it can have new properties added to it.
     pub(crate) extensible: bool,
+    /// Whether this object has been cached on a prototype chain in an inline cache.
+    /// Any subsequent mutation to `self.properties` bumps `boa_gc::bump_collection_epoch()`.
+    #[unsafe_ignore_trace]
+    pub(crate) is_prototype: std::cell::Cell<bool>,
     /// The `[[PrivateElements]]` internal slot.
     private_elements: ThinVec<(PrivateName, PrivateElement)>,
     /// The inner object data
@@ -186,6 +190,7 @@ impl<T: Default> Default for Object<T> {
         Self {
             properties: PropertyMap::default(),
             extensible: true,
+            is_prototype: std::cell::Cell::new(false),
             private_elements: ThinVec::new(),
             data: ObjectData::default(),
         }
@@ -265,6 +270,9 @@ impl<T: ?Sized> Object<T> {
     pub fn set_prototype<O: Into<JsPrototype>>(&mut self, prototype: O) -> bool {
         let prototype = prototype.into();
         if self.extensible {
+            if self.is_prototype.get() {
+                boa_gc::bump_collection_epoch();
+            }
             self.properties.shape = self.properties.shape.change_prototype_transition(prototype);
             true
         } else {
@@ -283,7 +291,17 @@ impl<T: ?Sized> Object<T> {
 
     #[inline]
     pub(crate) fn properties_mut(&mut self) -> &mut PropertyMap {
+        if self.is_prototype.get() {
+            boa_gc::bump_collection_epoch();
+        }
         &mut self.properties
+    }
+
+    /// Marks this object as a cached prototype so any future property or prototype mutation
+    /// invalidates epoch-keyed prototype inline caches.
+    #[inline]
+    pub(crate) fn mark_as_prototype(&self) {
+        self.is_prototype.set(true);
     }
 
     /// Inserts a field in the object `properties` without checking if it's writable.
@@ -295,6 +313,9 @@ impl<T: ?Sized> Object<T> {
         K: Into<PropertyKey>,
         P: Into<PropertyDescriptor>,
     {
+        if self.is_prototype.get() {
+            boa_gc::bump_collection_epoch();
+        }
         self.properties.insert(&key.into(), property.into())
     }
 
@@ -303,6 +324,9 @@ impl<T: ?Sized> Object<T> {
     /// Returns `true` if the property was removed, `false` otherwise.
     #[inline]
     pub(crate) fn remove(&mut self, key: &PropertyKey) -> bool {
+        if self.is_prototype.get() {
+            boa_gc::bump_collection_epoch();
+        }
         self.properties.remove(key)
     }
 
@@ -632,12 +656,14 @@ impl<'ctx> ConstructorBuilder<'ctx> {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
                 extensible: true,
+                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             },
             prototype: Object {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
                 extensible: true,
+                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             },
             length: 0,
@@ -904,6 +930,7 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             let mut constructor = Object {
                 properties: self.constructor_object.properties,
                 extensible: self.constructor_object.extensible,
+                is_prototype: self.constructor_object.is_prototype,
                 private_elements: self.constructor_object.private_elements,
                 data: ObjectData::new(data),
             };

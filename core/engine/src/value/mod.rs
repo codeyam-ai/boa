@@ -141,9 +141,47 @@ impl std::ops::Deref for JsObjectBorrow<'_> {
     }
 }
 
+/// Non-owning copy of a `JsValue`'s raw NaN-boxed bits for epoch-guarded prototype inline caches.
+#[derive(Clone, Copy, Debug)]
+#[cfg(not(feature = "jsvalue-enum"))]
+pub(crate) struct RawJsValueBits(inner::RawNanBoxedBits);
+
+/// Stub for `jsvalue-enum` builds where raw-bit prototype caching is disabled.
+#[derive(Clone, Copy, Debug)]
+#[cfg(feature = "jsvalue-enum")]
+pub(crate) struct RawJsValueBits;
+
+impl RawJsValueBits {
+    #[cfg(not(feature = "jsvalue-enum"))]
+    pub(crate) const EMPTY: Self = Self(inner::RawNanBoxedBits::EMPTY);
+
+    #[cfg(feature = "jsvalue-enum")]
+    pub(crate) const EMPTY: Self = Self;
+
+    #[inline(always)]
+    pub(crate) fn is_empty(self) -> bool {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            self.0.is_empty()
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            true
+        }
+    }
+}
+
 /// A JavaScript value.
-#[derive(Finalize, Debug, Clone, Trace)]
+#[derive(Finalize, Debug, Trace)]
 pub struct JsValue(inner::InnerValue);
+
+impl Clone for JsValue {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 impl JsValue {
     /// Create a new [`JsValue`] from an inner value.
@@ -500,6 +538,55 @@ impl JsValue {
     #[must_use]
     pub(crate) fn is_pointer(&self) -> bool {
         self.0.is_pointer()
+    }
+
+    /// Captures non-owning raw bits of this `JsValue` (for epoch-guarded prototype IC caching).
+    #[cfg(not(feature = "jsvalue-enum"))]
+    #[inline(always)]
+    pub(crate) fn to_raw_bits(&self) -> RawJsValueBits {
+        RawJsValueBits(self.0.to_raw_bits())
+    }
+
+    /// Captures non-owning raw bits (disabled under `jsvalue-enum`).
+    #[cfg(feature = "jsvalue-enum")]
+    #[inline(always)]
+    pub(crate) fn to_raw_bits(&self) -> RawJsValueBits {
+        RawJsValueBits
+    }
+
+    /// Reconstructs a borrowed `JsValue` from non-owning raw bits.
+    ///
+    /// # Safety
+    /// Caller must ensure `bits` is non-empty and the target value is still alive.
+    #[cfg(not(feature = "jsvalue-enum"))]
+    #[inline(always)]
+    pub(crate) unsafe fn from_raw_bits_borrowed(
+        bits: RawJsValueBits,
+    ) -> std::mem::ManuallyDrop<Self> {
+        // SAFETY: caller guarantees `bits` is live and non-empty.
+        let inner = unsafe {
+            std::mem::ManuallyDrop::into_inner(inner::InnerValue::from_raw_bits_borrowed(bits.0))
+        };
+        std::mem::ManuallyDrop::new(Self(inner))
+    }
+
+    /// Drops this value assuming `self.is_pointer()` and `boa_gc::finalizer_safe()` are `true`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `self.is_pointer()` and `boa_gc::finalizer_safe()` are `true`.
+    #[inline(always)]
+    pub(crate) unsafe fn drop_pointer_when_finalizer_safe(self) {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        {
+            // SAFETY: caller guarantees pointer value and finalizer_safe().
+            let md = std::mem::ManuallyDrop::new(self);
+            let inner = unsafe { std::ptr::read(&md.0) };
+            unsafe { inner.drop_pointer_when_finalizer_safe() };
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            drop(self);
+        }
     }
 
     /// Returns true if the value is a promise object.

@@ -1655,6 +1655,18 @@ generate_opcodes! {
     ///   - value: `JsValue`.
     JumpIfNullOrUndefined { address: Address, value: RegisterOperand },
 
+    /// Conditional jump if `value == null` (`null`, `undefined`, or `[[IsHTMLDDA]]`).
+    JumpIfLooseNull { address: Address, value: RegisterOperand },
+
+    /// Conditional jump if `!(value == null)`.
+    JumpIfNotLooseNull { address: Address, value: RegisterOperand },
+
+    /// Fused `==` comparison + conditional jump. Jumps to `address` if `!(lhs == rhs)`.
+    JumpIfNotLooseEq { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+
+    /// Fused `!=` comparison + conditional jump. Jumps to `address` if `lhs == rhs`.
+    JumpIfLooseEq { address: Address, lhs: RegisterOperand, rhs: RegisterOperand },
+
     /// Fused `<` comparison + conditional jump.
     ///
     /// Jumps to `address` if `!(lhs < rhs)`.
@@ -2275,14 +2287,6 @@ generate_opcodes! {
         key: RegisterOperand,
         object: RegisterOperand
     },
-    /// Reserved [`Opcode`].
-    Reserved17 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved18 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved19 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved20 => Reserved,
     /// Reserved [`Opcode`].
     Reserved21 => Reserved,
     /// Reserved [`Opcode`].

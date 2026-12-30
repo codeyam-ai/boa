@@ -260,6 +260,124 @@ impl Operation for JumpIfNotGreaterThanOrEqual {
     const COST: u8 = 2;
 }
 
+/// `JumpIfLooseNull` implements `Opcode::JumpIfLooseNull`.
+///
+/// Operation:
+///  - Jumps to `address` if `value == null` (i.e. `null`, `undefined`, or `[[IsHTMLDDA]]`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpIfLooseNull;
+
+impl JumpIfLooseNull {
+    #[inline(always)]
+    pub(crate) fn operation((address, value): (Address, RegisterOperand), context: &mut Context) {
+        let value = context.vm.get_register(value.into());
+        if value.is_loose_null() {
+            context.vm.frame_mut().pc = u32::from(address);
+        }
+    }
+}
+
+impl Operation for JumpIfLooseNull {
+    const NAME: &'static str = "JumpIfLooseNull";
+    const INSTRUCTION: &'static str = "INST - JumpIfLooseNull";
+    const COST: u8 = 1;
+}
+
+/// `JumpIfNotLooseNull` implements `Opcode::JumpIfNotLooseNull`.
+///
+/// Operation:
+///  - Jumps to `address` if `!(value == null)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpIfNotLooseNull;
+
+impl JumpIfNotLooseNull {
+    #[inline(always)]
+    pub(crate) fn operation((address, value): (Address, RegisterOperand), context: &mut Context) {
+        let value = context.vm.get_register(value.into());
+        if !value.is_loose_null() {
+            context.vm.frame_mut().pc = u32::from(address);
+        }
+    }
+}
+
+impl Operation for JumpIfNotLooseNull {
+    const NAME: &'static str = "JumpIfNotLooseNull";
+    const INSTRUCTION: &'static str = "INST - JumpIfNotLooseNull";
+    const COST: u8 = 1;
+}
+
+/// `JumpIfNotLooseEq` implements `Opcode::JumpIfNotLooseEq`.
+///
+/// Operation:
+///  - Fused `==` comparison + conditional jump. Jumps if `!(lhs == rhs)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpIfNotLooseEq;
+
+impl JumpIfNotLooseEq {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let lhs = context.vm.get_register(lhs.into());
+        let rhs = context.vm.get_register(rhs.into());
+        if let Some(eq) = lhs.equals_fast_bool(rhs) {
+            if !eq {
+                context.vm.frame_mut().pc = u32::from(address);
+            }
+            return Ok(());
+        }
+        let lhs = lhs.clone();
+        let rhs = rhs.clone();
+        if !lhs.equals(&rhs, context)? {
+            context.vm.frame_mut().pc = u32::from(address);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for JumpIfNotLooseEq {
+    const NAME: &'static str = "JumpIfNotLooseEq";
+    const INSTRUCTION: &'static str = "INST - JumpIfNotLooseEq";
+    const COST: u8 = 2;
+}
+
+/// `JumpIfLooseEq` implements `Opcode::JumpIfLooseEq`.
+///
+/// Operation:
+///  - Fused `!=` comparison + conditional jump. Jumps if `lhs == rhs`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpIfLooseEq;
+
+impl JumpIfLooseEq {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (address, lhs, rhs): (Address, RegisterOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let lhs = context.vm.get_register(lhs.into());
+        let rhs = context.vm.get_register(rhs.into());
+        if let Some(eq) = lhs.equals_fast_bool(rhs) {
+            if eq {
+                context.vm.frame_mut().pc = u32::from(address);
+            }
+            return Ok(());
+        }
+        let lhs = lhs.clone();
+        let rhs = rhs.clone();
+        if lhs.equals(&rhs, context)? {
+            context.vm.frame_mut().pc = u32::from(address);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for JumpIfLooseEq {
+    const NAME: &'static str = "JumpIfLooseEq";
+    const INSTRUCTION: &'static str = "INST - JumpIfLooseEq";
+    const COST: u8 = 2;
+}
+
 /// `JumpIfNotEqual` implements the Opcode Operation for `Opcode::JumpIfNotEqual`
 ///
 /// Operation:

@@ -64,10 +64,38 @@ pub struct JsObject<T: NativeObject = ErasedObjectData> {
 }
 
 impl<T: NativeObject> Clone for JsObject<T> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
         }
+    }
+}
+
+impl<T: NativeObject> JsObject<T> {
+    /// Non-reentrant fast immutable access to the inner [`Object<T>`] without mutating
+    /// the `GcRefCell` borrow flag.
+    ///
+    /// # Safety
+    /// `f` must not mutably borrow or re-entrantly mutate this object.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn with_ref_fast<R>(&self, f: impl FnOnce(&Object<T>) -> R) -> R {
+        // SAFETY: caller guarantees `f` does not mutate `self`.
+        unsafe { self.inner.object.with_ref_unchecked(f) }
+    }
+
+    /// Non-reentrant fast mutable access to the inner [`Object<T>`] without mutating
+    /// the `GcRefCell` borrow flag.
+    ///
+    /// # Safety
+    /// `f` must not re-entrantly borrow (immutably or mutably) this object.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn with_mut_fast<R>(&self, f: impl FnOnce(&mut Object<T>) -> R) -> R {
+        // SAFETY: caller guarantees `f` does not re-borrow `self`.
+        unsafe { self.inner.object.with_mut_unchecked(f) }
     }
 }
 
@@ -86,6 +114,8 @@ pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
 impl JsObject {
     /// Converts the `JsObject` into a raw pointer to its inner `GcBox<ErasedVTableObject>`.
     #[cfg(not(feature = "jsvalue-enum"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn into_raw(self) -> NonNull<GcBox<ErasedVTableObject>> {
         Gc::into_raw(self.inner)
     }
@@ -96,11 +126,25 @@ impl JsObject {
     /// The caller must ensure that the pointer is valid and points to a `GcBox<ErasedVTableObject>`.
     /// The pointer must not be null.
     #[cfg(not(feature = "jsvalue-enum"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) unsafe fn from_raw(raw: NonNull<GcBox<ErasedVTableObject>>) -> Self {
         // SAFETY: The caller guaranteed the value to be a valid pointer to a `GcBox<ErasedVTableObject>`.
         let inner = unsafe { Gc::from_raw(raw) };
 
         JsObject { inner }
+    }
+
+    /// Drops this `JsObject` assuming `boa_gc::finalizer_safe()` has already been verified `true`.
+    ///
+    /// # Safety
+    /// Caller must ensure `boa_gc::finalizer_safe()` is currently `true`.
+    #[cfg(not(feature = "jsvalue-enum"))]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn drop_when_finalizer_safe(self) {
+        // SAFETY: caller guarantees `finalizer_safe()` is true.
+        unsafe { self.inner.drop_when_finalizer_safe() };
     }
 
     /// Creates a new ordinary object with its prototype set to the `Object` prototype.
@@ -218,6 +262,7 @@ impl JsObject {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
+                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -238,6 +283,7 @@ impl JsObject {
                 data: ObjectData::new(data),
                 properties: PropertyMap::new(shape, super::IndexedProperties::default()),
                 extensible: true,
+                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -267,6 +313,7 @@ impl JsObject {
                     prototype.into(),
                 ),
                 extensible: true,
+                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -1116,6 +1163,7 @@ impl<T: NativeObject> JsObject<T> {
                     prototype.into(),
                 ),
                 extensible: true,
+                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -1148,6 +1196,7 @@ impl<T: NativeObject> JsObject<T> {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
                 extensible: true,
+                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,

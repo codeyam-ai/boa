@@ -144,6 +144,8 @@ impl GcHeader {
         self.non_root_count.get() & MARK_MASK != 0
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn inc_ref_count(&self) {
         // Mark this as `cold` since the ref count will
         // (almost) never overflow.
@@ -155,17 +157,18 @@ impl GcHeader {
 
         let count = self.ref_count.get().wrapping_add(1);
 
-        // `non_root_count` shares storage with the mark bit (using 31 bits).
-        // A `ref_count` > `NON_ROOTS_MAX` would make `is_rooted()` always true,
-        // leaking memory. Treat this as a hard error identically to `u32` wrap.
-        // Check before writing to maintain a clean `ref_count` on `catch_unwind`.
-        if count == 0 || count > NON_ROOTS_MAX {
+        // `non_root_count` shares storage with the mark bit (using 27 bits).
+        // `ref_count` starts at 1 and increments by 1, so it hits `NON_ROOTS_MAX + 1`
+        // long before `u32` wraparound.
+        if count > NON_ROOTS_MAX {
             overflow_panic();
         }
 
         self.ref_count.set(count);
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn dec_ref_count(&self) {
         self.ref_count.set(self.ref_count.get() - 1);
     }

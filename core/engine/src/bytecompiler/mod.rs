@@ -1333,11 +1333,27 @@ impl<'ctx> ByteCompiler<'ctx> {
         // `flatten()` strips outer parentheses so that conditions like
         // `(a < b)` (common in ternaries and hand-parenthesized code) still
         // reach the fused comparison+branch path.
-        if let Expression::Binary(binary) = condition.flatten()
-            && let BinaryOp::Relational(op) = binary.op()
-            && let Some(label) = self.try_fused_comparison_branch(op, binary, hoisted)
-        {
-            return label;
+        match condition.flatten() {
+            Expression::Binary(binary) => {
+                if let BinaryOp::Relational(op) = binary.op()
+                    && let Some(label) = self.try_fused_comparison_branch(op, binary, hoisted)
+                {
+                    return label;
+                }
+            }
+            Expression::Unary(unary)
+                if unary.op() == boa_ast::expression::operator::unary::UnaryOp::Not =>
+            {
+                let mut label_index = Address::new(0);
+                self.compile_expr_operand(unary.target(), |compiler, val_op| {
+                    label_index = compiler.next_opcode_location();
+                    compiler
+                        .bytecode
+                        .emit_jump_if_true(Self::DUMMY_ADDRESS, val_op);
+                });
+                return Label { index: label_index };
+            }
+            _ => {}
         }
         // Fallback: compile expr + jump_if_false
         let value = self.register_allocator.alloc();
@@ -1433,6 +1449,39 @@ impl<'ctx> ByteCompiler<'ctx> {
     ) -> Option<Label> {
         use crate::vm::opcode::BytecodeEmitter;
 
+        let is_null_lit = |expr: &Expression| {
+            matches!(
+                expr.flatten(),
+                Expression::Literal(lit)
+                    if matches!(lit.kind(), boa_ast::expression::literal::LiteralKind::Null)
+            )
+        };
+        if hoisted.is_none() && matches!(op, RelationalOp::Equal | RelationalOp::NotEqual) {
+            let non_null_expr = if is_null_lit(binary.rhs()) {
+                Some(binary.lhs())
+            } else if is_null_lit(binary.lhs()) {
+                Some(binary.rhs())
+            } else {
+                None
+            };
+            if let Some(expr) = non_null_expr {
+                let mut label_index = Address::new(0);
+                self.compile_expr_operand(expr, |compiler, val_op| {
+                    label_index = compiler.next_opcode_location();
+                    if op == RelationalOp::Equal {
+                        compiler
+                            .bytecode
+                            .emit_jump_if_not_loose_null(Self::DUMMY_ADDRESS, val_op);
+                    } else {
+                        compiler
+                            .bytecode
+                            .emit_jump_if_loose_null(Self::DUMMY_ADDRESS, val_op);
+                    }
+                });
+                return Some(Label { index: label_index });
+            }
+        }
+
         let emit_fn: fn(&mut BytecodeEmitter, Address, RegisterOperand, RegisterOperand) = match op
         {
             RelationalOp::LessThan => BytecodeEmitter::emit_jump_if_not_less_than,
@@ -1441,6 +1490,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             RelationalOp::GreaterThanOrEqual => {
                 BytecodeEmitter::emit_jump_if_not_greater_than_or_equal
             }
+            RelationalOp::Equal => BytecodeEmitter::emit_jump_if_not_loose_eq,
+            RelationalOp::NotEqual => BytecodeEmitter::emit_jump_if_loose_eq,
             _ => return None,
         };
         let mut label_index = Address::new(0);
@@ -3455,6 +3506,30 @@ impl<'ctx> ByteCompiler<'ctx> {
                         read_u32_at(entry_pc + 10),
                         rem[0] == Opcode::StoreTrue as u8,
                     )
+                } else if rem.len() >= 16
+                    && (rem[0] == Opcode::StoreZero as u8 || rem[0] == Opcode::StoreOne as u8)
+                    && rem[5] == Opcode::SetThisPropertyByName as u8
+                    && rem[14] == Opcode::CheckReturn as u8
+                    && rem[15] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 6)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::SetThisPropI32(
+                        read_u32_at(entry_pc + 10),
+                        i32::from(rem[0] == Opcode::StoreOne as u8),
+                    )
+                } else if rem.len() >= 17
+                    && rem[0] == Opcode::StoreInt8 as u8
+                    && rem[6] == Opcode::SetThisPropertyByName as u8
+                    && rem[15] == Opcode::CheckReturn as u8
+                    && rem[16] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 7)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::SetThisPropI32(
+                        read_u32_at(entry_pc + 11),
+                        i32::from(rem[5] as i8),
+                    )
                 } else if param_count == 1
                     && rem.len() >= 28
                     && rem[0] == Opcode::GetThisPropertyByName as u8
@@ -3469,6 +3544,188 @@ impl<'ctx> ByteCompiler<'ctx> {
                         read_u32_at(entry_pc + 5),
                         read_u32_at(entry_pc + 18),
                     )
+                } else if rem.len() >= 33
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::PushMethodByName as u8
+                    && rem[18] == Opcode::Call as u8
+                    && read_u32_at(entry_pc + 19) == 0
+                    && rem[23] == Opcode::PopIntoRegister as u8
+                    && rem[28] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 10)
+                    && read_u32_at(entry_pc + 24) == read_u32_at(entry_pc + 29)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::ThisPropArrayPop(
+                        read_u32_at(entry_pc + 5),
+                        read_u32_at(entry_pc + 14),
+                    )
+                } else if rem.len() >= 41
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::Inc as u8
+                    && rem[18] == Opcode::SetThisPropertyByName as u8
+                    && rem[27] == Opcode::Move as u8
+                    && rem[36] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 14)
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 19)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 28)
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 32)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 37)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::IncThisProp(read_u32_at(entry_pc + 5), read_u32_at(entry_pc + 23))
+                } else if rem.len() >= 24
+                    && rem[0] == Opcode::GetNameGlobal as u8
+                    && rem[13] == Opcode::SetThisPropertyByName as u8
+                    && rem[22] == Opcode::CheckReturn as u8
+                    && rem[23] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 14)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 9))
+                    && let Ok(set_ic) = u16::try_from(read_u32_at(entry_pc + 18))
+                {
+                    LeafFastPath::SetThisPropGlobal {
+                        bind_idx,
+                        global_ic,
+                        set_ic,
+                    }
+                } else if rem.len() >= 46
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::GetNameGlobal as u8
+                    && (rem[22] == Opcode::BitOr as u8 || rem[22] == Opcode::BitAnd as u8)
+                    && rem[35] == Opcode::SetThisPropertyByName as u8
+                    && rem[44] == Opcode::CheckReturn as u8
+                    && rem[45] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 27)
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 31)
+                    && read_u32_at(entry_pc + 23) == read_u32_at(entry_pc + 36)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(get_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 14))
+                    && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 18))
+                    && let Ok(set_ic) = u16::try_from(read_u32_at(entry_pc + 40))
+                {
+                    LeafFastPath::BitOpThisPropGlobal {
+                        get_ic,
+                        bind_idx,
+                        global_ic,
+                        set_ic,
+                        is_and: rem[22] == Opcode::BitAnd as u8,
+                    }
+                } else if rem.len() >= 102
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::GetNameGlobal as u8
+                    && rem[22] == Opcode::BitAnd as u8
+                    && rem[35] == Opcode::StoreZero as u8
+                    && rem[40] == Opcode::NotEq as u8
+                    && rem[53] == Opcode::LogicalOr as u8
+                    && rem[62] == Opcode::GetThisPropertyByName as u8
+                    && rem[71] == Opcode::GetNameGlobal as u8
+                    && rem[84] == Opcode::Eq as u8
+                    && rem[97] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 27)
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 31)
+                    && read_u32_at(entry_pc + 23) == read_u32_at(entry_pc + 45)
+                    && read_u32_at(entry_pc + 36) == read_u32_at(entry_pc + 49)
+                    && read_u32_at(entry_pc + 41) == read_u32_at(entry_pc + 58)
+                    && read_u32_at(entry_pc + 54) == (entry_pc + 97) as u32
+                    && read_u32_at(entry_pc + 63) == read_u32_at(entry_pc + 89)
+                    && read_u32_at(entry_pc + 72) == read_u32_at(entry_pc + 93)
+                    && read_u32_at(entry_pc + 85) == read_u32_at(entry_pc + 41)
+                    && read_u32_at(entry_pc + 98) == read_u32_at(entry_pc + 41)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(get_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(get_ic2) = usize::try_from(read_u32_at(entry_pc + 67))
+                    && ic[usize::from(get_ic)].name == ic[get_ic2].name
+                    && let Ok(mask_bind) = u16::try_from(read_u32_at(entry_pc + 14))
+                    && let Ok(mask_ic) = u16::try_from(read_u32_at(entry_pc + 18))
+                    && let Ok(eq_bind) = u16::try_from(read_u32_at(entry_pc + 76))
+                    && let Ok(eq_ic) = u16::try_from(read_u32_at(entry_pc + 80))
+                {
+                    LeafFastPath::BitTestOrEqThisPropGlobals {
+                        get_ic,
+                        mask_bind,
+                        mask_ic,
+                        eq_bind,
+                        eq_ic,
+                    }
+                } else if rem.len() >= 57
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::GetNameGlobal as u8
+                    && rem[22] == Opcode::GetPropertyByName as u8
+                    && rem[39] == Opcode::NotEq as u8
+                    && rem[52] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 27)
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 31)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 44)
+                    && read_u32_at(entry_pc + 23) == read_u32_at(entry_pc + 48)
+                    && read_u32_at(entry_pc + 40) == read_u32_at(entry_pc + 53)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(this_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 14))
+                    && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 18))
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 35))
+                {
+                    LeafFastPath::ThisPropNotEqGlobalProp {
+                        this_ic,
+                        bind_idx,
+                        global_ic,
+                        prop_ic,
+                    }
+                } else if rem.len() >= 41
+                    && rem[0] == Opcode::GetNameGlobal as u8
+                    && rem[13] == Opcode::GetPropertyByName as u8
+                    && rem[30] == Opcode::SetThisPropertyByName as u8
+                    && rem[39] == Opcode::CheckReturn as u8
+                    && rem[40] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 18)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 22)
+                    && read_u32_at(entry_pc + 14) == read_u32_at(entry_pc + 31)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 9))
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 26))
+                    && let Ok(set_ic) = u16::try_from(read_u32_at(entry_pc + 35))
+                {
+                    LeafFastPath::SetThisPropGlobalProp {
+                        bind_idx,
+                        global_ic,
+                        prop_ic,
+                        set_ic,
+                    }
+                } else if rem.len() >= 80
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::GetNameGlobal as u8
+                    && rem[22] == Opcode::GetPropertyByName as u8
+                    && rem[39] == Opcode::JumpIfNotLooseEq as u8
+                    && rem[52] == Opcode::GetThisPropertyByName as u8
+                    && rem[61] == Opcode::Jump as u8
+                    && rem[66] == Opcode::GetThisPropertyByName as u8
+                    && rem[75] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 27)
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 31)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 44)
+                    && read_u32_at(entry_pc + 23) == read_u32_at(entry_pc + 48)
+                    && read_u32_at(entry_pc + 40) == (entry_pc + 66) as u32
+                    && read_u32_at(entry_pc + 62) == (entry_pc + 75) as u32
+                    && read_u32_at(entry_pc + 53) == read_u32_at(entry_pc + 67)
+                    && read_u32_at(entry_pc + 53) == read_u32_at(entry_pc + 76)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(this_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 14))
+                    && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 18))
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 35))
+                    && let Ok(true_ic) = u16::try_from(read_u32_at(entry_pc + 57))
+                    && let Ok(false_ic) = u16::try_from(read_u32_at(entry_pc + 71))
+                {
+                    LeafFastPath::TernaryThisPropEqGlobalProp {
+                        this_ic,
+                        bind_idx,
+                        global_ic,
+                        prop_ic,
+                        true_ic,
+                        false_ic,
+                    }
                 } else if rem.len() >= 2
                     && rem[0] == Opcode::CheckReturn as u8
                     && rem[1] == Opcode::Return as u8

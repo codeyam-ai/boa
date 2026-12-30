@@ -51,6 +51,7 @@ impl UniqueShape {
     ) {
         *self.inner.property_table.borrow_mut() = property_table;
         *self.inner.prototype.borrow_mut() = prototype;
+        boa_gc::bump_collection_epoch();
     }
 
     /// Get the prototype of the [`UniqueShape`].

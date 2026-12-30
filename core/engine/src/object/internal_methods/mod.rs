@@ -1032,7 +1032,7 @@ pub(crate) fn validate_and_apply_property_descriptor(
         // b. Assert: extensible is true.
 
         if let Some((obj, key)) = obj_and_key {
-            obj.borrow_mut().properties.insert_with_slot(
+            obj.borrow_mut().properties_mut().insert_with_slot(
                 key,
                 // c. If IsGenericDescriptor(Desc) is true or IsDataDescriptor(Desc) is true, then
                 if desc.is_generic_descriptor() || desc.is_data_descriptor() {
@@ -1152,7 +1152,7 @@ pub(crate) fn validate_and_apply_property_descriptor(
         // property named P of object O to the value of the field.
         current.fill_with(desc);
         obj.borrow_mut()
-            .properties
+            .properties_mut()
             .insert_with_slot(key, current, slot);
         slot.attributes |= SlotAttributes::FOUND;
     }
@@ -1191,8 +1191,7 @@ where
             let borrowed = constructor.borrow();
             if let Some(slot) = borrowed.shape().lookup(&key)
                 && !slot.attributes.is_accessor_descriptor()
-                && let Some(proto) =
-                    borrowed.properties().storage[slot.index as usize].as_object()
+                && let Some(proto) = borrowed.properties().storage[slot.index as usize].as_object()
             {
                 return Ok(proto);
             }

@@ -204,7 +204,10 @@ impl SharedShape {
 
     /// Create a [`SharedShape`] change prototype transition.
     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
-        if let Some(res) = self.forward_transitions().get_prototype_upgraded(&prototype) {
+        if let Some(res) = self
+            .forward_transitions()
+            .get_prototype_upgraded(&prototype)
+        {
             match res {
                 Ok(inner) => return Self { inner },
                 Err(()) => self.forward_transitions().prune_prototype_transitions(),

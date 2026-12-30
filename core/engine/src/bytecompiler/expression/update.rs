@@ -133,6 +133,29 @@ impl ByteCompiler<'_> {
             }
             Access::Property { access } => match access {
                 PropertyAccess::Simple(access) => {
+                    if let PropertyAccessField::Const(ident) = access.field()
+                        && matches!(access.target().flatten(), boa_ast::Expression::This(_))
+                        && compiler.this_mode != crate::builtins::function::ThisMode::Lexical
+                        && !compiler
+                            .code_block_flags
+                            .contains(crate::vm::CodeBlockFlags::IS_DERIVED_CONSTRUCTOR)
+                    {
+                        compiler.emit_get_this_property_by_name(dst, ident.sym());
+                        let value = compiler.register_allocator.alloc();
+                        if increment {
+                            compiler.bytecode.emit_inc(value.variable(), dst.variable());
+                        } else {
+                            compiler.bytecode.emit_dec(value.variable(), dst.variable());
+                        }
+                        compiler.emit_set_this_property_by_name(&value, ident.sym());
+                        if !post && !discard {
+                            compiler
+                                .bytecode
+                                .emit_move(dst.variable(), value.variable());
+                        }
+                        compiler.register_allocator.dealloc(value);
+                        return;
+                    }
                     let object = compiler.register_allocator.alloc();
                     compiler.compile_expr(access.target(), &object);
 
@@ -148,7 +171,7 @@ impl ByteCompiler<'_> {
 
                             compiler.emit_set_property_by_name(&value, None, &object, ident.sym());
 
-                            if !post {
+                            if !post && !discard {
                                 compiler
                                     .bytecode
                                     .emit_move(dst.variable(), value.variable());

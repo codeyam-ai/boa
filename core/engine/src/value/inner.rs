@@ -7,6 +7,6 @@ cfg_if!(
         pub(crate) use legacy::EnumBasedValue as InnerValue;
     } else {
         mod nan_boxed;
-        pub(crate) use nan_boxed::NanBoxedValue as InnerValue;
+        pub(crate) use nan_boxed::{NanBoxedValue as InnerValue, RawNanBoxedBits};
     }
 );

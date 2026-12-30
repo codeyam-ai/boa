@@ -108,10 +108,14 @@ impl CodeBlock {
                 | Instruction::JumpIfTrue { address, .. }
                 | Instruction::JumpIfNotUndefined { address, .. }
                 | Instruction::JumpIfNullOrUndefined { address, .. }
+                | Instruction::JumpIfLooseNull { address, .. }
+                | Instruction::JumpIfNotLooseNull { address, .. }
                 | Instruction::JumpIfNotLessThan { address, .. }
                 | Instruction::JumpIfNotLessThanOrEqual { address, .. }
                 | Instruction::JumpIfNotGreaterThan { address, .. }
                 | Instruction::JumpIfNotGreaterThanOrEqual { address, .. }
+                | Instruction::JumpIfNotLooseEq { address, .. }
+                | Instruction::JumpIfLooseEq { address, .. }
                 | Instruction::JumpIfNotEqual { address, .. }
                 | Instruction::LoopIncJumpIfLessThan { address, .. }
                 | Instruction::LoopIncJumpIfLessThanOrEqual { address, .. }
@@ -410,11 +414,7 @@ impl CodeBlock {
                 Instruction::Return | Instruction::ReturnValue { .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::Red);
                 }
-                Instruction::Reserved17
-                | Instruction::Reserved18
-                | Instruction::Reserved19
-                | Instruction::Reserved20
-                | Instruction::Reserved21
+                Instruction::Reserved21
                 | Instruction::Reserved22
                 | Instruction::Reserved23
                 | Instruction::Reserved24

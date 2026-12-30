@@ -222,6 +222,34 @@ impl<T: ?Sized> GcRefCell<T> {
             })
         }
     }
+
+    /// Runs `f` with an immutable reference to the inner value without mutating the borrow counter.
+    ///
+    /// # Safety
+    /// `f` must not mutably borrow or re-entrantly mutate this `GcRefCell`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub unsafe fn with_ref_unchecked<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        if self.borrow.get().0 == WRITING {
+            panic_borrow_error(BorrowError);
+        }
+        // SAFETY: `self.borrow` is not `WRITING` and caller guarantees `f` does not mutate `self`.
+        f(unsafe { &*self.cell.get() })
+    }
+
+    /// Runs `f` with a mutable reference to the inner value without mutating the borrow counter.
+    ///
+    /// # Safety
+    /// `f` must not re-entrantly borrow (immutably or mutably) this `GcRefCell`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub unsafe fn with_mut_unchecked<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        if self.borrow.get().0 != UNUSED {
+            panic_borrow_mut_error(BorrowMutError);
+        }
+        // SAFETY: `self.borrow` is `UNUSED` and caller guarantees `f` does not re-borrow `self`.
+        f(unsafe { &mut *self.cell.get() })
+    }
 }
 
 /// An error returned by [`GcCell::try_borrow`](struct.GcCell.html#method.try_borrow).

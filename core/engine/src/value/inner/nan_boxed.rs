@@ -331,6 +331,45 @@ const_assert!(f64::from_bits(bits::MASK_STRING).is_nan());
 const_assert!(f64::from_bits(bits::MASK_SYMBOL).is_nan());
 const_assert!(f64::from_bits(bits::MASK_BIGINT).is_nan());
 
+/// Non-owning copy of a `NanBoxedValue`'s raw bits (preserving pointer provenance).
+///
+/// Only valid to reconstruct via [`NanBoxedValue::from_raw_bits_borrowed`] while the
+/// source value is guaranteed alive (for example, guarded by `collection_epoch` on a
+/// prototype inline cache).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawNanBoxedBits {
+    #[cfg(target_pointer_width = "32")]
+    half: u32,
+    ptr: *mut (),
+}
+
+impl RawNanBoxedBits {
+    /// Non-canonical NaN sentinel (never produced by `NanBoxedValue`, which canonicalizes NaN to
+    /// `0x7FF8_0000_0000_0000` and encodes `+0.0` as `0x0000_0000_0000_0000`).
+    const SENTINEL_U64: u64 = 0x7FF8_0000_0000_0001;
+
+    /// Sentinel value representing no cached raw value.
+    pub(crate) const EMPTY: Self = Self {
+        #[cfg(target_pointer_width = "32")]
+        half: (Self::SENTINEL_U64 >> 32) as u32,
+        ptr: ptr::without_provenance_mut(Self::SENTINEL_U64 as usize),
+    };
+
+    /// Returns `true` if this holds the empty sentinel.
+    #[inline(always)]
+    pub(crate) fn is_empty(self) -> bool {
+        #[cfg(target_pointer_width = "32")]
+        {
+            self.half == (Self::SENTINEL_U64 >> 32) as u32
+                && self.ptr.addr() == (Self::SENTINEL_U64 as u32) as usize
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        {
+            self.ptr.addr() as u64 == Self::SENTINEL_U64
+        }
+    }
+}
+
 /// A NaN-boxed [`JsValue`]'s inner.
 pub(crate) struct NanBoxedValue {
     #[cfg(target_pointer_width = "32")]
@@ -464,6 +503,48 @@ impl Clone for NanBoxedValue {
 }
 
 impl NanBoxedValue {
+    /// Captures the raw bits (with pointer provenance) of this `NanBoxedValue` without
+    /// incrementing any reference count.
+    #[inline(always)]
+    pub(crate) fn to_raw_bits(&self) -> RawNanBoxedBits {
+        RawNanBoxedBits {
+            #[cfg(target_pointer_width = "32")]
+            half: self.half,
+            ptr: self.ptr,
+        }
+    }
+
+    /// Reconstructs a non-owning [`ManuallyDrop<NanBoxedValue>`] from previously captured raw bits.
+    ///
+    /// # Safety
+    /// The original value must still be alive and `bits` must not be `RawNanBoxedBits::EMPTY`.
+    #[inline(always)]
+    pub(crate) unsafe fn from_raw_bits_borrowed(bits: RawNanBoxedBits) -> ManuallyDrop<Self> {
+        ManuallyDrop::new(Self {
+            #[cfg(target_pointer_width = "32")]
+            half: bits.half,
+            ptr: bits.ptr,
+        })
+    }
+
+    /// Drops this value assuming it is a pointer value and `boa_gc::finalizer_safe()` is `true`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `self.is_pointer()` and `boa_gc::finalizer_safe()` are both `true`.
+    #[inline(always)]
+    pub(crate) unsafe fn drop_pointer_when_finalizer_safe(mut self) {
+        let bits = self.value();
+        if (bits & bits::MASK_KIND) == bits::MASK_OBJECT {
+            // SAFETY: tag confirmed Object and caller guarantees finalizer_safe().
+            let obj = unsafe { ManuallyDrop::into_inner(self.as_object_unchecked()) };
+            unsafe { obj.drop_when_finalizer_safe() };
+            mem::forget(self);
+        } else {
+            self.drop_non_object_pointer(bits);
+            mem::forget(self);
+        }
+    }
+
     /// Creates a new `NanBoxedValue` from an u64 value without checking the validity
     /// of the value.
     #[must_use]
@@ -891,8 +972,9 @@ impl NanBoxedValue {
             bits::MASK_OBJECT => {
                 #[cfg(feature = "annex-b")]
                 {
-                    // SAFETY: tag confirmed this is an Object.
-                    if unsafe { self.as_object_unchecked().is::<IsHTMLDDA>() } {
+                    if IsHTMLDDA::any_created()
+                        && unsafe { self.as_object_unchecked().is::<IsHTMLDDA>() }
+                    {
                         return false;
                     }
                 }

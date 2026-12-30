@@ -101,6 +101,63 @@ pub(crate) enum LeafFastPath {
     /// Body is `GetArgument 0, r_a; GetThisPropertyByName r0, prop_ic; CallMethod1 _, r0, push_ic, r_a; CheckReturn; Return;`
     /// (forwards a single-arg `.push(arg0)` onto an Array field on `this`).
     ThisPropArrayPush(u32, u32),
+    /// Body is `GetThisPropertyByName r0, prop_ic; PushMethodByName r0, pop_ic; Call 0; PopIntoRegister r1; ReturnValue r1;`
+    /// (returns `this.<prop>.pop()` on a dense Array field on `this`).
+    ThisPropArrayPop(u32, u32),
+    /// Body is `GetThisPropertyByName r0, ic_idx; Inc r1, r0; SetThisPropertyByName r1, set_ic_idx; ReturnValue r1;`
+    /// (pre-increments an own i32 field on `this` and returns the new value).
+    IncThisProp(u32, u32),
+    /// Body is `StoreZero/StoreOne/StoreInt8 r0; SetThisPropertyByName r0, ic_idx; CheckReturn; Return;`
+    /// (sets an integer constant field on `this` and returns `undefined`).
+    SetThisPropI32(u32, i32),
+    /// Body is `GetNameGlobal r0, bind, g_ic; SetThisPropertyByName r0, set_ic; CheckReturn; Return;`
+    /// (sets a field on `this` from a global binding and returns `undefined`).
+    SetThisPropGlobal {
+        bind_idx: u16,
+        global_ic: u16,
+        set_ic: u16,
+    },
+    /// Body is `GetThisPropertyByName r1, get_ic; GetNameGlobal r2, bind, g_ic; BitOr/BitAnd r0, r1, r2; SetThisPropertyByName r0, set_ic; CheckReturn; Return;`
+    /// (updates an own i32 bitmask field on `this` with a global mask and returns `undefined`).
+    BitOpThisPropGlobal {
+        get_ic: u16,
+        bind_idx: u16,
+        global_ic: u16,
+        set_ic: u16,
+        is_and: bool,
+    },
+    /// Body is `return (this.<prop> & MASK_GLOBAL) != 0 || (this.<prop> == EQ_GLOBAL);`
+    /// (bitmask-or-equality state predicate on an own i32 field of `this`).
+    BitTestOrEqThisPropGlobals {
+        get_ic: u16,
+        mask_bind: u16,
+        mask_ic: u16,
+        eq_bind: u16,
+        eq_ic: u16,
+    },
+    /// Body is `return this.<prop> != GLOBAL.<member>;`
+    ThisPropNotEqGlobalProp {
+        this_ic: u16,
+        bind_idx: u16,
+        global_ic: u16,
+        prop_ic: u16,
+    },
+    /// Body is `this.<prop> = GLOBAL.<member>;`
+    SetThisPropGlobalProp {
+        bind_idx: u16,
+        global_ic: u16,
+        prop_ic: u16,
+        set_ic: u16,
+    },
+    /// Body is `return (this.<cond> == GLOBAL.<member>) ? this.<t> : this.<f>;`
+    TernaryThisPropEqGlobalProp {
+        this_ic: u16,
+        bind_idx: u16,
+        global_ic: u16,
+        prop_ic: u16,
+        true_ic: u16,
+        false_ic: u16,
+    },
 }
 
 // SAFETY: Nothing in CodeBlockFlags needs tracing, so this is safe.
@@ -674,6 +731,8 @@ impl CodeBlock {
             | Instruction::JumpIfFalse { address, value }
             | Instruction::JumpIfNotUndefined { address, value }
             | Instruction::JumpIfNullOrUndefined { address, value }
+            | Instruction::JumpIfLooseNull { address, value }
+            | Instruction::JumpIfNotLooseNull { address, value }
             | Instruction::LogicalAnd { address, value }
             | Instruction::LogicalOr { address, value }
             | Instruction::Coalesce { address, value } => {
@@ -683,6 +742,8 @@ impl CodeBlock {
             | Instruction::JumpIfNotLessThanOrEqual { address, lhs, rhs }
             | Instruction::JumpIfNotGreaterThan { address, lhs, rhs }
             | Instruction::JumpIfNotGreaterThanOrEqual { address, lhs, rhs }
+            | Instruction::JumpIfNotLooseEq { address, lhs, rhs }
+            | Instruction::JumpIfLooseEq { address, lhs, rhs }
             | Instruction::JumpIfNotEqual { address, lhs, rhs } => {
                 format!("lhs:{lhs}, rhs:{rhs}, address:{address}")
             }
@@ -1201,11 +1262,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved17
-            | Instruction::Reserved18
-            | Instruction::Reserved19
-            | Instruction::Reserved20
-            | Instruction::Reserved21
+            Instruction::Reserved21
             | Instruction::Reserved22
             | Instruction::Reserved23
             | Instruction::Reserved24

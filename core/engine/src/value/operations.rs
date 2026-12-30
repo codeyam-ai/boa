@@ -1001,82 +1001,59 @@ impl JsValue {
         None
     }
 
+    /// Fast check for `self == null` / `self == undefined` (including Annex B `[[IsHTMLDDA]]`).
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn is_loose_null(&self) -> bool {
+        if self.is_null_or_undefined() {
+            return true;
+        }
+        #[cfg(feature = "annex-b")]
+        if crate::builtins::is_html_dda::IsHTMLDDA::any_created()
+            && let Some(obj) = self.as_object_borrowed()
+            && obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Fast boolean path for the `==` operator (numbers, null/undefined, same-type objects/booleans).
+    #[inline(always)]
+    #[allow(clippy::float_cmp, clippy::inline_always)]
+    pub(crate) fn equals_fast_bool(&self, other: &Self) -> Option<bool> {
+        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
+            return Some(x == y);
+        }
+        if self.is_null_or_undefined() {
+            return Some(other.is_loose_null());
+        }
+        if other.is_null_or_undefined() {
+            return Some(self.is_loose_null());
+        }
+        if let (Some(a), Some(b)) = (self.as_object_borrowed(), other.as_object_borrowed()) {
+            return Some(crate::JsObject::equals(&a, &b));
+        }
+        if let (Some(a), Some(b)) = (self.as_boolean(), other.as_boolean()) {
+            return Some(a == b);
+        }
+        let x = self.as_number_cheap()?;
+        let y = other.as_number_cheap()?;
+        Some(x == y)
+    }
+
     /// Fast path for the `==` operator (numbers, null/undefined, same-type objects/booleans).
     #[inline(always)]
     #[allow(clippy::float_cmp)]
     pub(crate) fn equals_fast(&self, other: &Self) -> Option<Self> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(Self::new(x == y));
-        }
-        if self.is_null_or_undefined() {
-            if other.is_null_or_undefined() {
-                return Some(Self::new(true));
-            }
-            #[cfg(feature = "annex-b")]
-            if let Some(obj) = other.as_object_borrowed() {
-                return Some(Self::new(
-                    obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>(),
-                ));
-            }
-            return Some(Self::new(false));
-        }
-        if other.is_null_or_undefined() {
-            #[cfg(feature = "annex-b")]
-            if let Some(obj) = self.as_object_borrowed() {
-                return Some(Self::new(
-                    obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>(),
-                ));
-            }
-            return Some(Self::new(false));
-        }
-        if let (Some(a), Some(b)) = (self.as_object_borrowed(), other.as_object_borrowed()) {
-            return Some(Self::new(crate::JsObject::equals(&a, &b)));
-        }
-        if let (Some(a), Some(b)) = (self.as_boolean(), other.as_boolean()) {
-            return Some(Self::new(a == b));
-        }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(Self::new(x == y))
+        self.equals_fast_bool(other).map(Self::new)
     }
 
     /// Fast path for the `!=` operator (numbers, null/undefined, same-type objects/booleans).
     #[inline(always)]
     #[allow(clippy::float_cmp)]
     pub(crate) fn not_equals_fast(&self, other: &Self) -> Option<Self> {
-        if let (Some(x), Some(y)) = (self.0.as_integer32(), other.0.as_integer32()) {
-            return Some(Self::new(x != y));
-        }
-        if self.is_null_or_undefined() {
-            if other.is_null_or_undefined() {
-                return Some(Self::new(false));
-            }
-            #[cfg(feature = "annex-b")]
-            if let Some(obj) = other.as_object_borrowed() {
-                return Some(Self::new(
-                    !obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>(),
-                ));
-            }
-            return Some(Self::new(true));
-        }
-        if other.is_null_or_undefined() {
-            #[cfg(feature = "annex-b")]
-            if let Some(obj) = self.as_object_borrowed() {
-                return Some(Self::new(
-                    !obj.is::<crate::builtins::is_html_dda::IsHTMLDDA>(),
-                ));
-            }
-            return Some(Self::new(true));
-        }
-        if let (Some(a), Some(b)) = (self.as_object_borrowed(), other.as_object_borrowed()) {
-            return Some(Self::new(!crate::JsObject::equals(&a, &b)));
-        }
-        if let (Some(a), Some(b)) = (self.as_boolean(), other.as_boolean()) {
-            return Some(Self::new(a != b));
-        }
-        let x = self.as_number_cheap()?;
-        let y = other.as_number_cheap()?;
-        Some(Self::new(x != y))
+        self.equals_fast_bool(other).map(|b| Self::new(!b))
     }
 }
 

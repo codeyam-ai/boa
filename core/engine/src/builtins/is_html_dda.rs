@@ -10,6 +10,8 @@
 //!
 //! [spec]: https://tc39.es/ecma262/#sec-IsHTMLDDA-internal-slot
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use boa_gc::{Finalize, Trace};
 
 use crate::{
@@ -22,6 +24,12 @@ use crate::{
     },
 };
 
+/// Process-wide latch set the first time an [`IsHTMLDDA`] object is created.
+///
+/// While `false`, hot VM paths (`ToBoolean`, `== null`, `!= null`) skip dereferencing every
+/// object's vtable/TypeId to check for `IsHTMLDDA`.
+static ANY_HTML_DDA_CREATED: AtomicBool = AtomicBool::new(false);
+
 /// Marker struct for objects with the `[[IsHTMLDDA]]` internal slot.
 ///
 /// This is used by the `$262.IsHTMLDDA` test harness object and models the
@@ -32,8 +40,18 @@ use crate::{
 #[boa_gc(empty_trace)]
 pub struct IsHTMLDDA;
 
+impl IsHTMLDDA {
+    /// Returns `true` if any `IsHTMLDDA` object has ever been created in this process.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn any_created() -> bool {
+        ANY_HTML_DDA_CREATED.load(Ordering::Relaxed)
+    }
+}
+
 impl JsData for IsHTMLDDA {
     fn internal_methods(&self) -> &'static InternalObjectMethods {
+        ANY_HTML_DDA_CREATED.store(true, Ordering::Relaxed);
         static IS_HTML_DDA_INTERNAL_METHODS: InternalObjectMethods = InternalObjectMethods {
             __call__: is_html_dda_call,
             ..ORDINARY_INTERNAL_METHODS
