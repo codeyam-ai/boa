@@ -412,6 +412,12 @@ pub(crate) fn rewrite_last_use_moves(
                 push_uses!(key, object);
                 finish_uses_and_defs!(dst, key);
             }
+            Instruction::GetByValImm {
+                dst, key, object, ..
+            } => {
+                push_uses!(key, object);
+                finish_uses_and_defs!(dst);
+            }
             Instruction::GetPrivateField { dst, object, .. } => {
                 push_uses!(object);
                 finish_uses_and_defs!(dst);
@@ -765,8 +771,7 @@ pub(crate) fn rewrite_last_use_moves(
             | Instruction::PushGlobalFunc { .. }
             | Instruction::PushThisMethodByName { .. } => {}
 
-            Instruction::Reserved21
-            | Instruction::Reserved22
+            Instruction::Reserved22
             | Instruction::Reserved23
             | Instruction::Reserved24
             | Instruction::Reserved25

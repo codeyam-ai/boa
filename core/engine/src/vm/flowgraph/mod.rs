@@ -236,6 +236,7 @@ impl CodeBlock {
                 | Instruction::GetPropertyByValue { .. }
                 | Instruction::GetPropertyByValuePush { .. }
                 | Instruction::IncGetByVal { .. }
+                | Instruction::GetByValImm { .. }
                 | Instruction::SetPropertyByName { .. }
                 | Instruction::SetPropertyByNameTake { .. }
                 | Instruction::SetPropertyByNameWithThis { .. }
@@ -414,8 +415,7 @@ impl CodeBlock {
                 Instruction::Return | Instruction::ReturnValue { .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::Red);
                 }
-                Instruction::Reserved21
-                | Instruction::Reserved22
+                Instruction::Reserved22
                 | Instruction::Reserved23
                 | Instruction::Reserved24
                 | Instruction::Reserved25

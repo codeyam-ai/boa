@@ -1679,6 +1679,29 @@ impl<'ctx> ByteCompiler<'ctx> {
                                             obj_op,
                                         );
                                     }
+                                } else if let Expression::Binary(bin) = expr.flatten()
+                                    && let Some(is_sub) = match bin.op() {
+                                        BinaryOp::Arithmetic(
+                                            boa_ast::expression::operator::binary::ArithmeticOp::Add,
+                                        ) => Some(0u8),
+                                        BinaryOp::Arithmetic(
+                                            boa_ast::expression::operator::binary::ArithmeticOp::Sub,
+                                        ) => Some(1u8),
+                                        _ => None,
+                                    }
+                                    && let Expression::Literal(lit) = bin.rhs().flatten()
+                                    && let boa_ast::expression::literal::LiteralKind::Int(offset) =
+                                        lit.kind()
+                                {
+                                    compiler.compile_expr_operand(bin.lhs(), |compiler, key_op| {
+                                        compiler.bytecode.emit_get_by_val_imm(
+                                            dst.variable(),
+                                            key_op,
+                                            obj_op,
+                                            *offset,
+                                            is_sub,
+                                        );
+                                    });
                                 } else {
                                     compiler.compile_expr_operand(expr, |compiler, key_op| {
                                         compiler.bytecode.emit_get_property_by_value(
@@ -1711,6 +1734,29 @@ impl<'ctx> ByteCompiler<'ctx> {
                                             obj_op,
                                         );
                                     }
+                                } else if let Expression::Binary(bin) = expr.flatten()
+                                    && let Some(is_sub) = match bin.op() {
+                                        BinaryOp::Arithmetic(
+                                            boa_ast::expression::operator::binary::ArithmeticOp::Add,
+                                        ) => Some(0u8),
+                                        BinaryOp::Arithmetic(
+                                            boa_ast::expression::operator::binary::ArithmeticOp::Sub,
+                                        ) => Some(1u8),
+                                        _ => None,
+                                    }
+                                    && let Expression::Literal(lit) = bin.rhs().flatten()
+                                    && let boa_ast::expression::literal::LiteralKind::Int(offset) =
+                                        lit.kind()
+                                {
+                                    compiler.compile_expr_operand(bin.lhs(), |compiler, key_op| {
+                                        compiler.bytecode.emit_get_by_val_imm(
+                                            dst.variable(),
+                                            key_op,
+                                            obj_op,
+                                            *offset,
+                                            is_sub,
+                                        );
+                                    });
                                 } else {
                                     compiler.compile_expr_operand(expr, |compiler, key_op| {
                                         compiler.bytecode.emit_get_property_by_value(
@@ -3355,7 +3401,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             false,
         );
 
-        let (simple_param_count, simple_param_regs, leaf_fast_path) = {
+        let (simple_param_count, simple_param_regs, leaf_fast_path, int_expr) = {
             use crate::vm::{
                 LeafFastPath,
                 opcode::{InstructionIterator, Opcode},
@@ -3366,7 +3412,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             };
 
             let mut param_count: u8 = 0;
-            let mut param_regs = [0u8; 4];
+            let mut param_regs = [0u8; 8];
             if !self.emitted_mapped_arguments_object_opcode
                 && !self.params.has_rest_parameter()
                 && !self.params.has_expressions()
@@ -3377,7 +3423,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 )
             {
                 let mut pc = 0usize;
-                while (param_count as usize) < 4
+                while (param_count as usize) < 8
                     && pc + 9 <= bytes.len()
                     && bytes[pc] == Opcode::GetArgument as u8
                 {
@@ -3738,7 +3784,22 @@ impl<'ctx> ByteCompiler<'ctx> {
                 LeafFastPath::None
             };
 
-            (param_count, param_regs, leaf)
+            let int_expr = if leaf == LeafFastPath::None {
+                crate::vm::int_expr::try_compile_int_expr(
+                    &bytecode,
+                    entry_pc,
+                    register_count,
+                    param_count,
+                    &param_regs,
+                    &bindings,
+                    &self.handlers,
+                    self.code_block_flags,
+                )
+            } else {
+                None
+            };
+
+            (param_count, param_regs, leaf, int_expr)
         };
 
         liveness::rewrite_last_use_moves(
@@ -3754,6 +3815,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             simple_param_count,
             simple_param_regs,
             leaf_fast_path,
+            int_expr,
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,
             mapped_arguments_binding_indices,

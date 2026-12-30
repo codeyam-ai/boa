@@ -230,18 +230,22 @@ pub struct CodeBlock {
 
     pub(crate) register_count: u32,
 
-    /// Count (`0..=4`) of consecutive leading `GetArgument i, r_i` instructions that can be
+    /// Count (`0..=8`) of consecutive leading `GetArgument i, r_i` instructions that can be
     /// skipped on fast-frame entry by placing arguments directly into `r_i`.
     #[unsafe_ignore_trace]
     pub(crate) simple_param_count: u8,
 
     /// Destination register indices for the leading `simple_param_count` parameters.
     #[unsafe_ignore_trace]
-    pub(crate) simple_param_regs: [u8; 4],
+    pub(crate) simple_param_regs: [u8; 8],
 
     /// Optional zero-frame leaf execution pattern recognized at compile time.
     #[unsafe_ignore_trace]
     pub(crate) leaf_fast_path: LeafFastPath,
+
+    /// Optional precompiled pure-integer micro-program for zero-frame execution.
+    #[unsafe_ignore_trace]
+    pub(crate) int_expr: Option<Box<super::int_expr::IntExprProgram>>,
 
     /// `[[ThisMode]]`
     pub(crate) this_mode: ThisMode,
@@ -325,8 +329,9 @@ impl CodeBlock {
             length,
             register_count: 0,
             simple_param_count: 0,
-            simple_param_regs: [0; 4],
+            simple_param_regs: [0; 8],
             leaf_fast_path: LeafFastPath::None,
+            int_expr: None,
             this_mode: ThisMode::Global,
             mapped_arguments_binding_indices: ThinVec::new(),
             parameter_length: 0,
@@ -1064,6 +1069,16 @@ impl CodeBlock {
             Instruction::IncGetByVal { dst, key, object } => {
                 format!("dst:{dst}, object:{object}, key:{key}")
             }
+            Instruction::GetByValImm {
+                dst,
+                key,
+                object,
+                offset,
+                is_sub,
+            } => {
+                let op = if *is_sub != 0 { '-' } else { '+' };
+                format!("dst:{dst}, object:{object}, key:{key} {op} {offset}")
+            }
             Instruction::SetPropertyByValue {
                 value,
                 key,
@@ -1262,8 +1277,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved21
-            | Instruction::Reserved22
+            Instruction::Reserved22
             | Instruction::Reserved23
             | Instruction::Reserved24
             | Instruction::Reserved25

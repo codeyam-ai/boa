@@ -810,7 +810,8 @@ impl JsObject {
                             }
                         }
                     }
-                    crate::object::IndexedProperties::SparseElement(_)
+                    crate::object::IndexedProperties::HoleyDenseI32(_)
+                    | crate::object::IndexedProperties::SparseElement(_)
                     | crate::object::IndexedProperties::SparseProperty(_) => unreachable!(),
                 }
 

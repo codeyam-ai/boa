@@ -850,14 +850,19 @@ impl JsValue {
         }
     }
 
-    /// Converts the value to an `i32` via `ToInt32` if it is already numeric (`Integer32` or `Float64`),
-    /// avoiding value clones and slow-path coercion on `Float64` constants and `>>>` results.
+    /// Converts the value to an `i32` via `ToInt32` if it is already numeric (`Integer32` or `Float64`)
+    /// or `undefined`/`null` (which both coerce to `0` under `ToInt32`), avoiding value clones and
+    /// slow-path coercion on `Float64` constants, `>>>` results, and uninitialized array reads.
     #[inline(always)]
     pub(crate) fn as_int32_fast(&self) -> Option<i32> {
         if let Some(i) = self.0.as_integer32() {
             Some(i)
+        } else if let Some(f) = self.0.as_float64() {
+            Some(f64_to_int32(f))
+        } else if self.is_null_or_undefined() {
+            Some(0)
         } else {
-            self.0.as_float64().map(f64_to_int32)
+            None
         }
     }
 

@@ -562,3 +562,49 @@ impl Operation for IncGetByVal {
     const INSTRUCTION: &'static str = "INST - IncGetByVal";
     const COST: u8 = 5;
 }
+
+/// `GetByValImm` implements the Opcode Operation for `Opcode::GetByValImm`.
+///
+/// Operation:
+///  - Compute `key + offset` (`is_sub == 0`) or `key - offset` (`is_sub != 0`) and read
+///    `object[computed_key]` into `dst`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GetByValImm;
+
+impl GetByValImm {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, key, object, offset, is_sub): (
+            RegisterOperand,
+            RegisterOperand,
+            RegisterOperand,
+            i32,
+            u8,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let key_val = context.vm.get_register(key.into()).clone();
+        let off_val = JsValue::new(offset);
+        let computed_key = if is_sub != 0 {
+            key_val.sub(&off_val, context)?
+        } else {
+            key_val.add(&off_val, context)?
+        };
+        let obj_val = context.vm.get_register(object.into()).clone();
+        let obj = obj_val.to_object(context)?;
+        let prop_key = computed_key.to_property_key(context)?;
+        let result = obj.__get__(
+            &prop_key,
+            obj_val,
+            &mut InternalMethodPropertyContext::new(context),
+        )?;
+        context.vm.set_register(dst.into(), result);
+        Ok(())
+    }
+}
+
+impl Operation for GetByValImm {
+    const NAME: &'static str = "GetByValImm";
+    const INSTRUCTION: &'static str = "INST - GetByValImm";
+    const COST: u8 = 5;
+}

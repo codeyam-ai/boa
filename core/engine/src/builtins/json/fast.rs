@@ -843,7 +843,9 @@ impl<'a> FastStringifier<'a> {
                     }
                 }
             }
-            IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
+            IndexedProperties::HoleyDenseI32(_)
+            | IndexedProperties::SparseElement(_)
+            | IndexedProperties::SparseProperty(_) => {
                 unreachable!()
             }
         }

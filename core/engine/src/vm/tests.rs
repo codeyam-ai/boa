@@ -533,3 +533,144 @@ fn recursion_in_setter_throws_uncatchable_error() {
         ),
     ]);
 }
+
+#[test]
+fn int_expr_edge_cases_neg_zero_overflow_ushr_and_reassignment() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function safe_add(x, y) {
+                return ((x & 0xffffffff) + (y & 0xffffffff)) & 0xffffffff;
+            }
+            function raw_add(x, y) {
+                return x + y;
+            }
+            function rol(num, cnt) {
+                return (num << cnt) | (num >>> (32 - cnt));
+            }
+            function ushr0(x) {
+                return x >>> 0;
+            }
+            function nested(q, a, b, x, s, t) {
+                return safe_add(rol(safe_add(safe_add(a, q), safe_add(x, t)), s), b);
+            }
+            function step7(a, b, c, d, x, s, t) {
+                return nested((b & c) | ((~b) & d), a, b, x, s, t);
+            }
+            function branch_kt(t) {
+                return (t < 20) ? 1518500249 : (t < 40) ? 1859775393 : (t < 60) ? -1894007588 : -899497514;
+            }
+            // Warm up all ICs first.
+            for (let i = 0; i < 4; i++) {
+                safe_add(1, 2);
+                raw_add(1, 2);
+                rol(1, 5);
+                ushr0(-1);
+                step7(1, 2, 3, 4, 5, 7, -680876936);
+                branch_kt(i * 20);
+            }
+        "#}),
+        // 2^31 overflow into f64 vs wrapping 32-bit add
+        TestAction::assert_eq("raw_add(2147483647, 1)", JsValue::new(2_147_483_648.0)),
+        TestAction::assert_eq(
+            "raw_add(2147483647, 2147483647)",
+            JsValue::new(4_294_967_294.0),
+        ),
+        TestAction::assert_eq("safe_add(2147483647, 1)", JsValue::new(-2_147_483_648)),
+        // -0 preservation on raw_add vs +0 on safe_add
+        TestAction::assert_eq("Object.is(raw_add(-0, -0), -0)", true),
+        TestAction::assert_eq("Object.is(safe_add(-0, -0), 0)", true),
+        // >>> 0 of negatives produces exact uint32 as f64
+        TestAction::assert_eq("ushr0(-1)", JsValue::new(4_294_967_295.0)),
+        TestAction::assert_eq("ushr0(-2147483648)", JsValue::new(2_147_483_648.0)),
+        // rol edge cases including cnt = 0, negative cnt, and sign bit rotation
+        TestAction::assert_eq("rol(-1, 0)", JsValue::new(-1)),
+        TestAction::assert_eq("rol(-2147483648, 1)", JsValue::new(1)),
+        TestAction::assert_eq("rol(0x12345678, 4)", JsValue::new(0x2345_6781)),
+        // Missing / undefined / object arguments fall back cleanly
+        TestAction::assert_eq("safe_add(42, undefined)", JsValue::new(42)),
+        TestAction::assert_eq("safe_add(undefined, undefined)", JsValue::new(0)),
+        TestAction::assert_eq(
+            "(() => { let c = 0; const r = safe_add({ valueOf() { c++; return 10; } }, 5); return r * 10 + c; })()",
+            JsValue::new(151),
+        ),
+        // Branching IntExpr
+        TestAction::assert_eq("branch_kt(5)", JsValue::new(1_518_500_249)),
+        TestAction::assert_eq("branch_kt(25)", JsValue::new(1_859_775_393)),
+        TestAction::assert_eq("branch_kt(45)", JsValue::new(-1_894_007_588)),
+        TestAction::assert_eq("branch_kt(65)", JsValue::new(-899_497_514)),
+        // 7-arg nested CallGlobal chain
+        TestAction::assert_eq(
+            "step7(1732584193, -271733879, -1732584194, 271733878, 0x61626380, 7, -680876936)",
+            JsValue::new(
+                1_732_584_193_i32
+                    .wrapping_add(
+                        (-271_733_879_i32 & -1_732_584_194_i32)
+                            | (!(-271_733_879_i32) & 271_733_878_i32),
+                    )
+                    .wrapping_add((0x6162_6380_u32 as i32).wrapping_add(-680_876_936_i32))
+                    .rotate_left(7)
+                    .wrapping_add(-271_733_879_i32),
+            ),
+        ),
+        // Global reassignment invalidates callee seamlessly
+        TestAction::run("safe_add = function(x, y) { return (x - y) | 0; };"),
+        TestAction::assert_eq("safe_add(10, 3)", JsValue::new(7)),
+        TestAction::assert_eq(
+            "nested(1, 10, 2, 5, 0, 3)",
+            JsValue::new(((10_i32 - 1) - (5 - 3)) - 2),
+        ),
+    ]);
+}
+
+#[test]
+fn holey_dense_i32_and_get_by_val_imm_edge_cases() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            const arr = [];
+            for (let i = 0; i < 10; i++) {
+                arr[i] = i * 3;
+            }
+            // Small tail gap triggers HoleyDenseI32 (indices 10..14 are holes, 15 is present).
+            arr[15] = 99;
+
+            function readOffset(a, idx) {
+                return (a[idx - 2] | 0) + (a[idx + 1] | 0);
+            }
+            function readStrKey(a, k) {
+                return [a[k + 2], a[k - 2]];
+            }
+        "#}),
+        // Holes are distinct from undefined for `in` and `Object.keys`, and read as undefined.
+        TestAction::assert_eq("10 in arr", false),
+        TestAction::assert_eq("14 in arr", false),
+        TestAction::assert_eq("15 in arr", true),
+        TestAction::assert_eq("arr[12] === undefined", true),
+        TestAction::assert_eq("arr[15]", JsValue::new(99)),
+        TestAction::assert_eq("Object.keys(arr).length", JsValue::new(11)),
+        // GetByValImm on both present and hole elements
+        TestAction::assert_eq("readOffset(arr, 4)", JsValue::new(6 + 15)),
+        TestAction::assert_eq("readOffset(arr, 14)", JsValue::new(0 + 99)),
+        // Delete inside HoleyDenseI32 preserves exact key count
+        TestAction::assert_eq("delete arr[3]", true),
+        TestAction::assert_eq("3 in arr", false),
+        TestAction::assert_eq("Object.keys(arr).length", JsValue::new(10)),
+        // String coercion semantics differ between `+` and `-` in GetByValImm slow path
+        TestAction::run("const o = { '12': 'plus', '3': 'minus' };"),
+        TestAction::assert_eq("readStrKey(o, '1')[0]", js_str!("plus")),
+        TestAction::assert_eq("readStrKey(o, '5')[1]", js_str!("minus")),
+        // Bitwise ops with undefined/null fast path + BigInt TypeError preservation
+        TestAction::assert_eq("(undefined | 5) + (null | 7)", JsValue::new(12)),
+        TestAction::assert_eq("~undefined", JsValue::new(-1)),
+        TestAction::assert_native_error(
+            "undefined | 1n",
+            JsNativeErrorKind::Type,
+            "cannot mix BigInt and other types, use explicit conversions",
+        ),
+        // Prototype mutation invalidates cached array_proto_chain_has_no_indices
+        TestAction::run("Array.prototype[12] = 777;"),
+        TestAction::assert_eq("arr[12]", JsValue::new(777)),
+        TestAction::assert_eq("readOffset(arr, 11)", JsValue::new(27 + 777)),
+        TestAction::run("delete Array.prototype[12];"),
+        TestAction::assert_eq("arr[12] === undefined", true),
+    ]);
+}

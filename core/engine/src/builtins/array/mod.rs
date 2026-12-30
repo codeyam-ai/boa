@@ -452,21 +452,36 @@ impl Array {
     /// with no indexed properties (so appending at `len` cannot hit prototype setters).
     #[inline]
     pub(crate) fn array_proto_chain_has_no_indices(context: &Context) -> bool {
+        let epoch = boa_gc::collection_epoch();
+        let realm_addr = context.vm.frame().realm.addr() as usize;
+        if context.vm.array_proto_no_indices_epoch.get() == epoch
+            && context.vm.array_proto_no_indices_realm.get() == realm_addr
+        {
+            return context.vm.array_proto_no_indices_val.get();
+        }
         let array_proto = context.intrinsics().constructors().array().prototype_ref();
         let object_proto = context.intrinsics().constructors().object().prototype_ref();
         let ap = array_proto.borrow();
-        if !ap.properties().indexed_properties.is_empty() {
-            return false;
-        }
-        let matches_object_proto = ap
-            .shape()
-            .with_prototype(|proto| proto.is_some_and(|p| JsObject::equals(p, object_proto)));
-        if !matches_object_proto {
-            return false;
-        }
-        let op = object_proto.borrow();
-        op.properties().indexed_properties.is_empty()
-            && op.shape().with_prototype(|proto| proto.is_none())
+        ap.mark_as_prototype();
+        let ok = if !ap.properties().indexed_properties.is_empty() {
+            false
+        } else {
+            let matches_object_proto = ap
+                .shape()
+                .with_prototype(|proto| proto.is_some_and(|p| JsObject::equals(p, object_proto)));
+            if !matches_object_proto {
+                false
+            } else {
+                let op = object_proto.borrow();
+                op.mark_as_prototype();
+                op.properties().indexed_properties.is_empty()
+                    && op.shape().with_prototype(|proto| proto.is_none())
+            }
+        };
+        context.vm.array_proto_no_indices_epoch.set(epoch);
+        context.vm.array_proto_no_indices_realm.set(realm_addr);
+        context.vm.array_proto_no_indices_val.set(ok);
+        ok
     }
 
     /// Returns the dense element length if `o` is a standard `Array` with contiguous
@@ -1383,7 +1398,9 @@ impl Array {
                         return Ok(js_string!(&out16[..]).into());
                     }
                 }
-                IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {}
+                IndexedProperties::HoleyDenseI32(_)
+                | IndexedProperties::SparseElement(_)
+                | IndexedProperties::SparseProperty(_) => {}
             }
         }
 
@@ -2642,7 +2659,9 @@ impl Array {
                     IndexedProperties::DenseElement(vec) => {
                         IndexedProperties::DenseElement(vec[start..end].iter().cloned().collect())
                     }
-                    IndexedProperties::SparseElement(_) | IndexedProperties::SparseProperty(_) => {
+                    IndexedProperties::HoleyDenseI32(_)
+                    | IndexedProperties::SparseElement(_)
+                    | IndexedProperties::SparseProperty(_) => {
                         unreachable!()
                     }
                 }

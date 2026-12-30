@@ -2287,8 +2287,15 @@ generate_opcodes! {
         key: RegisterOperand,
         object: RegisterOperand
     },
-    /// Reserved [`Opcode`].
-    Reserved21 => Reserved,
+    /// Fused `dst = object[key + offset]` (`is_sub == 0`) or `dst = object[key - offset]`
+    /// (`is_sub != 0`).
+    GetByValImm {
+        dst: RegisterOperand,
+        key: RegisterOperand,
+        object: RegisterOperand,
+        offset: i32,
+        is_sub: u8
+    },
     /// Reserved [`Opcode`].
     Reserved22 => Reserved,
     /// Reserved [`Opcode`].
