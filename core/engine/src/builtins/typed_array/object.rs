@@ -9,8 +9,9 @@ use crate::{
         JsData, JsObject,
         internal_methods::{
             InternalMethodPropertyContext, InternalObjectMethods, ORDINARY_INTERNAL_METHODS,
-            ordinary_define_own_property, ordinary_delete, ordinary_get, ordinary_get_own_property,
-            ordinary_has_property, ordinary_prevent_extensions, ordinary_set, ordinary_try_get,
+            is_compatible_property_descriptor, ordinary_define_own_property, ordinary_delete,
+            ordinary_get, ordinary_get_own_property, ordinary_has_property,
+            ordinary_prevent_extensions, ordinary_set, ordinary_try_get,
         },
     },
     property::{PropertyDescriptor, PropertyKey},
@@ -129,6 +130,12 @@ impl TypedArray {
         &self.viewed_array_buffer
     }
 
+    /// Returns `true` if the `TypedArray`'s viewed array buffer is immutable.
+    #[must_use]
+    pub(crate) fn is_immutable(&self) -> bool {
+        self.viewed_array_buffer.as_buffer().is_immutable()
+    }
+
     /// [`TypedArrayByteLength ( taRecord )`][spec].
     ///
     /// Get the `TypedArray` object's byte length.
@@ -197,7 +204,29 @@ impl TypedArray {
     ///
     /// [spec]: https://tc39.es/ecma262/sec-validatetypedarray
     pub(crate) fn validate(this: &JsValue, order: Ordering) -> JsResult<(JsObject<Self>, usize)> {
-        // 1. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
+        Self::validate_with_access(this, order, false)
+    }
+
+    /// Abstract operation [`ValidateTypedArray ( O, order, ~write~ )`][spec].
+    ///
+    /// [spec]: https://tc39.es/proposal-immutable-arraybuffer/#sec-validatetypedarray
+    pub(crate) fn validate_write(
+        this: &JsValue,
+        order: Ordering,
+    ) -> JsResult<(JsObject<Self>, usize)> {
+        Self::validate_with_access(this, order, true)
+    }
+
+    /// Abstract operation [`ValidateTypedArray ( O, order [ , accessMode ] )`][spec].
+    ///
+    /// [spec]: https://tc39.es/proposal-immutable-arraybuffer/#sec-validatetypedarray
+    pub(crate) fn validate_with_access(
+        this: &JsValue,
+        order: Ordering,
+        write: bool,
+    ) -> JsResult<(JsObject<Self>, usize)> {
+        // 1. If accessMode is not present, set accessMode to read.
+        // 2. Perform ? RequireInternalSlot(O, [[TypedArrayName]]).
         let obj = this
             .as_object()
             .and_then(|o| o.clone().downcast::<Self>().ok())
@@ -208,9 +237,15 @@ impl TypedArray {
         let len = {
             let array = obj.borrow();
             let buffer = array.data().viewed_array_buffer().as_buffer();
-            // 2. Assert: O has a [[ViewedArrayBuffer]] internal slot.
-            // 3. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, order).
-            // 4. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
+            // 3. Assert: O has a [[ViewedArrayBuffer]] internal slot.
+            // 4. If accessMode is ~write~ and IsImmutableBuffer(O.[[ViewedArrayBuffer]]) is true, throw a TypeError exception.
+            if write && buffer.is_immutable() {
+                return Err(JsNativeError::typ()
+                    .with_message("TypedArray is backed by an immutable ArrayBuffer")
+                    .into());
+            }
+            // 5. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(O, order).
+            // 6. If IsTypedArrayOutOfBounds(taRecord) is true, throw a TypeError exception.
             let Some(buf) = buffer
                 .bytes(order)
                 .filter(|buf| !array.data().is_out_of_bounds(buf.len()))
@@ -222,7 +257,7 @@ impl TypedArray {
             buf.len()
         };
 
-        // 5. Return taRecord.
+        // 7. Return taRecord.
         Ok((obj, len))
     }
 
@@ -370,6 +405,9 @@ impl TypedArray {
                 | TypedArrayKind::Uint32
                 | TypedArrayKind::Int32 => {
                     let mut borrowed = buf_obj.borrow_mut();
+                    if borrowed.data().is_immutable() {
+                        return false;
+                    }
                     let Some(slice) = borrowed.data_mut().bytes_mut() else {
                         return true;
                     };
@@ -434,6 +472,9 @@ impl TypedArray {
             return false;
         }
         let mut borrowed = buf_obj.borrow_mut();
+        if borrowed.data().is_immutable() {
+            return false;
+        }
         let Some(slice) = borrowed.data_mut().bytes_mut() else {
             return true;
         };
@@ -604,13 +645,18 @@ pub(crate) fn typed_array_exotic_get_own_property(
         let value = typed_array_get_element(obj, numeric_index)?;
 
         // ii. If value is undefined, return undefined.
-        // iii. Return the PropertyDescriptor { [[Value]]: value, [[Writable]]: true, [[Enumerable]]: true, [[Configurable]]: true }.
+        // iii. Let mutable be true.
+        // iv. If IsImmutableBuffer(O.[[ViewedArrayBuffer]]) is true, set mutable to false.
+        // v. Return the PropertyDescriptor { [[Value]]: value, [[Writable]]: mutable, [[Enumerable]]: true, [[Configurable]]: mutable }.
         return Ok(value.map(|v| {
+            let mutable = obj
+                .downcast_ref::<TypedArray>()
+                .is_none_or(|ta| !ta.is_immutable());
             PropertyDescriptor::builder()
                 .value(v)
-                .writable(true)
+                .writable(mutable)
                 .enumerable(true)
-                .configurable(true)
+                .configurable(mutable)
                 .build()
         }));
     }
@@ -678,7 +724,20 @@ pub(crate) fn typed_array_exotic_define_own_property(
             return Ok(false);
         }
 
-        // ii. If Desc has a [[Configurable]] field and Desc.[[Configurable]] is false, return false.
+        // ii. If IsImmutableBuffer(O.[[ViewedArrayBuffer]]) is true, then
+        let is_immutable = obj
+            .downcast_ref::<TypedArray>()
+            .is_some_and(|ta| ta.is_immutable());
+        if is_immutable {
+            // 1. Let current be ! O.[[GetOwnProperty]](P).
+            let current = typed_array_exotic_get_own_property(obj, key, context)?;
+            // 2. Assert: current.[[Configurable]] and current.[[Writable]] are both false.
+            // 3. NOTE: Attempting to redefine an immutable value always fails, even if the new value would be cast to the current value.
+            // 4. Return ValidateAndApplyPropertyDescriptor(O, P, false, Desc, current).
+            return Ok(is_compatible_property_descriptor(false, desc, current));
+        }
+
+        // iii. If Desc has a [[Configurable]] field and Desc.[[Configurable]] is false, return false.
         if desc.configurable() == Some(false) {
             return Ok(false);
         }
@@ -804,7 +863,15 @@ pub(crate) fn typed_array_exotic_set(
     // 1. If P is a String, then
     // 1.b. If numericIndex is not undefined, then
     if let Some(numeric_index) = p {
-        // i. If SameValue(O, Receiver) is true, then
+        // i. If IsImmutableBuffer(O.[[ViewedArrayBuffer]]) is true, return false.
+        if obj
+            .downcast_ref::<TypedArray>()
+            .is_some_and(|ta| ta.is_immutable())
+        {
+            return Ok(false);
+        }
+
+        // ii. If SameValue(O, Receiver) is true, then
         if JsValue::same_value(&obj.clone().into(), &receiver) {
             // 1. Perform ? IntegerIndexedElementSet(O, numericIndex, V).
             typed_array_set_element(obj, numeric_index, &value, context)?;
