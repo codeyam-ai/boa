@@ -1116,6 +1116,28 @@ impl<'ctx> ByteCompiler<'ctx> {
         self.bytecode.emit_push_this_method_by_name(ic_index.into());
     }
 
+    fn push_ic_for_sym(&mut self, ident: Sym) -> u32 {
+        let ic_index = self.ic.len() as u32;
+        let name_index = self.get_or_insert_name(ident);
+        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
+            unreachable!("there should be a string at index")
+        };
+        self.ic.push(InlineCache::new(name.clone()));
+        ic_index
+    }
+
+    fn emit_get_this_property_2(&mut self, dst: &Register, prop1: Sym, prop2: Sym) {
+        let ic1 = self.push_ic_for_sym(prop1);
+        let ic2 = self.push_ic_for_sym(prop2);
+        self.bytecode
+            .emit_get_this_property2(dst.variable(), ic1.into(), ic2.into());
+    }
+
+    fn emit_call_method_0(&mut self, dst: RegisterOperand, object: RegisterOperand, ident: Sym) {
+        let ic = self.push_ic_for_sym(ident);
+        self.bytecode.emit_call_method0(dst, object, ic.into());
+    }
+
     fn emit_call_method_1(
         &mut self,
         dst: RegisterOperand,
@@ -1123,14 +1145,64 @@ impl<'ctx> ByteCompiler<'ctx> {
         ident: Sym,
         arg: RegisterOperand,
     ) {
-        let ic_index = self.ic.len() as u32;
-        let name_index = self.get_or_insert_name(ident);
-        let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
-            unreachable!("there should be a string at index")
-        };
-        self.ic.push(InlineCache::new(name.clone()));
+        let ic_index = self.push_ic_for_sym(ident);
         self.bytecode
             .emit_call_method1(dst, object, ic_index.into(), arg);
+    }
+
+    fn emit_call_method_2(
+        &mut self,
+        dst: RegisterOperand,
+        object: RegisterOperand,
+        ident: Sym,
+        arg0: RegisterOperand,
+        arg1: RegisterOperand,
+    ) {
+        let ic = self.push_ic_for_sym(ident);
+        self.bytecode
+            .emit_call_method2(dst, object, ic.into(), arg0, arg1);
+    }
+
+    fn emit_call_this_method_0(&mut self, dst: RegisterOperand, ident: Sym) {
+        let ic = self.push_ic_for_sym(ident);
+        self.bytecode.emit_call_this_method0(dst, ic.into());
+    }
+
+    fn emit_call_this_method_1(&mut self, dst: RegisterOperand, ident: Sym, arg0: RegisterOperand) {
+        let ic = self.push_ic_for_sym(ident);
+        self.bytecode.emit_call_this_method1(dst, ic.into(), arg0);
+    }
+
+    fn emit_call_this_method_2(
+        &mut self,
+        dst: RegisterOperand,
+        ident: Sym,
+        arg0: RegisterOperand,
+        arg1: RegisterOperand,
+    ) {
+        let ic = self.push_ic_for_sym(ident);
+        self.bytecode
+            .emit_call_this_method2(dst, ic.into(), arg0, arg1);
+    }
+
+    fn emit_call_this_prop_method_0(&mut self, dst: RegisterOperand, prop: Sym, method: Sym) {
+        let prop_ic = self.push_ic_for_sym(prop);
+        let method_ic = self.push_ic_for_sym(method);
+        self.bytecode
+            .emit_call_this_prop_method0(dst, prop_ic.into(), method_ic.into());
+    }
+
+    fn emit_call_this_prop_method_1(
+        &mut self,
+        dst: RegisterOperand,
+        prop: Sym,
+        method: Sym,
+        arg0: RegisterOperand,
+    ) {
+        let prop_ic = self.push_ic_for_sym(prop);
+        let method_ic = self.push_ic_for_sym(method);
+        self.bytecode
+            .emit_call_this_prop_method1(dst, prop_ic.into(), method_ic.into(), arg0);
     }
 
     pub(crate) fn emit_set_property_by_name_op(
@@ -1465,6 +1537,25 @@ impl<'ctx> ByteCompiler<'ctx> {
                 None
             };
             if let Some(expr) = non_null_expr {
+                if let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = expr.flatten()
+                    && matches!(prop.target().flatten(), Expression::This(_))
+                    && let PropertyAccessField::Const(ident) = prop.field()
+                {
+                    let ic_index = self.push_ic_for_sym(ident.sym());
+                    let label_index = self.next_opcode_location();
+                    if op == RelationalOp::Equal {
+                        self.bytecode.emit_jump_if_this_prop_not_loose_null(
+                            Self::DUMMY_ADDRESS,
+                            ic_index.into(),
+                        );
+                    } else {
+                        self.bytecode.emit_jump_if_this_prop_loose_null(
+                            Self::DUMMY_ADDRESS,
+                            ic_index.into(),
+                        );
+                    }
+                    return Some(Label { index: label_index });
+                }
                 let mut label_index = Address::new(0);
                 self.compile_expr_operand(expr, |compiler, val_op| {
                     label_index = compiler.next_opcode_location();
@@ -1478,6 +1569,33 @@ impl<'ctx> ByteCompiler<'ctx> {
                             .emit_jump_if_loose_null(Self::DUMMY_ADDRESS, val_op);
                     }
                 });
+                return Some(Label { index: label_index });
+            }
+        }
+        if hoisted.is_none()
+            && !self.in_with
+            && op == RelationalOp::Equal
+            && let Expression::PropertyAccess(PropertyAccess::Simple(prop)) = binary.lhs().flatten()
+            && matches!(prop.target().flatten(), Expression::This(_))
+            && let PropertyAccessField::Const(prop_ident) = prop.field()
+            && let Expression::Identifier(rhs_ident) = binary.rhs().flatten()
+        {
+            let rhs_name = rhs_ident.to_js_string(self.interner());
+            let binding = self.lexical_scope.get_identifier_reference(rhs_name);
+            if binding.is_global_object()
+                && let BindingKind::Global(bind_idx) = self.insert_binding(binding)
+            {
+                let this_ic = self.push_ic_for_sym(prop_ident.sym());
+                let global_ic = self.ic.len() as u32;
+                let g_name = self.bindings[bind_idx as usize].name().clone();
+                self.ic.push(InlineCache::new(g_name));
+                let label_index = self.next_opcode_location();
+                self.bytecode.emit_jump_if_this_prop_not_loose_eq_global(
+                    Self::DUMMY_ADDRESS,
+                    this_ic.into(),
+                    bind_idx.into(),
+                    global_ic.into(),
+                );
                 return Some(Label { index: label_index });
             }
         }
@@ -1640,6 +1758,16 @@ impl<'ctx> ByteCompiler<'ctx> {
                         && matches!(access.target().flatten(), Expression::This(_))
                     {
                         compiler.emit_get_this_property_by_name(dst, ident.sym());
+                        return;
+                    }
+                    if let PropertyAccessField::Const(ident2) = access.field()
+                        && let Expression::PropertyAccess(PropertyAccess::Simple(inner)) =
+                            access.target().flatten()
+                        && let PropertyAccessField::Const(ident1) = inner.field()
+                        && matches!(inner.target().flatten(), Expression::This(_))
+                        && compiler.interner().resolve_expect(ident2.sym()).utf8() != Some("length")
+                    {
+                        compiler.emit_get_this_property_2(dst, ident1.sym(), ident2.sym());
                         return;
                     }
 
@@ -3162,54 +3290,94 @@ impl<'ctx> ByteCompiler<'ctx> {
             Callable::New(new) => (new.call(), CallKind::New),
         };
 
-        // Fast register-based 1-arg method call for hot collection methods (`push`, `add`,
-        // `get`, `has`) when the argument is a side-effect-free local register or literal.
+        // Direct register-based method calls for 0..=2 side-effect-free arguments
+        // (`this.p.m()`, `this.p.m(a)`, `this.m(...)`, `obj.m(...)`).
         if kind == CallKind::Call
-            && call.args().len() == 1
-            && !matches!(call.args()[0], Expression::Spread(_))
+            && call.args().len() <= 2
             && let Expression::PropertyAccess(PropertyAccess::Simple(simple)) =
                 call.function().flatten()
             && let PropertyAccessField::Const(ident) = simple.field()
-            && self.is_pure_local_or_literal(&call.args()[0])
-            && matches!(
-                self.interner().resolve_expect(ident.sym()).utf8(),
-                Some("push" | "add" | "get" | "has")
-            )
+            && call.args().iter().all(|a| {
+                !matches!(a, Expression::Spread(_))
+                    && (self.is_pure_local_or_literal(a)
+                        || (matches!(a.flatten(), Expression::This(_))
+                            && !self
+                                .code_block_flags
+                                .contains(CodeBlockFlags::IS_DERIVED_CONSTRUCTOR)))
+            })
         {
             let sym = ident.sym();
-            let arg_expr = &call.args()[0];
+            let args = call.args();
             let target_expr = simple.target();
             let mut compiler = self.position_guard(call);
-            match dst {
-                CallResultDest::Register(dst_reg) => {
-                    let dst_op = dst_reg.variable();
-                    compiler.compile_expr_operand(target_expr, |compiler, this_op| {
-                        compiler.compile_expr_operand(arg_expr, |compiler, arg_op| {
-                            compiler.emit_call_method_1(dst_op, this_op, sym, arg_op);
-                        });
-                    });
-                }
-                CallResultDest::Discard => {
-                    let tmp = compiler.register_allocator.alloc();
-                    let dst_op = tmp.variable();
-                    compiler.compile_expr_operand(target_expr, |compiler, this_op| {
-                        compiler.compile_expr_operand(arg_expr, |compiler, arg_op| {
-                            compiler.emit_call_method_1(dst_op, this_op, sym, arg_op);
-                        });
-                    });
-                    compiler.register_allocator.dealloc(tmp);
-                }
+            let (dst_op, stack_tmp) = match dst {
+                CallResultDest::Register(dst_reg) => (dst_reg.variable(), None),
+                CallResultDest::Discard => (RegisterOperand::new(u32::MAX), None),
                 CallResultDest::Stack => {
                     let tmp = compiler.register_allocator.alloc();
-                    let dst_op = tmp.variable();
-                    compiler.compile_expr_operand(target_expr, |compiler, this_op| {
-                        compiler.compile_expr_operand(arg_expr, |compiler, arg_op| {
-                            compiler.emit_call_method_1(dst_op, this_op, sym, arg_op);
-                        });
-                    });
-                    compiler.push_from_register(&tmp);
-                    compiler.register_allocator.dealloc(tmp);
+                    (tmp.variable(), Some(tmp))
                 }
+            };
+
+            if matches!(target_expr.flatten(), Expression::This(_)) {
+                match args.len() {
+                    0 => compiler.emit_call_this_method_0(dst_op, sym),
+                    1 => {
+                        compiler.compile_expr_operand(&args[0], |compiler, a0| {
+                            compiler.emit_call_this_method_1(dst_op, sym, a0);
+                        });
+                    }
+                    _ => {
+                        compiler.compile_expr_operand(&args[0], |compiler, a0| {
+                            compiler.compile_expr_operand(&args[1], |compiler, a1| {
+                                compiler.emit_call_this_method_2(dst_op, sym, a0, a1);
+                            });
+                        });
+                    }
+                }
+            } else if args.len() <= 1
+                && let Expression::PropertyAccess(PropertyAccess::Simple(inner)) =
+                    target_expr.flatten()
+                && let PropertyAccessField::Const(prop_ident) = inner.field()
+                && matches!(inner.target().flatten(), Expression::This(_))
+            {
+                let prop_sym = prop_ident.sym();
+                if args.is_empty() {
+                    compiler.emit_call_this_prop_method_0(dst_op, prop_sym, sym);
+                } else {
+                    compiler.compile_expr_operand(&args[0], |compiler, a0| {
+                        compiler.emit_call_this_prop_method_1(dst_op, prop_sym, sym, a0);
+                    });
+                }
+            } else {
+                match args.len() {
+                    0 => {
+                        compiler.compile_expr_operand(target_expr, |compiler, this_op| {
+                            compiler.emit_call_method_0(dst_op, this_op, sym);
+                        });
+                    }
+                    1 => {
+                        compiler.compile_expr_operand(target_expr, |compiler, this_op| {
+                            compiler.compile_expr_operand(&args[0], |compiler, a0| {
+                                compiler.emit_call_method_1(dst_op, this_op, sym, a0);
+                            });
+                        });
+                    }
+                    _ => {
+                        compiler.compile_expr_operand(target_expr, |compiler, this_op| {
+                            compiler.compile_expr_operand(&args[0], |compiler, a0| {
+                                compiler.compile_expr_operand(&args[1], |compiler, a1| {
+                                    compiler.emit_call_method_2(dst_op, this_op, sym, a0, a1);
+                                });
+                            });
+                        });
+                    }
+                }
+            }
+
+            if let Some(tmp) = stack_tmp {
+                compiler.push_from_register(&tmp);
+                compiler.register_allocator.dealloc(tmp);
             }
             return;
         }
@@ -3604,6 +3772,18 @@ impl<'ctx> ByteCompiler<'ctx> {
                 {
                     LeafFastPath::SubArgs { reversed: true }
                 } else if param_count == 1
+                    && rem.len() >= 19
+                    && rem[0] == Opcode::CallThisPropMethod1 as u8
+                    && rem[17] == Opcode::CheckReturn as u8
+                    && rem[18] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 13) == u32::from(param_regs[0])
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::ThisPropArrayPush(
+                        read_u32_at(entry_pc + 5),
+                        read_u32_at(entry_pc + 9),
+                    )
+                } else if param_count == 1
                     && rem.len() >= 28
                     && rem[0] == Opcode::GetThisPropertyByName as u8
                     && rem[9] == Opcode::CallMethod1 as u8
@@ -3616,6 +3796,16 @@ impl<'ctx> ByteCompiler<'ctx> {
                     LeafFastPath::ThisPropArrayPush(
                         read_u32_at(entry_pc + 5),
                         read_u32_at(entry_pc + 18),
+                    )
+                } else if rem.len() >= 18
+                    && rem[0] == Opcode::CallThisPropMethod0 as u8
+                    && rem[13] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 14)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::ThisPropArrayPop(
+                        read_u32_at(entry_pc + 5),
+                        read_u32_at(entry_pc + 9),
                     )
                 } else if rem.len() >= 33
                     && rem[0] == Opcode::GetThisPropertyByName as u8
@@ -3632,6 +3822,116 @@ impl<'ctx> ByteCompiler<'ctx> {
                         read_u32_at(entry_pc + 5),
                         read_u32_at(entry_pc + 14),
                     )
+                } else if param_count == 1
+                    && rem.len() >= 22
+                    && rem[0] == Opcode::CallThisPropMethod1 as u8
+                    && rem[17] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 18)
+                    && read_u32_at(entry_pc + 13) == u32::from(param_regs[0])
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(method_ic) = u16::try_from(read_u32_at(entry_pc + 9))
+                {
+                    LeafFastPath::ForwardThisPropCall1 { prop_ic, method_ic }
+                } else if rem.len() >= 46
+                    && rem[0] == Opcode::CallThisMethod0 as u8
+                    && rem[9] == Opcode::CallThisMethod0 as u8
+                    && rem[18] == Opcode::GetPropertyByName as u8
+                    && rem[31] == Opcode::SetPropertyByName as u8
+                    && rem[44] == Opcode::CheckReturn as u8
+                    && rem[45] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) != u32::MAX
+                    && read_u32_at(entry_pc + 10) != u32::MAX
+                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 23)
+                    && read_u32_at(entry_pc + 19) == read_u32_at(entry_pc + 32)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 36)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(dst_m_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(src_m_ic) = u16::try_from(read_u32_at(entry_pc + 14))
+                    && let Ok(src_p_ic) = u16::try_from(read_u32_at(entry_pc + 27))
+                    && let Ok(dst_p_ic) = u16::try_from(read_u32_at(entry_pc + 40))
+                {
+                    LeafFastPath::CopyThisMethodPropToThisMethodProp {
+                        dst_m_ic,
+                        src_m_ic,
+                        src_p_ic,
+                        dst_p_ic,
+                    }
+                } else if param_count == 1
+                    && rem.len() >= 24
+                    && rem[0] == Opcode::CallThisMethod0 as u8
+                    && rem[9] == Opcode::SetPropertyByName as u8
+                    && rem[22] == Opcode::CheckReturn as u8
+                    && rem[23] == Opcode::Return as u8
+                    && read_u32_at(entry_pc + 1) != u32::MAX
+                    && read_u32_at(entry_pc + 10) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 14)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(method_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 18))
+                {
+                    LeafFastPath::SetThisMethodPropArg0 { method_ic, prop_ic }
+                } else if param_count == 2
+                    && rem.len() >= 54
+                    && rem[0] == Opcode::CallThisMethod2 as u8
+                    && rem[17] == Opcode::JumpIfFalse as u8
+                    && rem[26] == Opcode::Move as u8
+                    && rem[35] == Opcode::Jump as u8
+                    && rem[40] == Opcode::Move as u8
+                    && rem[49] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) != u32::MAX
+                    && read_u32_at(entry_pc + 9) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 13) == u32::from(param_regs[1])
+                    && read_u32_at(entry_pc + 18) == (entry_pc + 40) as u32
+                    && read_u32_at(entry_pc + 22) == read_u32_at(entry_pc + 1)
+                    && read_u32_at(entry_pc + 31) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 36) == (entry_pc + 49) as u32
+                    && read_u32_at(entry_pc + 45) == u32::from(param_regs[1])
+                    && read_u32_at(entry_pc + 27) == read_u32_at(entry_pc + 41)
+                    && read_u32_at(entry_pc + 27) == read_u32_at(entry_pc + 50)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(method_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                {
+                    LeafFastPath::SelectArgByThisMethod2 { method_ic }
+                } else if rem.len() >= 27
+                    && rem[0] == Opcode::CallThisPropMethod0 as u8
+                    && rem[13] == Opcode::GetThisPropertyByName as u8
+                    && rem[22] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == u32::MAX
+                    && read_u32_at(entry_pc + 14) == read_u32_at(entry_pc + 23)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(method_ic) = u16::try_from(read_u32_at(entry_pc + 9))
+                    && let Ok(ret_prop_ic) = u16::try_from(read_u32_at(entry_pc + 18))
+                {
+                    LeafFastPath::CallThisProp0ReturnThisProp {
+                        prop_ic,
+                        method_ic,
+                        ret_prop_ic,
+                    }
+                } else if rem.len() >= 37
+                    && rem[0] == Opcode::UpdateThisPropI8 as u8
+                    && rem[5] == 1
+                    && rem[6] == Opcode::CallThisPropMethod0 as u8
+                    && rem[19] == Opcode::GetThisProperty2 as u8
+                    && rem[32] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 7) == u32::MAX
+                    && read_u32_at(entry_pc + 20) == read_u32_at(entry_pc + 33)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(inc_ic) = u16::try_from(read_u32_at(entry_pc + 1))
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 11))
+                    && let Ok(method_ic) = u16::try_from(read_u32_at(entry_pc + 15))
+                    && let Ok(ret_ic1) = u16::try_from(read_u32_at(entry_pc + 24))
+                    && let Ok(ret_ic2) = u16::try_from(read_u32_at(entry_pc + 28))
+                {
+                    LeafFastPath::IncThisPropCallThisProp0ReturnThisProp2 {
+                        inc_get_ic: inc_ic,
+                        inc_set_ic: inc_ic,
+                        prop_ic,
+                        method_ic,
+                        ret_ic1,
+                        ret_ic2,
+                    }
                 } else if rem.len() >= 41
                     && rem[0] == Opcode::GetThisPropertyByName as u8
                     && rem[9] == Opcode::Inc as u8
@@ -3722,22 +4022,72 @@ impl<'ctx> ByteCompiler<'ctx> {
                         eq_bind,
                         eq_ic,
                     }
-                } else if rem.len() >= 57
+                } else if param_count == 1
+                    && rem.len() >= 38
+                    && rem[0] == Opcode::GetThisPropertyByName as u8
+                    && rem[9] == Opcode::PushMethodByName as u8
+                    && rem[18] == Opcode::PushFromRegister as u8
+                    && rem[23] == Opcode::Call as u8
+                    && read_u32_at(entry_pc + 24) == 1
+                    && rem[28] == Opcode::PopIntoRegister as u8
+                    && rem[33] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 10)
+                    && read_u32_at(entry_pc + 19) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 29) == read_u32_at(entry_pc + 34)
+                    && self.this_mode != ThisMode::Lexical
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && let Ok(method_ic) = u16::try_from(read_u32_at(entry_pc + 14))
+                {
+                    LeafFastPath::ForwardThisPropCall1 { prop_ic, method_ic }
+                } else if param_count == 2
+                    && rem.len() >= 44
+                    && rem[0] == Opcode::GetPropertyByName as u8
+                    && rem[13] == Opcode::GetPropertyByName as u8
+                    && matches!(
+                        rem[26],
+                        op if op == Opcode::LessThan as u8
+                            || op == Opcode::GreaterThan as u8
+                            || op == Opcode::LessThanOrEq as u8
+                            || op == Opcode::GreaterThanOrEq as u8
+                    )
+                    && rem[39] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 5) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 18) == u32::from(param_regs[1])
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 31)
+                    && read_u32_at(entry_pc + 14) == read_u32_at(entry_pc + 35)
+                    && read_u32_at(entry_pc + 27) == read_u32_at(entry_pc + 40)
+                    && let Ok(prop_ic0) = u16::try_from(read_u32_at(entry_pc + 9))
+                    && let Ok(prop_ic1) = u16::try_from(read_u32_at(entry_pc + 22))
+                {
+                    let op = if rem[26] == Opcode::LessThan as u8 {
+                        0
+                    } else if rem[26] == Opcode::GreaterThan as u8 {
+                        1
+                    } else if rem[26] == Opcode::LessThanOrEq as u8 {
+                        2
+                    } else {
+                        3
+                    };
+                    LeafFastPath::CompareArgsProp {
+                        prop_ic0,
+                        prop_ic1,
+                        op,
+                    }
+                } else if rem.len() >= 53
                     && rem[0] == Opcode::GetThisPropertyByName as u8
                     && rem[9] == Opcode::GetNameGlobal as u8
                     && rem[22] == Opcode::GetPropertyByName as u8
-                    && rem[39] == Opcode::NotEq as u8
-                    && rem[52] == Opcode::ReturnValue as u8
+                    && rem[35] == Opcode::NotEq as u8
+                    && rem[48] == Opcode::ReturnValue as u8
                     && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 27)
-                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 31)
-                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 44)
-                    && read_u32_at(entry_pc + 23) == read_u32_at(entry_pc + 48)
-                    && read_u32_at(entry_pc + 40) == read_u32_at(entry_pc + 53)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 40)
+                    && read_u32_at(entry_pc + 23) == read_u32_at(entry_pc + 44)
+                    && read_u32_at(entry_pc + 36) == read_u32_at(entry_pc + 49)
                     && self.this_mode != ThisMode::Lexical
                     && let Ok(this_ic) = u16::try_from(read_u32_at(entry_pc + 5))
                     && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 14))
                     && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 18))
-                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 35))
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 31))
                 {
                     LeafFastPath::ThisPropNotEqGlobalProp {
                         this_ic,
@@ -3745,20 +4095,19 @@ impl<'ctx> ByteCompiler<'ctx> {
                         global_ic,
                         prop_ic,
                     }
-                } else if rem.len() >= 41
+                } else if rem.len() >= 37
                     && rem[0] == Opcode::GetNameGlobal as u8
                     && rem[13] == Opcode::GetPropertyByName as u8
-                    && rem[30] == Opcode::SetThisPropertyByName as u8
-                    && rem[39] == Opcode::CheckReturn as u8
-                    && rem[40] == Opcode::Return as u8
+                    && rem[26] == Opcode::SetThisPropertyByName as u8
+                    && rem[35] == Opcode::CheckReturn as u8
+                    && rem[36] == Opcode::Return as u8
                     && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 18)
-                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 22)
-                    && read_u32_at(entry_pc + 14) == read_u32_at(entry_pc + 31)
+                    && read_u32_at(entry_pc + 14) == read_u32_at(entry_pc + 27)
                     && self.this_mode != ThisMode::Lexical
                     && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 5))
                     && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 9))
-                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 26))
-                    && let Ok(set_ic) = u16::try_from(read_u32_at(entry_pc + 35))
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 22))
+                    && let Ok(set_ic) = u16::try_from(read_u32_at(entry_pc + 31))
                 {
                     LeafFastPath::SetThisPropGlobalProp {
                         bind_idx,
@@ -3766,30 +4115,29 @@ impl<'ctx> ByteCompiler<'ctx> {
                         prop_ic,
                         set_ic,
                     }
-                } else if rem.len() >= 80
+                } else if rem.len() >= 76
                     && rem[0] == Opcode::GetThisPropertyByName as u8
                     && rem[9] == Opcode::GetNameGlobal as u8
                     && rem[22] == Opcode::GetPropertyByName as u8
-                    && rem[39] == Opcode::JumpIfNotLooseEq as u8
-                    && rem[52] == Opcode::GetThisPropertyByName as u8
-                    && rem[61] == Opcode::Jump as u8
-                    && rem[66] == Opcode::GetThisPropertyByName as u8
-                    && rem[75] == Opcode::ReturnValue as u8
+                    && rem[35] == Opcode::JumpIfNotLooseEq as u8
+                    && rem[48] == Opcode::GetThisPropertyByName as u8
+                    && rem[57] == Opcode::Jump as u8
+                    && rem[62] == Opcode::GetThisPropertyByName as u8
+                    && rem[71] == Opcode::ReturnValue as u8
                     && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 27)
-                    && read_u32_at(entry_pc + 10) == read_u32_at(entry_pc + 31)
-                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 44)
-                    && read_u32_at(entry_pc + 23) == read_u32_at(entry_pc + 48)
-                    && read_u32_at(entry_pc + 40) == (entry_pc + 66) as u32
-                    && read_u32_at(entry_pc + 62) == (entry_pc + 75) as u32
-                    && read_u32_at(entry_pc + 53) == read_u32_at(entry_pc + 67)
-                    && read_u32_at(entry_pc + 53) == read_u32_at(entry_pc + 76)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 40)
+                    && read_u32_at(entry_pc + 23) == read_u32_at(entry_pc + 44)
+                    && read_u32_at(entry_pc + 36) == (entry_pc + 62) as u32
+                    && read_u32_at(entry_pc + 58) == (entry_pc + 71) as u32
+                    && read_u32_at(entry_pc + 49) == read_u32_at(entry_pc + 63)
+                    && read_u32_at(entry_pc + 49) == read_u32_at(entry_pc + 72)
                     && self.this_mode != ThisMode::Lexical
                     && let Ok(this_ic) = u16::try_from(read_u32_at(entry_pc + 5))
                     && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 14))
                     && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 18))
-                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 35))
-                    && let Ok(true_ic) = u16::try_from(read_u32_at(entry_pc + 57))
-                    && let Ok(false_ic) = u16::try_from(read_u32_at(entry_pc + 71))
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 31))
+                    && let Ok(true_ic) = u16::try_from(read_u32_at(entry_pc + 53))
+                    && let Ok(false_ic) = u16::try_from(read_u32_at(entry_pc + 67))
                 {
                     LeafFastPath::TernaryThisPropEqGlobalProp {
                         this_ic,

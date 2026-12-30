@@ -142,12 +142,12 @@ impl std::ops::Deref for JsObjectBorrow<'_> {
 }
 
 /// Non-owning copy of a `JsValue`'s raw NaN-boxed bits for epoch-guarded prototype inline caches.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(not(feature = "jsvalue-enum"))]
 pub(crate) struct RawJsValueBits(inner::RawNanBoxedBits);
 
 /// Stub for `jsvalue-enum` builds where raw-bit prototype caching is disabled.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(feature = "jsvalue-enum")]
 pub(crate) struct RawJsValueBits;
 

@@ -250,6 +250,36 @@ impl<T: ?Sized> GcRefCell<T> {
         // SAFETY: `self.borrow` is `UNUSED` and caller guarantees `f` does not re-borrow `self`.
         f(unsafe { &mut *self.cell.get() })
     }
+
+    /// Returns an immutable reference to the inner value without mutating the borrow counter.
+    ///
+    /// # Safety
+    /// Caller must not mutably borrow or re-entrantly mutate this `GcRefCell` while the
+    /// returned reference is live.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub unsafe fn as_ref_unchecked(&self) -> &T {
+        if self.borrow.get().0 == WRITING {
+            panic_borrow_error(BorrowError);
+        }
+        // SAFETY: `self.borrow` is not `WRITING` and caller guarantees no concurrent mutation.
+        unsafe { &*self.cell.get() }
+    }
+
+    /// Returns a mutable reference to the inner value without mutating the borrow counter.
+    ///
+    /// # Safety
+    /// Caller must not re-entrantly borrow (immutably or mutably) this `GcRefCell` while the
+    /// returned reference is live.
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::mut_from_ref)]
+    pub unsafe fn as_mut_unchecked(&self) -> &mut T {
+        if self.borrow.get().0 != UNUSED {
+            panic_borrow_mut_error(BorrowMutError);
+        }
+        // SAFETY: `self.borrow` is `UNUSED` and caller guarantees exclusive access.
+        unsafe { &mut *self.cell.get() }
+    }
 }
 
 /// An error returned by [`GcCell::try_borrow`](struct.GcCell.html#method.try_borrow).

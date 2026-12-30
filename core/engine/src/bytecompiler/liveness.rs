@@ -438,10 +438,105 @@ pub(crate) fn rewrite_last_use_moves(
                 push_uses!(prototype, class);
                 finish_uses_and_defs!(dst);
             }
+            Instruction::CallMethod0 { dst, object, .. } => {
+                push_uses!(object);
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+            }
             Instruction::CallMethod1 {
                 dst, object, arg, ..
             } => {
+                let obj_u = u32::from(object);
+                let arg_u = u32::from(arg);
                 push_uses!(object, arg);
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+                if arg_u != obj_u && !is_protected_register(arg_u, flags) {
+                    candidate = Some(Candidate {
+                        pc: pc_u32,
+                        src_reg: arg_u,
+                        take_opcode: Opcode::CallMethod1Take,
+                        can_throw: true,
+                    });
+                    has_candidate = true;
+                }
+            }
+            Instruction::CallMethod1Take {
+                dst, object, arg, ..
+            } => {
+                push_uses!(object, arg);
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+            }
+            Instruction::CallMethod2 {
+                dst,
+                object,
+                arg0,
+                arg1,
+                ..
+            } => {
+                push_uses!(object, arg0, arg1);
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+            }
+            Instruction::CallThisMethod0 { dst, .. }
+            | Instruction::CallThisPropMethod0 { dst, .. } => {
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+            }
+            Instruction::CallThisMethod1 { dst, arg0, .. } => {
+                let arg_u = u32::from(arg0);
+                push_uses!(arg0);
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+                if !is_protected_register(arg_u, flags) {
+                    candidate = Some(Candidate {
+                        pc: pc_u32,
+                        src_reg: arg_u,
+                        take_opcode: Opcode::CallThisMethod1Take,
+                        can_throw: true,
+                    });
+                    has_candidate = true;
+                }
+            }
+            Instruction::CallThisPropMethod1 { dst, arg0, .. } => {
+                let arg_u = u32::from(arg0);
+                push_uses!(arg0);
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+                if !is_protected_register(arg_u, flags) {
+                    candidate = Some(Candidate {
+                        pc: pc_u32,
+                        src_reg: arg_u,
+                        take_opcode: Opcode::CallThisPropMethod1Take,
+                        can_throw: true,
+                    });
+                    has_candidate = true;
+                }
+            }
+            Instruction::CallThisMethod1Take { dst, arg0, .. }
+            | Instruction::CallThisPropMethod1Take { dst, arg0, .. } => {
+                push_uses!(arg0);
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+            }
+            Instruction::CallThisMethod2 {
+                dst, arg0, arg1, ..
+            } => {
+                push_uses!(arg0, arg1);
+                if u32::from(dst) != u32::MAX {
+                    finish_uses_and_defs!(dst);
+                }
+            }
+            Instruction::GetThisProperty2 { dst, .. } => {
                 finish_uses_and_defs!(dst);
             }
             Instruction::ConcatToString { dst, values } => {
@@ -648,6 +743,11 @@ pub(crate) fn rewrite_last_use_moves(
                 push_uses!(value);
                 targets.push(address.as_u32());
             }
+            Instruction::JumpIfThisPropLooseNull { address, .. }
+            | Instruction::JumpIfThisPropNotLooseNull { address, .. }
+            | Instruction::JumpIfThisPropNotLooseEqGlobal { address, .. } => {
+                targets.push(address.as_u32());
+            }
             Instruction::JumpIfNotLessThan { address, lhs, rhs }
             | Instruction::JumpIfNotLessThanOrEqual { address, lhs, rhs }
             | Instruction::JumpIfNotGreaterThan { address, lhs, rhs }
@@ -769,24 +869,10 @@ pub(crate) fn rewrite_last_use_moves(
             | Instruction::CreatePromiseCapability
             | Instruction::PopPrivateEnvironment
             | Instruction::PushGlobalFunc { .. }
-            | Instruction::PushThisMethodByName { .. } => {}
+            | Instruction::PushThisMethodByName { .. }
+            | Instruction::UpdateThisPropI8 { .. } => {}
 
-            Instruction::Reserved22
-            | Instruction::Reserved23
-            | Instruction::Reserved24
-            | Instruction::Reserved25
-            | Instruction::Reserved26
-            | Instruction::Reserved27
-            | Instruction::Reserved28
-            | Instruction::Reserved29
-            | Instruction::Reserved30
-            | Instruction::Reserved31
-            | Instruction::Reserved32
-            | Instruction::Reserved33
-            | Instruction::Reserved34
-            | Instruction::Reserved35
-            | Instruction::Reserved36
-            | Instruction::Reserved42 => unreachable!("Reserved opcodes are unreachable"),
+            Instruction::Reserved42 => unreachable!("Reserved opcodes are unreachable"),
         }
 
         let use_len = if def_len > 0 {

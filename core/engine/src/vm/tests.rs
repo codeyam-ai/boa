@@ -674,3 +674,276 @@ fn holey_dense_i32_and_get_by_val_imm_edge_cases() {
         TestAction::assert_eq("arr[12] === undefined", true),
     ]);
 }
+
+#[test]
+fn cheaper_js_calls_edge_cases() {
+    run_test_actions([
+        // 1. Sloppy vs strict `arguments` aliasing across direct method calls (0/1/2 args).
+        TestAction::run(indoc! {r#"
+            function ArgBox() {}
+            ArgBox.prototype.sloppyMutArg = function (a, b) {
+                arguments[0] = 99;
+                b = 77;
+                return a + arguments[1];
+            };
+            ArgBox.prototype.strictMutArg = function (a, b) {
+                "use strict";
+                arguments[0] = 99;
+                b = 77;
+                return a + arguments[1];
+            };
+            ArgBox.prototype.callSelf = function (x, y) {
+                return this.sloppyMutArg(x, y) * 1000 + this.strictMutArg(x, y);
+            };
+            var ab = new ArgBox();
+        "#}),
+        TestAction::assert_eq("ab.sloppyMutArg(1, 2)", JsValue::new(99 + 77)),
+        TestAction::assert_eq("ab.strictMutArg(1, 2)", JsValue::new(1 + 2)),
+        TestAction::assert_eq(
+            "ab.callSelf(1, 2)",
+            JsValue::new((99 + 77) * 1000 + (1 + 2)),
+        ),
+        // 2. `this` binding: sloppy global boxing, strict primitive `this`, lexical arrow on prototype,
+        // `obj.m(obj)` with *Take safety, recursion, prototype mutation invalidating `fast_cb`/`func_bits`,
+        // and `GetFunctionObject` (named function expression) materialization.
+        TestAction::run(indoc! {r#"
+            var globalThisTag = 12345;
+            function sloppyFree() { return this.globalThisTag; }
+            function strictFree() { "use strict"; return typeof this; }
+            Number.prototype.strictSelf = function () { "use strict"; return typeof this; };
+            Number.prototype.sloppySelf = function () { return typeof this; };
+
+            var lexicalOwner = { tag: "outer" };
+            var makeProtoArrow = function () { return () => this.tag; };
+            function ArrowHost() { this.tag = "inner"; }
+            ArrowHost.prototype.getTag = makeProtoArrow.call(lexicalOwner);
+            var ah = new ArrowHost();
+
+            function SelfTake(v) { this.v = v; }
+            SelfTake.prototype.takeSelf = function (other) { return this.v + other.v; };
+            SelfTake.prototype.fact = function (n) { return n <= 1 ? 1 : n * this.fact(n - 1); };
+            SelfTake.prototype.named = function mySelf(x) {
+                return x === 0 ? typeof mySelf : mySelf.call(this, 0);
+            };
+            function callTakeSelf() {
+                var s = new SelfTake(21);
+                return s.takeSelf(s);
+            }
+            var st = new SelfTake(7);
+        "#}),
+        TestAction::assert_eq("sloppyFree()", JsValue::new(12345)),
+        TestAction::assert_eq("strictFree()", js_str!("undefined")),
+        TestAction::assert_eq("(42).strictSelf()", js_str!("number")),
+        TestAction::assert_eq("(42).sloppySelf()", js_str!("object")),
+        TestAction::assert_eq("ah.getTag()", js_str!("outer")),
+        TestAction::assert_eq("callTakeSelf()", JsValue::new(42)),
+        TestAction::assert_eq("st.fact(6)", JsValue::new(720)),
+        TestAction::assert_eq("st.named(1)", js_str!("function")),
+        // Prototype mutation invalidates cached fast_cb / func_bits
+        TestAction::run(indoc! {r#"
+            function callNamed(o) { return o.named(1); }
+            callNamed(st);
+            callNamed(st);
+            SelfTake.prototype.named = function () { return "mutated"; };
+        "#}),
+        TestAction::assert_eq("callNamed(st)", js_str!("mutated")),
+        // 3. Default and rest parameters across 0/1/2-arg direct method calls.
+        TestAction::run(indoc! {r#"
+            function ParamBox(base) { this.base = base; }
+            ParamBox.prototype.def0 = function (a = 10, b = a + 5) { return this.base + a + b; };
+            ParamBox.prototype.rest = function (first, ...more) {
+                var s = this.base + (first || 0);
+                for (var i = 0; i < more.length; i++) s += more[i];
+                return s;
+            };
+            var pb = new ParamBox(100);
+        "#}),
+        TestAction::assert_eq("pb.def0()", JsValue::new(125)),
+        TestAction::assert_eq("pb.def0(3)", JsValue::new(111)),
+        TestAction::assert_eq("pb.def0(3, 4)", JsValue::new(107)),
+        TestAction::assert_eq("pb.rest(1, 2)", JsValue::new(103)),
+        TestAction::assert_eq("pb.rest(5)", JsValue::new(105)),
+        // 4. Direct `eval` inside callee and `eval` introducing lexical/var bindings.
+        TestAction::run(indoc! {r#"
+            var EVAL_CONST = 5;
+            function EvalBox(v) { this.v = v; }
+            EvalBox.prototype.withEval = function (x) {
+                var local = x + 1;
+                return eval("local + this.v");
+            };
+            EvalBox.prototype.checkConst = function () {
+                if (this.v == EVAL_CONST) return "hit";
+                return "miss";
+            };
+            var eb = new EvalBox(5);
+        "#}),
+        TestAction::assert_eq("eb.withEval(10)", JsValue::new(16)),
+        TestAction::assert_eq("eb.checkConst()", js_str!("hit")),
+        TestAction::assert_eq("eb.checkConst()", js_str!("hit")),
+        TestAction::run("EVAL_CONST = 99;"),
+        TestAction::assert_eq("eb.checkConst()", js_str!("miss")),
+        // 5. Stack traces & Error.stack preserve ALL frames across tail-return chains + try/finally.
+        TestAction::run(indoc! {r#"
+            function ChainNode(next) { this.next = next; }
+            ChainNode.prototype.step5 = function () { throw new Error("boom"); };
+            ChainNode.prototype.step4 = function () { return this.next.step5(); };
+            ChainNode.prototype.step3 = function () { return this.next.step4(); };
+            ChainNode.prototype.step2 = function () { return this.next.step3(); };
+            ChainNode.prototype.step1 = function () { return this.next.step2(); };
+            var n5 = new ChainNode(null);
+            var n4 = new ChainNode(n5);
+            var n3 = new ChainNode(n4);
+            var n2 = new ChainNode(n3);
+            var n1 = new ChainNode(n2);
+            var stackStr = "";
+            try {
+                n1.step1();
+            } catch (e) {
+                stackStr = String(e.stack);
+            }
+            var finallyRan = 0;
+            ChainNode.prototype.okLeaf = function (v) { return v + 1; };
+            ChainNode.prototype.withFinally = function (v) {
+                try {
+                    return this.next.okLeaf(v);
+                } finally {
+                    finallyRan++;
+                }
+            };
+            function PrimCtor(x) { this.x = x; return 42; }
+            function ObjCtor(x) { this.x = x; return { y: x * 2 }; }
+        "#}),
+        TestAction::assert_eq("stackStr.includes('step5')", true),
+        TestAction::assert_eq("stackStr.includes('step4')", true),
+        TestAction::assert_eq("stackStr.includes('step3')", true),
+        TestAction::assert_eq("stackStr.includes('step2')", true),
+        TestAction::assert_eq("stackStr.includes('step1')", true),
+        TestAction::assert_eq("n4.withFinally(41)", JsValue::new(42)),
+        TestAction::assert_eq("finallyRan", JsValue::new(1)),
+        TestAction::assert_eq("(new PrimCtor(9)).x", JsValue::new(9)),
+        TestAction::assert_eq("(new ObjCtor(9)).y", JsValue::new(18)),
+        // 6. New opcodes & leaf fast paths edge cases:
+        //    GetThisProperty2, JumpIfThisProp{Not,}LooseNull, JumpIfThisPropNotLooseEqGlobal,
+        //    UpdateThisPropI8, Call*Take + exception handler, CopyThisMethodPropToThisMethodProp,
+        //    SetThisMethodPropArg0, SelectArgByThisMethod2, CallThisProp0ReturnThisProp,
+        //    IncThisPropCallThisProp0ReturnThisProp2, PushMethodByName eval order.
+        TestAction::run(indoc! {r#"
+            var CMP_G = 1;
+            var MASK_A = 4;
+            var MASK_B = 2;
+            var Dir = { FWD: 1, REV: -1 };
+            function EdgeHost() {
+                this.n = 0;
+                this.flag = 0;
+                this.cur = null;
+                this.v1 = { val: 10, link: { val: 20 } };
+                this.v2 = { val: 30, link: null };
+                this.dir = Dir.FWD;
+            }
+            EdgeHost.prototype.get2 = function () { return this.v1.val; };
+            EdgeHost.prototype.isNullCur = function () { return this.cur == null ? 1 : 0; };
+            EdgeHost.prototype.isNotNullCur = function () { return this.cur != null ? 1 : 0; };
+            EdgeHost.prototype.eqGlobal = function () { return this.n == CMP_G ? "eq" : "ne"; };
+            EdgeHost.prototype.incN = function () { this.n++; };
+            EdgeHost.prototype.decN = function () { this.n--; };
+            EdgeHost.prototype.mark = function () { this.flag = this.flag | MASK_A; };
+            EdgeHost.prototype.suspend = function () { this.cur.mark(); return this.cur; };
+            EdgeHost.prototype.hold = function () { this.n++; this.cur.mark(); return this.cur.v1; };
+            EdgeHost.prototype.input = function () { return (this.dir == Dir.FWD) ? this.v1 : this.v2; };
+            EdgeHost.prototype.output = function () { return (this.dir == Dir.FWD) ? this.v2 : this.v1; };
+            EdgeHost.prototype.copyVal = function () { this.output().val = this.input().val; };
+            EdgeHost.prototype.setIn = function (x) { this.input().val = x; };
+
+            var eh = new EdgeHost();
+            var ehChild = new EdgeHost();
+            eh.cur = ehChild;
+            // Warm up all fast paths
+            for (var i = 0; i < 3; i++) {
+                eh.get2();
+                eh.isNullCur();
+                eh.isNotNullCur();
+                eh.eqGlobal();
+                eh.incN();
+                eh.decN();
+                eh.copyVal();
+                eh.setIn(10);
+                eh.suspend();
+                eh.hold();
+            }
+            // Test i32::MAX overflow on UpdateThisPropI8 and IncThisPropCallThisProp0ReturnThisProp2
+            eh.n = 2147483647;
+            eh.incN();
+            var afterMaxInc = eh.n;
+            eh.n = 2147483647;
+            var holdRet = eh.hold();
+            var afterHoldMax = eh.n;
+            // Test BigInt on UpdateThisPropI8
+            eh.n = 1n;
+            eh.incN();
+            var afterBigInc = eh.n === 2n;
+            // Test loose equality coercion (`1 == "1"`, `0 == false`, `null == undefined`)
+            eh.n = "1";
+            var looseStr = eh.eqGlobal();
+            eh.cur = 0;
+            var zeroNotNull = eh.isNotNullCur();
+            eh.cur = undefined;
+            var undefIsNull = eh.isNullCur();
+            // Test GetThisProperty2 with getter + null throw
+            var getterCalls = 0;
+            var ehGetter = new EdgeHost();
+            Object.defineProperty(ehGetter, "v1", {
+                get: function () { getterCalls++; return { val: 555 }; }
+            });
+            var getterVal = ehGetter.get2();
+            // Test SelectArgByThisMethod2
+            var S = {};
+            S.weaker = function (a, b) { return a.w > b.w; };
+            S.pick = function (a, b) { return this.weaker(a, b) ? a : b; };
+            var sa = { w: 2 }, sb = { w: 5 };
+            for (var j = 0; j < 3; j++) S.pick(sa, sb);
+            var picked = S.pick(sa, sb) === sb;
+            S.weaker = function (a, b) { return a.w < b.w; };
+            var pickedMut = S.pick(sa, sb) === sa;
+            // Test Call*Take + exception handler reading arg0 in catch
+            function takeThrowTest() {
+                var arg = { k: 88 };
+                var bad = { m: function () { throw new Error("fail"); } };
+                try {
+                    bad.m(arg);
+                } catch (e) {
+                    return arg.k;
+                }
+                return -1;
+            }
+            // Test PushMethodByName eval order: null receiver throws before arg getter runs
+            var evalOrderSideEffect = 0;
+            var evalHost = {};
+            Object.defineProperty(evalHost, "prop", {
+                get: function () { evalOrderSideEffect++; return 1; }
+            });
+            evalHost.run = function (t) {
+                return t.foo(this.prop);
+            };
+            var evalOrderThrew = false;
+            try {
+                evalHost.run(null);
+            } catch (e) {
+                evalOrderThrew = e instanceof TypeError;
+            }
+        "#}),
+        TestAction::assert_eq("afterMaxInc", JsValue::new(2_147_483_648.0_f64)),
+        TestAction::assert_eq("afterHoldMax", JsValue::new(2_147_483_648.0_f64)),
+        TestAction::assert_eq("holdRet.val", JsValue::new(10)),
+        TestAction::assert_eq("afterBigInc", true),
+        TestAction::assert_eq("looseStr", js_str!("eq")),
+        TestAction::assert_eq("zeroNotNull", JsValue::new(1)),
+        TestAction::assert_eq("undefIsNull", JsValue::new(1)),
+        TestAction::assert_eq("getterVal", JsValue::new(555)),
+        TestAction::assert_eq("getterCalls", JsValue::new(1)),
+        TestAction::assert_eq("picked", true),
+        TestAction::assert_eq("pickedMut", true),
+        TestAction::assert_eq("takeThrowTest()", JsValue::new(88)),
+        TestAction::assert_eq("evalOrderThrew", true),
+        TestAction::assert_eq("evalOrderSideEffect", JsValue::new(0)),
+    ]);
+}

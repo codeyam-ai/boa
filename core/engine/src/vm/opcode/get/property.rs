@@ -419,6 +419,28 @@ impl GetThisPropertyByName {
     }
 }
 
+/// `GetThisProperty2` implements `dst = this.<prop_ic1>.<prop_ic2>`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GetThisProperty2;
+
+impl GetThisProperty2 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, prop_ic1, prop_ic2): (RegisterOperand, IndexOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this = crate::vm::opcode::This::resolve_value(context)?;
+        let mid = get_by_name_value::<false>(&this, &this, prop_ic1, context)?;
+        get_by_name::<false>((dst, &mid, &mid, prop_ic2), context)
+    }
+}
+
+impl Operation for GetThisProperty2 {
+    const NAME: &'static str = "GetThisProperty2";
+    const INSTRUCTION: &'static str = "INST - GetThisProperty2";
+    const COST: u8 = 4;
+}
+
 impl Operation for GetThisPropertyByName {
     const NAME: &'static str = "GetThisPropertyByName";
     const INSTRUCTION: &'static str = "INST - GetThisPropertyByName";

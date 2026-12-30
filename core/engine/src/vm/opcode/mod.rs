@@ -2296,36 +2296,99 @@ generate_opcodes! {
         offset: i32,
         is_sub: u8
     },
-    /// Reserved [`Opcode`].
-    Reserved22 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved23 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved24 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved25 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved26 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved27 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved28 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved29 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved30 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved31 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved32 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved33 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved34 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved35 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved36 => Reserved,
+    /// Register-based 0-argument method call `dst = object.<ic>()` (`dst == u32::MAX` discards).
+    CallMethod0 {
+        dst: RegisterOperand,
+        object: RegisterOperand,
+        ic_index: IndexOperand
+    },
+    /// Register-based 2-argument method call `dst = object.<ic>(arg0, arg1)` (`dst == u32::MAX` discards).
+    CallMethod2 {
+        dst: RegisterOperand,
+        object: RegisterOperand,
+        ic_index: IndexOperand,
+        arg0: RegisterOperand,
+        arg1: RegisterOperand
+    },
+    /// Register-based 0-argument `this` method call `dst = this.<ic>()` (`dst == u32::MAX` discards).
+    CallThisMethod0 {
+        dst: RegisterOperand,
+        ic_index: IndexOperand
+    },
+    /// Register-based 1-argument `this` method call `dst = this.<ic>(arg0)` (`dst == u32::MAX` discards).
+    CallThisMethod1 {
+        dst: RegisterOperand,
+        ic_index: IndexOperand,
+        arg0: RegisterOperand
+    },
+    /// Register-based 2-argument `this` method call `dst = this.<ic>(arg0, arg1)` (`dst == u32::MAX` discards).
+    CallThisMethod2 {
+        dst: RegisterOperand,
+        ic_index: IndexOperand,
+        arg0: RegisterOperand,
+        arg1: RegisterOperand
+    },
+    /// Register-based 0-argument chained method call `dst = this.<prop_ic>.<method_ic>()` (`dst == u32::MAX` discards).
+    CallThisPropMethod0 {
+        dst: RegisterOperand,
+        prop_ic: IndexOperand,
+        method_ic: IndexOperand
+    },
+    /// Register-based 1-argument chained method call `dst = this.<prop_ic>.<method_ic>(arg0)` (`dst == u32::MAX` discards).
+    CallThisPropMethod1 {
+        dst: RegisterOperand,
+        prop_ic: IndexOperand,
+        method_ic: IndexOperand,
+        arg0: RegisterOperand
+    },
+    /// Two-hop property read `dst = this.<prop_ic1>.<prop_ic2>`.
+    GetThisProperty2 {
+        dst: RegisterOperand,
+        prop_ic1: IndexOperand,
+        prop_ic2: IndexOperand
+    },
+    /// Jump to `address` if `this.<ic_index> == null`.
+    JumpIfThisPropLooseNull {
+        address: Address,
+        ic_index: IndexOperand
+    },
+    /// Jump to `address` if `this.<ic_index> != null`.
+    JumpIfThisPropNotLooseNull {
+        address: Address,
+        ic_index: IndexOperand
+    },
+    /// Same as `CallThisPropMethod1`, moving `arg0` on last use (replaces with `undefined`).
+    CallThisPropMethod1Take {
+        dst: RegisterOperand,
+        prop_ic: IndexOperand,
+        method_ic: IndexOperand,
+        arg0: RegisterOperand
+    },
+    /// Same as `CallMethod1`, moving `arg` on last use (replaces with `undefined`).
+    CallMethod1Take {
+        dst: RegisterOperand,
+        object: RegisterOperand,
+        ic_index: IndexOperand,
+        arg: RegisterOperand
+    },
+    /// Same as `CallThisMethod1`, moving `arg0` on last use (replaces with `undefined`).
+    CallThisMethod1Take {
+        dst: RegisterOperand,
+        ic_index: IndexOperand,
+        arg0: RegisterOperand
+    },
+    /// Statement-position update `this.<ic_index> += delta` (`++` / `--`).
+    UpdateThisPropI8 {
+        ic_index: IndexOperand,
+        delta: i8
+    },
+    /// Jump to `address` if `!(this.<this_ic> == GLOBAL)`.
+    JumpIfThisPropNotLooseEqGlobal {
+        address: Address,
+        this_ic: IndexOperand,
+        bind_index: IndexOperand,
+        global_ic: IndexOperand
+    },
     /// Push `undefined` (`this`) and look up a global binding, pushing its value onto the stack
     /// for a function call.
     PushGlobalFunc {

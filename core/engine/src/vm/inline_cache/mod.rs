@@ -801,6 +801,18 @@ pub(crate) struct InlineCache {
     #[unsafe_ignore_trace]
     fast_epoch: Cell<u64>,
 
+    /// Compact 4-way shape address array kept in the same cache line as `fast_epoch` and
+    /// `fast_own_slots`, so monomorphic/polymorphic probes avoid copying 32-byte `FastSlot`s.
+    #[unsafe_ignore_trace]
+    fast_shapes: [Cell<usize>; 4],
+
+    /// Encoded own data-property slot indices parallel to [`Self::fast_shapes`]:
+    /// - `0`: empty, prototype property, or accessor property (fall back to `fast[i]`).
+    /// - `slot_index + 1`: own non-writable data property at `slot_index`.
+    /// - `(slot_index + 1) | 0x8000_0000`: own writable data property at `slot_index`.
+    #[unsafe_ignore_trace]
+    fast_own_slots: [Cell<u32>; 4],
+
     /// Realm address shared by non-null `FastSlot::fast_cb` entries (`0` = unset).
     #[unsafe_ignore_trace]
     fast_realm: Cell<usize>,
@@ -860,6 +872,8 @@ impl InlineCache {
         let name_hash = hash_js_string(&name);
         Self {
             fast_epoch: Cell::new(u64::MAX),
+            fast_shapes: [Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)],
+            fast_own_slots: [Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)],
             fast_realm: Cell::new(0),
             fast: [
                 Cell::new(FastSlot::EMPTY),
@@ -903,6 +917,14 @@ impl InlineCache {
     #[inline]
     fn invalidate_fast(&self) {
         self.fast_epoch.set(u64::MAX);
+        self.fast_shapes[0].set(0);
+        self.fast_shapes[1].set(0);
+        self.fast_shapes[2].set(0);
+        self.fast_shapes[3].set(0);
+        self.fast_own_slots[0].set(0);
+        self.fast_own_slots[1].set(0);
+        self.fast_own_slots[2].set(0);
+        self.fast_own_slots[3].set(0);
         self.fast_realm.set(0);
         self.fast[0].set(FastSlot::EMPTY);
         self.fast[1].set(FastSlot::EMPTY);
@@ -915,6 +937,43 @@ impl InlineCache {
     #[allow(clippy::inline_always)]
     pub(crate) fn fast_realm_matches(&self, caller_realm_addr: usize) -> bool {
         self.fast_realm.get() == caller_realm_addr
+    }
+
+    /// Populates `FastSlot::fast_cb` after a lazy prototype method compiles on its first call.
+    #[inline]
+    pub(crate) fn refresh_fast_cb(&self, receiver: &crate::JsValue, method_val: &crate::JsValue) {
+        let Some(obj_ref) = receiver.as_object_borrowed() else {
+            return;
+        };
+        let shape_addr = unsafe { obj_ref.with_ref_fast(|o| o.shape().to_addr_usize()) };
+        let epoch = boa_gc::collection_epoch();
+        if self.fast_epoch.get() != epoch {
+            return;
+        }
+        for i in 0..4 {
+            if self.fast_shapes[i].get() == shape_addr {
+                let mut entry = self.fast[i].get();
+                if entry.proto_depth > 0
+                    && !entry.proto_val.is_empty()
+                    && entry.fast_cb.is_null()
+                    && entry.proto_val == method_val.to_raw_bits()
+                {
+                    let (cb, cb_realm) = extract_fast_cb_from_value(method_val);
+                    if !cb.is_null() {
+                        let cur_realm = self.fast_realm.get();
+                        if cur_realm == 0 {
+                            self.fast_realm.set(cb_realm);
+                            entry.fast_cb = cb;
+                            self.fast[i].set(entry);
+                        } else if cur_realm == cb_realm {
+                            entry.fast_cb = cb;
+                            self.fast[i].set(entry);
+                        }
+                    }
+                }
+                return;
+            }
+        }
     }
 
     #[inline]
@@ -941,6 +1000,19 @@ impl InlineCache {
                 fast_cb = std::ptr::null();
             }
         }
+        let own_code = if proto_depth == 0
+            && !slot.attributes.is_accessor_descriptor()
+            && slot.index < 0x7FFF_FFFF
+        {
+            let base = slot.index + 1;
+            if slot.attributes.contains(SlotAttributes::WRITABLE) {
+                base | 0x8000_0000
+            } else {
+                base
+            }
+        } else {
+            0
+        };
         let new_entry = FastSlot {
             shape_addr,
             proto_val,
@@ -950,6 +1022,14 @@ impl InlineCache {
             proto_depth,
         };
         if !same_epoch {
+            self.fast_shapes[0].set(shape_addr);
+            self.fast_shapes[1].set(0);
+            self.fast_shapes[2].set(0);
+            self.fast_shapes[3].set(0);
+            self.fast_own_slots[0].set(own_code);
+            self.fast_own_slots[1].set(0);
+            self.fast_own_slots[2].set(0);
+            self.fast_own_slots[3].set(0);
             self.fast[0].set(new_entry);
             self.fast[1].set(FastSlot::EMPTY);
             self.fast[2].set(FastSlot::EMPTY);
@@ -958,16 +1038,76 @@ impl InlineCache {
             self.fast_epoch.set(epoch);
             return;
         }
-        for cell in &self.fast {
-            let cur = cell.get();
-            if cur.shape_addr == shape_addr || cur.shape_addr == 0 {
-                cell.set(new_entry);
+        for i in 0..4 {
+            let cur = self.fast_shapes[i].get();
+            if cur == shape_addr || cur == 0 {
+                self.fast_shapes[i].set(shape_addr);
+                self.fast_own_slots[i].set(own_code);
+                self.fast[i].set(new_entry);
                 return;
             }
         }
         let idx = (self.fast_next.get() as usize) & 3;
+        self.fast_shapes[idx].set(shape_addr);
+        self.fast_own_slots[idx].set(own_code);
         self.fast[idx].set(new_entry);
         self.fast_next.set(((idx + 1) & 3) as u8);
+    }
+
+    /// Single-cache-line 4-way lookup of an own non-accessor data property slot index.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn lookup_own_data_slot(&self, shape_addr: usize, ic_epoch: u64) -> Option<usize> {
+        if self.fast_epoch.get() == ic_epoch {
+            if self.fast_shapes[0].get() == shape_addr {
+                let code = self.fast_own_slots[0].get();
+                return (code != 0).then(|| ((code & 0x7FFF_FFFF) - 1) as usize);
+            }
+            let idx = if self.fast_shapes[1].get() == shape_addr {
+                1
+            } else if self.fast_shapes[2].get() == shape_addr {
+                2
+            } else if self.fast_shapes[3].get() == shape_addr {
+                3
+            } else {
+                return None;
+            };
+            let code = self.fast_own_slots[idx].get();
+            if code != 0 {
+                return Some(((code & 0x7FFF_FFFF) - 1) as usize);
+            }
+        }
+        None
+    }
+
+    /// Single-cache-line 4-way lookup of an own writable non-accessor data property slot index.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn lookup_own_writable_slot(
+        &self,
+        shape_addr: usize,
+        ic_epoch: u64,
+    ) -> Option<usize> {
+        if self.fast_epoch.get() == ic_epoch {
+            if self.fast_shapes[0].get() == shape_addr {
+                let code = self.fast_own_slots[0].get();
+                return ((code as i32) < 0).then(|| ((code & 0x7FFF_FFFF) - 1) as usize);
+            }
+            let idx = if self.fast_shapes[1].get() == shape_addr {
+                1
+            } else if self.fast_shapes[2].get() == shape_addr {
+                2
+            } else if self.fast_shapes[3].get() == shape_addr {
+                3
+            } else {
+                return None;
+            };
+            let code = self.fast_own_slots[idx].get();
+            if (code as i32) < 0 {
+                return Some(((code & 0x7FFF_FFFF) - 1) as usize);
+            }
+        }
+        None
     }
 
     /// Inline 4-way flat-slot lookup returning the matching [`FastSlot`] when `fast_epoch == ic_epoch`.
@@ -975,21 +1115,46 @@ impl InlineCache {
     #[allow(clippy::inline_always)]
     pub(crate) fn lookup_fast_slot(&self, shape_addr: usize, ic_epoch: u64) -> Option<FastSlot> {
         if self.fast_epoch.get() == ic_epoch {
-            let f0 = self.fast[0].get();
-            if f0.shape_addr == shape_addr {
-                return Some(f0);
+            if self.fast_shapes[0].get() == shape_addr {
+                return Some(self.fast[0].get());
             }
-            let f1 = self.fast[1].get();
-            if f1.shape_addr == shape_addr {
-                return Some(f1);
+            if self.fast_shapes[1].get() == shape_addr {
+                return Some(self.fast[1].get());
             }
-            let f2 = self.fast[2].get();
-            if f2.shape_addr == shape_addr {
-                return Some(f2);
+            if self.fast_shapes[2].get() == shape_addr {
+                return Some(self.fast[2].get());
             }
-            let f3 = self.fast[3].get();
-            if f3.shape_addr == shape_addr {
-                return Some(f3);
+            if self.fast_shapes[3].get() == shape_addr {
+                return Some(self.fast[3].get());
+            }
+        }
+        None
+    }
+
+    /// Inline 4-way method-call IC lookup returning `(fast_cb, proto_val)` when epoch and realm match.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn lookup_fast_method(
+        &self,
+        shape_addr: usize,
+        ic_epoch: u64,
+        realm_addr: usize,
+    ) -> Option<(*const crate::vm::CodeBlock, RawJsValueBits)> {
+        if self.fast_epoch.get() == ic_epoch && self.fast_realm.get() == realm_addr {
+            let idx = if self.fast_shapes[0].get() == shape_addr {
+                0
+            } else if self.fast_shapes[1].get() == shape_addr {
+                1
+            } else if self.fast_shapes[2].get() == shape_addr {
+                2
+            } else if self.fast_shapes[3].get() == shape_addr {
+                3
+            } else {
+                return None;
+            };
+            let entry = self.fast[idx].get();
+            if !entry.fast_cb.is_null() {
+                return Some((entry.fast_cb, entry.proto_val));
             }
         }
         None

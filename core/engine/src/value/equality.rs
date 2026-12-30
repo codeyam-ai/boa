@@ -31,13 +31,18 @@ impl JsValue {
     ///
     /// This method is executed when doing strict equality comparisons with the `===` operator.
     /// For more information, check <https://tc39.es/ecma262/#sec-strict-equality-comparison>.
+    #[inline]
     #[must_use]
     pub fn strict_equals(&self, other: &Self) -> bool {
         // Fast path: identical values and int32 pairs need no type dispatch.
         if let Some(equal) = self.0.strict_equals_by_bits(&other.0) {
             return equal;
         }
+        self.strict_equals_slow(other)
+    }
 
+    #[inline(never)]
+    fn strict_equals_slow(&self, other: &Self) -> bool {
         // 1. If Type(x) is different from Type(y), return false.
         if self.get_type() != other.get_type() {
             return false;

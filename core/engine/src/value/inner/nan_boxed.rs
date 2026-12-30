@@ -336,7 +336,7 @@ const_assert!(f64::from_bits(bits::MASK_BIGINT).is_nan());
 /// Only valid to reconstruct via [`NanBoxedValue::from_raw_bits_borrowed`] while the
 /// source value is guaranteed alive (for example, guarded by `collection_epoch` on a
 /// prototype inline cache).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RawNanBoxedBits {
     #[cfg(target_pointer_width = "32")]
     half: u32,

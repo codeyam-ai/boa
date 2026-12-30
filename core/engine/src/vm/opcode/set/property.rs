@@ -465,6 +465,39 @@ impl Operation for SetThisPropertyByNameTake {
     const COST: u8 = 4;
 }
 
+/// `UpdateThisPropI8` implements `this.<prop>++` / `this.<prop>--` in statement (discard) position.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpdateThisPropI8;
+
+impl UpdateThisPropI8 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (ic_index, delta): (IndexOperand, i8),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        use crate::{JsBigInt, value::Numeric};
+        let this = crate::vm::opcode::This::resolve_value(context)?;
+        let old = crate::vm::opcode::get_by_name_value::<false>(&this, &this, ic_index, context)?;
+        let new_val = match old.to_numeric(context)? {
+            Numeric::Number(n) => JsValue::from(n + f64::from(delta)),
+            Numeric::BigInt(b) => {
+                if delta >= 0 {
+                    JsValue::from(JsBigInt::add(&b, &JsBigInt::from(delta)))
+                } else {
+                    JsValue::from(JsBigInt::sub(&b, &JsBigInt::from(-i32::from(delta))))
+                }
+            }
+        };
+        set_by_name_value(new_val, &this, &this, ic_index, context)
+    }
+}
+
+impl Operation for UpdateThisPropI8 {
+    const NAME: &'static str = "UpdateThisPropI8";
+    const INSTRUCTION: &'static str = "INST - UpdateThisPropI8";
+    const COST: u8 = 4;
+}
+
 /// `SetPropertyByValue` implements the Opcode Operation for `Opcode::SetPropertyByValue`
 ///
 /// Operation:

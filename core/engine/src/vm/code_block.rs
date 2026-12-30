@@ -197,6 +197,48 @@ pub(crate) enum LeafFastPath {
         true_ic: u16,
         false_ic: u16,
     },
+    /// Body is `return this.<prop>.<method>(arg0);` (delegating 1-arg wrapper method).
+    ForwardThisPropCall1 {
+        prop_ic: u16,
+        method_ic: u16,
+    },
+    /// Body is `return arg0.<prop0> <op> arg1.<prop1>;` (`op`: 0=`<`, 1=`>`, 2=`<=`, 3=`>=`).
+    CompareArgsProp {
+        prop_ic0: u16,
+        prop_ic1: u16,
+        op: u8,
+    },
+    /// Body is `this.<dst_m>().<dst_p> = this.<src_m>().<src_p>;`
+    CopyThisMethodPropToThisMethodProp {
+        dst_m_ic: u16,
+        src_m_ic: u16,
+        src_p_ic: u16,
+        dst_p_ic: u16,
+    },
+    /// Body is `this.<prop>.<method>(); return this.<ret_prop>;`
+    CallThisProp0ReturnThisProp {
+        prop_ic: u16,
+        method_ic: u16,
+        ret_prop_ic: u16,
+    },
+    /// Body is `this.<inc>++; this.<prop>.<method>(); return this.<ret1>.<ret2>;`
+    IncThisPropCallThisProp0ReturnThisProp2 {
+        inc_get_ic: u16,
+        inc_set_ic: u16,
+        prop_ic: u16,
+        method_ic: u16,
+        ret_ic1: u16,
+        ret_ic2: u16,
+    },
+    /// Body is `this.<method>().<prop> = arg0;`
+    SetThisMethodPropArg0 {
+        method_ic: u16,
+        prop_ic: u16,
+    },
+    /// Body is `return this.<method>(arg0, arg1) ? arg0 : arg1;`
+    SelectArgByThisMethod2 {
+        method_ic: u16,
+    },
 }
 
 // SAFETY: Nothing in CodeBlockFlags needs tracing, so this is safe.
@@ -788,6 +830,20 @@ impl CodeBlock {
             | Instruction::Coalesce { address, value } => {
                 format!("value:{value}, address:{address}")
             }
+            Instruction::JumpIfThisPropLooseNull { address, ic_index }
+            | Instruction::JumpIfThisPropNotLooseNull { address, ic_index } => {
+                format!("ic:{ic_index}, address:{address}")
+            }
+            Instruction::JumpIfThisPropNotLooseEqGlobal {
+                address,
+                this_ic,
+                bind_index,
+                global_ic,
+            } => {
+                format!(
+                    "this_ic:{this_ic}, bind:{bind_index}, global_ic:{global_ic}, address:{address}"
+                )
+            }
             Instruction::JumpIfNotLessThan { address, lhs, rhs }
             | Instruction::JumpIfNotLessThanOrEqual { address, lhs, rhs }
             | Instruction::JumpIfNotGreaterThan { address, lhs, rhs }
@@ -1057,7 +1113,21 @@ impl CodeBlock {
             Instruction::ToInt32 { dst, src } => {
                 format!("dst:{dst}, src:{src}")
             }
+            Instruction::CallMethod0 {
+                dst,
+                object,
+                ic_index,
+            } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("dst:{dst}, object:{object}, ic:{ic}")
+            }
             Instruction::CallMethod1 {
+                dst,
+                object,
+                ic_index,
+                arg,
+            }
+            | Instruction::CallMethod1Take {
                 dst,
                 object,
                 ic_index,
@@ -1065,6 +1135,80 @@ impl CodeBlock {
             } => {
                 let ic = &self.ic[u32::from(*ic_index) as usize];
                 format!("dst:{dst}, object:{object}, ic:{ic}, arg:{arg}")
+            }
+            Instruction::CallMethod2 {
+                dst,
+                object,
+                ic_index,
+                arg0,
+                arg1,
+            } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("dst:{dst}, object:{object}, ic:{ic}, arg0:{arg0}, arg1:{arg1}")
+            }
+            Instruction::CallThisMethod0 { dst, ic_index } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("dst:{dst}, ic:{ic}")
+            }
+            Instruction::CallThisMethod1 {
+                dst,
+                ic_index,
+                arg0,
+            }
+            | Instruction::CallThisMethod1Take {
+                dst,
+                ic_index,
+                arg0,
+            } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("dst:{dst}, ic:{ic}, arg0:{arg0}")
+            }
+            Instruction::CallThisMethod2 {
+                dst,
+                ic_index,
+                arg0,
+                arg1,
+            } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("dst:{dst}, ic:{ic}, arg0:{arg0}, arg1:{arg1}")
+            }
+            Instruction::CallThisPropMethod0 {
+                dst,
+                prop_ic,
+                method_ic,
+            } => {
+                let p_ic = &self.ic[u32::from(*prop_ic) as usize];
+                let m_ic = &self.ic[u32::from(*method_ic) as usize];
+                format!("dst:{dst}, prop_ic:{p_ic}, method_ic:{m_ic}")
+            }
+            Instruction::CallThisPropMethod1 {
+                dst,
+                prop_ic,
+                method_ic,
+                arg0,
+            }
+            | Instruction::CallThisPropMethod1Take {
+                dst,
+                prop_ic,
+                method_ic,
+                arg0,
+            } => {
+                let p_ic = &self.ic[u32::from(*prop_ic) as usize];
+                let m_ic = &self.ic[u32::from(*method_ic) as usize];
+                format!("dst:{dst}, prop_ic:{p_ic}, method_ic:{m_ic}, arg0:{arg0}")
+            }
+            Instruction::UpdateThisPropI8 { ic_index, delta } => {
+                let ic = &self.ic[u32::from(*ic_index) as usize];
+                format!("ic:{ic}, delta:{delta}")
+            }
+            Instruction::GetThisProperty2 {
+                dst,
+                prop_ic1,
+                prop_ic2,
+            } => {
+                let ic1 = &self.ic[u32::from(*prop_ic1) as usize];
+                let ic2 = &self.ic[u32::from(*prop_ic2) as usize];
+                format!("dst:{dst}, prop_ic1:{ic1}, prop_ic2:{ic2}")
             }
             Instruction::GetPropertyByNameWithThis {
                 dst,
@@ -1322,22 +1466,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved22
-            | Instruction::Reserved23
-            | Instruction::Reserved24
-            | Instruction::Reserved25
-            | Instruction::Reserved26
-            | Instruction::Reserved27
-            | Instruction::Reserved28
-            | Instruction::Reserved29
-            | Instruction::Reserved30
-            | Instruction::Reserved31
-            | Instruction::Reserved32
-            | Instruction::Reserved33
-            | Instruction::Reserved34
-            | Instruction::Reserved35
-            | Instruction::Reserved36
-            | Instruction::Reserved42 => unreachable!("Reserved opcodes are unreachable"),
+            Instruction::Reserved42 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

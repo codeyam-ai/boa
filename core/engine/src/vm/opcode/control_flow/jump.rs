@@ -1,6 +1,6 @@
 use crate::{
     Context, JsResult,
-    vm::opcode::{Address, Operation, RegisterOperand},
+    vm::opcode::{Address, IndexOperand, Operation, RegisterOperand},
 };
 use thin_vec::ThinVec;
 
@@ -304,6 +304,99 @@ impl Operation for JumpIfNotLooseNull {
     const NAME: &'static str = "JumpIfNotLooseNull";
     const INSTRUCTION: &'static str = "INST - JumpIfNotLooseNull";
     const COST: u8 = 1;
+}
+
+/// `JumpIfThisPropLooseNull` implements `Opcode::JumpIfThisPropLooseNull`.
+///
+/// Operation:
+///  - Reads `this.<ic>` and jumps to `address` if it is loosely `null` (`null`, `undefined`, or `[[IsHTMLDDA]]`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpIfThisPropLooseNull;
+
+impl JumpIfThisPropLooseNull {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (address, ic_index): (Address, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = crate::vm::opcode::This::resolve_value(context)?;
+        let val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, ic_index, context)?;
+        if val.is_loose_null() {
+            context.vm.frame_mut().pc = u32::from(address);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for JumpIfThisPropLooseNull {
+    const NAME: &'static str = "JumpIfThisPropLooseNull";
+    const INSTRUCTION: &'static str = "INST - JumpIfThisPropLooseNull";
+    const COST: u8 = 3;
+}
+
+/// `JumpIfThisPropNotLooseNull` implements `Opcode::JumpIfThisPropNotLooseNull`.
+///
+/// Operation:
+///  - Reads `this.<ic>` and jumps to `address` if it is NOT loosely `null`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpIfThisPropNotLooseNull;
+
+impl JumpIfThisPropNotLooseNull {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (address, ic_index): (Address, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = crate::vm::opcode::This::resolve_value(context)?;
+        let val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, ic_index, context)?;
+        if !val.is_loose_null() {
+            context.vm.frame_mut().pc = u32::from(address);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for JumpIfThisPropNotLooseNull {
+    const NAME: &'static str = "JumpIfThisPropNotLooseNull";
+    const INSTRUCTION: &'static str = "INST - JumpIfThisPropNotLooseNull";
+    const COST: u8 = 3;
+}
+
+/// `JumpIfThisPropNotLooseEqGlobal` implements `Opcode::JumpIfThisPropNotLooseEqGlobal`.
+///
+/// Operation:
+///  - Evaluates `this.<this_ic> == GLOBAL` and jumps to `address` if NOT loosely equal.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct JumpIfThisPropNotLooseEqGlobal;
+
+impl JumpIfThisPropNotLooseEqGlobal {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (address, this_ic, bind_index, global_ic): (
+            Address,
+            IndexOperand,
+            IndexOperand,
+            IndexOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = crate::vm::opcode::This::resolve_value(context)?;
+        let lhs =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, this_ic, context)?;
+        let rhs = crate::vm::opcode::get_name_global_value(bind_index, global_ic, context)?;
+        if !lhs.equals(&rhs, context)? {
+            context.vm.frame_mut().pc = u32::from(address);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for JumpIfThisPropNotLooseEqGlobal {
+    const NAME: &'static str = "JumpIfThisPropNotLooseEqGlobal";
+    const INSTRUCTION: &'static str = "INST - JumpIfThisPropNotLooseEqGlobal";
+    const COST: u8 = 5;
 }
 
 /// `JumpIfNotLooseEq` implements `Opcode::JumpIfNotLooseEq`.

@@ -684,7 +684,12 @@ impl CallMethod1 {
         let rp = context.vm.frame().rp as usize;
         let obj_idx = rp + usize::from(object);
         let arg_idx = rp + usize::from(arg);
-        let dst_idx = rp + usize::from(dst);
+        let dst_raw = u32::from(dst);
+        let dst_idx = if dst_raw != u32::MAX {
+            Some(rp + dst_raw as usize)
+        } else {
+            None
+        };
 
         let default_array_shape = context
             .intrinsics()
@@ -784,7 +789,9 @@ impl CallMethod1 {
 
         match outcome {
             FastOutcome::ArrayPushDone(new_len) => {
-                context.vm.stack.stack[dst_idx] = new_len.into();
+                if let Some(di) = dst_idx {
+                    context.vm.stack.stack[di] = new_len.into();
+                }
                 return Ok(());
             }
             FastOutcome::OtherNative(fn_ptr) => {
@@ -808,8 +815,10 @@ impl CallMethod1 {
                         }
                     };
                     if done {
-                        let this_val = context.vm.stack.stack[obj_idx].clone();
-                        context.vm.stack.stack[dst_idx] = this_val;
+                        if let Some(di) = dst_idx {
+                            let this_val = context.vm.stack.stack[obj_idx].clone();
+                            context.vm.stack.stack[di] = this_val;
+                        }
                         return Ok(());
                     }
                 } else {
@@ -823,7 +832,9 @@ impl CallMethod1 {
                             })
                         };
                         if let Some(result) = res_opt {
-                            context.vm.stack.stack[dst_idx] = result;
+                            if let Some(di) = dst_idx {
+                                context.vm.stack.stack[di] = result;
+                            }
                             return Ok(());
                         }
                     } else {
@@ -837,7 +848,9 @@ impl CallMethod1 {
                                 })
                             };
                             if let Some(hit) = hit_opt {
-                                context.vm.stack.stack[dst_idx] = JsValue::from(hit);
+                                if let Some(di) = dst_idx {
+                                    context.vm.stack.stack[di] = JsValue::from(hit);
+                                }
                                 return Ok(());
                             }
                         } else {
@@ -851,7 +864,9 @@ impl CallMethod1 {
                                     })
                                 };
                                 if let Some(hit) = hit_opt {
-                                    context.vm.stack.stack[dst_idx] = JsValue::from(hit);
+                                    if let Some(di) = dst_idx {
+                                        context.vm.stack.stack[di] = JsValue::from(hit);
+                                    }
                                     return Ok(());
                                 }
                             }
@@ -884,7 +899,11 @@ impl CallMethod1 {
         };
         let arg_val = context.vm.get_register(arg.into()).clone();
         let result = func_obj.call(&this_val, &[arg_val], context)?;
-        context.vm.set_register(dst.into(), result);
+        context.vm.frame().code_block().ic[usize::from(ic_index)]
+            .refresh_fast_cb(&this_val, &method_val);
+        if u32::from(dst) != u32::MAX {
+            context.vm.set_register(dst.into(), result);
+        }
         Ok(())
     }
 }
@@ -892,6 +911,329 @@ impl CallMethod1 {
 impl Operation for CallMethod1 {
     const NAME: &'static str = "CallMethod1";
     const INSTRUCTION: &'static str = "INST - CallMethod1";
+    const COST: u8 = 5;
+}
+
+/// `CallMethod0` implements `dst = object.<ic>()`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallMethod0;
+
+impl CallMethod0 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, object, ic_index): (RegisterOperand, RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = context.vm.get_register(object.into()).clone();
+        let method_val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, ic_index, context)?;
+        let Some(func_obj) = method_val.as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let result = func_obj.call(&this_val, &[], context)?;
+        context.vm.frame().code_block().ic[usize::from(ic_index)]
+            .refresh_fast_cb(&this_val, &method_val);
+        if u32::from(dst) != u32::MAX {
+            context.vm.set_register(dst.into(), result);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for CallMethod0 {
+    const NAME: &'static str = "CallMethod0";
+    const INSTRUCTION: &'static str = "INST - CallMethod0";
+    const COST: u8 = 5;
+}
+
+/// `CallMethod2` implements `dst = object.<ic>(arg0, arg1)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallMethod2;
+
+impl CallMethod2 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, object, ic_index, arg0, arg1): (
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+            RegisterOperand,
+            RegisterOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = context.vm.get_register(object.into()).clone();
+        let method_val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, ic_index, context)?;
+        let Some(func_obj) = method_val.as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let a0 = context.vm.get_register(arg0.into()).clone();
+        let a1 = context.vm.get_register(arg1.into()).clone();
+        let result = func_obj.call(&this_val, &[a0, a1], context)?;
+        context.vm.frame().code_block().ic[usize::from(ic_index)]
+            .refresh_fast_cb(&this_val, &method_val);
+        if u32::from(dst) != u32::MAX {
+            context.vm.set_register(dst.into(), result);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for CallMethod2 {
+    const NAME: &'static str = "CallMethod2";
+    const INSTRUCTION: &'static str = "INST - CallMethod2";
+    const COST: u8 = 5;
+}
+
+/// `CallThisMethod0` implements `dst = this.<ic>()`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallThisMethod0;
+
+impl CallThisMethod0 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, ic_index): (RegisterOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = crate::vm::opcode::This::resolve_value(context)?;
+        let method_val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, ic_index, context)?;
+        let Some(func_obj) = method_val.as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let result = func_obj.call(&this_val, &[], context)?;
+        context.vm.frame().code_block().ic[usize::from(ic_index)]
+            .refresh_fast_cb(&this_val, &method_val);
+        if u32::from(dst) != u32::MAX {
+            context.vm.set_register(dst.into(), result);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for CallThisMethod0 {
+    const NAME: &'static str = "CallThisMethod0";
+    const INSTRUCTION: &'static str = "INST - CallThisMethod0";
+    const COST: u8 = 5;
+}
+
+/// `CallThisMethod1` implements `dst = this.<ic>(arg0)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallThisMethod1;
+
+impl CallThisMethod1 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, ic_index, arg0): (RegisterOperand, IndexOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = crate::vm::opcode::This::resolve_value(context)?;
+        let method_val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, ic_index, context)?;
+        let Some(func_obj) = method_val.as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let a0 = context.vm.get_register(arg0.into()).clone();
+        let result = func_obj.call(&this_val, &[a0], context)?;
+        context.vm.frame().code_block().ic[usize::from(ic_index)]
+            .refresh_fast_cb(&this_val, &method_val);
+        if u32::from(dst) != u32::MAX {
+            context.vm.set_register(dst.into(), result);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for CallThisMethod1 {
+    const NAME: &'static str = "CallThisMethod1";
+    const INSTRUCTION: &'static str = "INST - CallThisMethod1";
+    const COST: u8 = 5;
+}
+
+/// `CallThisMethod2` implements `dst = this.<ic>(arg0, arg1)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallThisMethod2;
+
+impl CallThisMethod2 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, ic_index, arg0, arg1): (
+            RegisterOperand,
+            IndexOperand,
+            RegisterOperand,
+            RegisterOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = crate::vm::opcode::This::resolve_value(context)?;
+        let method_val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, ic_index, context)?;
+        let Some(func_obj) = method_val.as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let a0 = context.vm.get_register(arg0.into()).clone();
+        let a1 = context.vm.get_register(arg1.into()).clone();
+        let result = func_obj.call(&this_val, &[a0, a1], context)?;
+        context.vm.frame().code_block().ic[usize::from(ic_index)]
+            .refresh_fast_cb(&this_val, &method_val);
+        if u32::from(dst) != u32::MAX {
+            context.vm.set_register(dst.into(), result);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for CallThisMethod2 {
+    const NAME: &'static str = "CallThisMethod2";
+    const INSTRUCTION: &'static str = "INST - CallThisMethod2";
+    const COST: u8 = 5;
+}
+
+/// `CallThisPropMethod0` implements `dst = this.<prop_ic>.<method_ic>()`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallThisPropMethod0;
+
+impl CallThisPropMethod0 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, prop_ic, method_ic): (RegisterOperand, IndexOperand, IndexOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = crate::vm::opcode::This::resolve_value(context)?;
+        let target_val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, prop_ic, context)?;
+        let method_val = crate::vm::opcode::get_by_name_value::<false>(
+            &target_val,
+            &target_val,
+            method_ic,
+            context,
+        )?;
+        let Some(func_obj) = method_val.as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let result = func_obj.call(&target_val, &[], context)?;
+        context.vm.frame().code_block().ic[usize::from(method_ic)]
+            .refresh_fast_cb(&target_val, &method_val);
+        if u32::from(dst) != u32::MAX {
+            context.vm.set_register(dst.into(), result);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for CallThisPropMethod0 {
+    const NAME: &'static str = "CallThisPropMethod0";
+    const INSTRUCTION: &'static str = "INST - CallThisPropMethod0";
+    const COST: u8 = 5;
+}
+
+/// `CallThisPropMethod1` implements `dst = this.<prop_ic>.<method_ic>(arg0)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallThisPropMethod1;
+
+impl CallThisPropMethod1 {
+    #[inline(always)]
+    pub(crate) fn operation(
+        (dst, prop_ic, method_ic, arg0): (
+            RegisterOperand,
+            IndexOperand,
+            IndexOperand,
+            RegisterOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        let this_val = crate::vm::opcode::This::resolve_value(context)?;
+        let target_val =
+            crate::vm::opcode::get_by_name_value::<false>(&this_val, &this_val, prop_ic, context)?;
+        let method_val = crate::vm::opcode::get_by_name_value::<false>(
+            &target_val,
+            &target_val,
+            method_ic,
+            context,
+        )?;
+        let Some(func_obj) = method_val.as_object() else {
+            return Err(Call::handle_not_callable());
+        };
+        let a0 = context.vm.get_register(arg0.into()).clone();
+        let result = func_obj.call(&target_val, &[a0], context)?;
+        context.vm.frame().code_block().ic[usize::from(method_ic)]
+            .refresh_fast_cb(&target_val, &method_val);
+        if u32::from(dst) != u32::MAX {
+            context.vm.set_register(dst.into(), result);
+        }
+        Ok(())
+    }
+}
+
+impl Operation for CallThisPropMethod1 {
+    const NAME: &'static str = "CallThisPropMethod1";
+    const INSTRUCTION: &'static str = "INST - CallThisPropMethod1";
+    const COST: u8 = 5;
+}
+
+/// `CallThisPropMethod1Take` implements `dst = this.<prop_ic>.<method_ic>(take arg0)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallThisPropMethod1Take;
+
+impl CallThisPropMethod1Take {
+    #[inline(always)]
+    pub(crate) fn operation(
+        args: (RegisterOperand, IndexOperand, IndexOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        CallThisPropMethod1::operation(args, context)
+    }
+}
+
+impl Operation for CallThisPropMethod1Take {
+    const NAME: &'static str = "CallThisPropMethod1Take";
+    const INSTRUCTION: &'static str = "INST - CallThisPropMethod1Take";
+    const COST: u8 = 5;
+}
+
+/// `CallMethod1Take` implements `dst = object.<ic>(take arg)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallMethod1Take;
+
+impl CallMethod1Take {
+    #[inline(always)]
+    pub(crate) fn operation(
+        args: (
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+            RegisterOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        CallMethod1::operation(args, context)
+    }
+}
+
+impl Operation for CallMethod1Take {
+    const NAME: &'static str = "CallMethod1Take";
+    const INSTRUCTION: &'static str = "INST - CallMethod1Take";
+    const COST: u8 = 5;
+}
+
+/// `CallThisMethod1Take` implements `dst = this.<ic>(take arg0)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CallThisMethod1Take;
+
+impl CallThisMethod1Take {
+    #[inline(always)]
+    pub(crate) fn operation(
+        args: (RegisterOperand, IndexOperand, RegisterOperand),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        CallThisMethod1::operation(args, context)
+    }
+}
+
+impl Operation for CallThisMethod1Take {
+    const NAME: &'static str = "CallThisMethod1Take";
+    const INSTRUCTION: &'static str = "INST - CallThisMethod1Take";
     const COST: u8 = 5;
 }
 

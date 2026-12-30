@@ -97,6 +97,28 @@ impl<T: NativeObject> JsObject<T> {
         // SAFETY: caller guarantees `f` does not re-borrow `self`.
         unsafe { self.inner.object.with_mut_unchecked(f) }
     }
+
+    /// Non-reentrant fast immutable reference to the inner [`Object<T>`] without closure overhead.
+    ///
+    /// # Safety
+    /// Caller must not mutably borrow `self` while the returned reference is live.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn as_ref_fast(&self) -> &Object<T> {
+        // SAFETY: caller guarantees no concurrent mutation of `self`.
+        unsafe { self.inner.object.as_ref_unchecked() }
+    }
+
+    /// Non-reentrant fast mutable reference to the inner [`Object<T>`] without closure overhead.
+    ///
+    /// # Safety
+    /// Caller must not re-borrow `self` while the returned reference is live.
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::mut_from_ref)]
+    pub(crate) unsafe fn as_mut_fast(&self) -> &mut Object<T> {
+        // SAFETY: caller guarantees exclusive access to `self`.
+        unsafe { self.inner.object.as_mut_unchecked() }
+    }
 }
 
 /// An `Object` that has an additional `vtable` with its internal methods.

@@ -110,6 +110,9 @@ impl CodeBlock {
                 | Instruction::JumpIfNullOrUndefined { address, .. }
                 | Instruction::JumpIfLooseNull { address, .. }
                 | Instruction::JumpIfNotLooseNull { address, .. }
+                | Instruction::JumpIfThisPropLooseNull { address, .. }
+                | Instruction::JumpIfThisPropNotLooseNull { address, .. }
+                | Instruction::JumpIfThisPropNotLooseEqGlobal { address, .. }
                 | Instruction::JumpIfNotLessThan { address, .. }
                 | Instruction::JumpIfNotLessThanOrEqual { address, .. }
                 | Instruction::JumpIfNotGreaterThan { address, .. }
@@ -232,7 +235,19 @@ impl CodeBlock {
                 | Instruction::SetThisPropertyByNameTake { .. }
                 | Instruction::PushGlobalFunc { .. }
                 | Instruction::ToInt32 { .. }
+                | Instruction::CallMethod0 { .. }
                 | Instruction::CallMethod1 { .. }
+                | Instruction::CallMethod1Take { .. }
+                | Instruction::CallMethod2 { .. }
+                | Instruction::CallThisMethod0 { .. }
+                | Instruction::CallThisMethod1 { .. }
+                | Instruction::CallThisMethod1Take { .. }
+                | Instruction::CallThisMethod2 { .. }
+                | Instruction::CallThisPropMethod0 { .. }
+                | Instruction::CallThisPropMethod1 { .. }
+                | Instruction::CallThisPropMethod1Take { .. }
+                | Instruction::GetThisProperty2 { .. }
+                | Instruction::UpdateThisPropI8 { .. }
                 | Instruction::GetPropertyByValue { .. }
                 | Instruction::GetPropertyByValuePush { .. }
                 | Instruction::IncGetByVal { .. }
@@ -415,22 +430,7 @@ impl CodeBlock {
                 Instruction::Return | Instruction::ReturnValue { .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::Red);
                 }
-                Instruction::Reserved22
-                | Instruction::Reserved23
-                | Instruction::Reserved24
-                | Instruction::Reserved25
-                | Instruction::Reserved26
-                | Instruction::Reserved27
-                | Instruction::Reserved28
-                | Instruction::Reserved29
-                | Instruction::Reserved30
-                | Instruction::Reserved31
-                | Instruction::Reserved32
-                | Instruction::Reserved33
-                | Instruction::Reserved34
-                | Instruction::Reserved35
-                | Instruction::Reserved36
-                | Instruction::Reserved42
+                Instruction::Reserved42
                 | Instruction::Reserved43
                 | Instruction::Reserved44
                 | Instruction::Reserved45

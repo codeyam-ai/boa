@@ -140,6 +140,14 @@ impl ByteCompiler<'_> {
                             .code_block_flags
                             .contains(crate::vm::CodeBlockFlags::IS_DERIVED_CONSTRUCTOR)
                     {
+                        if discard {
+                            let ic_index = compiler.push_ic_for_sym(ident.sym());
+                            compiler.bytecode.emit_update_this_prop_i8(
+                                ic_index.into(),
+                                if increment { 1 } else { -1 },
+                            );
+                            return;
+                        }
                         compiler.emit_get_this_property_by_name(dst, ident.sym());
                         let value = compiler.register_allocator.alloc();
                         if increment {
