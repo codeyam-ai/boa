@@ -78,6 +78,10 @@ pub(crate) fn get_by_name_value<const LENGTH: bool>(
         return Ok(result);
     }
 
+    let before_shape_addr = object_borrowed.shape().to_addr_usize();
+    let before_proto_shape_addr =
+        crate::vm::inline_cache::prototype_shape_addr_of(object_borrowed.shape());
+    let before_epoch = boa_gc::collection_epoch();
     drop(object_borrowed);
 
     let key: PropertyKey = ic.name.clone().into();
@@ -85,14 +89,22 @@ pub(crate) fn get_by_name_value<const LENGTH: bool>(
     let context = &mut InternalMethodPropertyContext::new(context);
     let result = object.__get__(&key, receiver.clone(), context)?;
 
-    // Cache the property (own, direct prototype, or multi-hop ordinary prototype up to depth 4).
+    // Cache the property (own, direct prototype, or multi-hop ordinary prototype up to depth 6).
     let slot = *context.slot();
     if slot.is_cacheable() {
         let vm = &mut context.vm;
         let ic = &vm.frames.last().expect("frame").code_block.ic[usize::from(index)];
         let object_borrowed = object.borrow();
         let shape = object_borrowed.shape();
-        ic.set_with_table::<false>(shape, slot, &mut vm.megamorphic_cache);
+        let shape_unchanged = !slot.attributes.is_accessor_descriptor()
+            || (boa_gc::collection_epoch() == before_epoch
+                && shape.to_addr_usize() == before_shape_addr
+                && (!slot.attributes.contains(SlotAttributes::PROTOTYPE)
+                    || crate::vm::inline_cache::prototype_shape_addr_of(shape)
+                        == before_proto_shape_addr));
+        if shape_unchanged {
+            ic.set_with_table::<false>(shape, slot, &mut vm.megamorphic_cache);
+        }
     } else if slot
         .attributes
         .contains(SlotAttributes::PROTOTYPE | SlotAttributes::FOUND)

@@ -30,6 +30,12 @@ fn prototype_shape_of(shape: &Shape) -> Option<Shape> {
     })
 }
 
+/// The address of `shape`'s direct prototype's shape, if any, without cloning.
+#[inline]
+pub(crate) fn prototype_shape_addr_of(shape: &Shape) -> Option<usize> {
+    shape.with_prototype(|prototype| prototype.map(|p| p.borrow().shape().to_addr_usize()))
+}
+
 /// Maximum prototype-chain depth cached for property reads and prototype accessor writes in
 /// inline caches (covers deep DOM chains such as `HTML*Element -> HTMLElement -> Element -> Node
 /// -> EventTarget -> Object`).
@@ -124,7 +130,7 @@ fn with_proto_chain_slot<R>(
                 return None;
             }
             proto.mark_as_prototype();
-            Some(f(&proto.properties().storage[slot_index]))
+            proto.properties().storage.get(slot_index).map(f)
         }),
         2 => shape.with_prototype(|p1| {
             let p1 = p1?.borrow();
@@ -139,7 +145,7 @@ fn with_proto_chain_slot<R>(
                     return None;
                 }
                 p2.mark_as_prototype();
-                Some(f(&p2.properties().storage[slot_index]))
+                p2.properties().storage.get(slot_index).map(f)
             })
         }),
         3 => shape.with_prototype(|p1| {
@@ -162,7 +168,7 @@ fn with_proto_chain_slot<R>(
                         return None;
                     }
                     p3.mark_as_prototype();
-                    Some(f(&p3.properties().storage[slot_index]))
+                    p3.properties().storage.get(slot_index).map(f)
                 })
             })
         }),
@@ -193,7 +199,7 @@ fn with_proto_chain_slot<R>(
                             return None;
                         }
                         p4.mark_as_prototype();
-                        Some(f(&p4.properties().storage[slot_index]))
+                        p4.properties().storage.get(slot_index).map(f)
                     })
                 })
             })
@@ -212,7 +218,7 @@ fn with_proto_chain_slot<R>(
                             return None;
                         }
                         proto.mark_as_prototype();
-                        Some(f(&proto.properties().storage[slot_index]))
+                        proto.properties().storage.get(slot_index).map(f)
                     }),
                     &[addr, ref rest @ ..] => shape.with_prototype(|proto| {
                         let proto = proto?.borrow();

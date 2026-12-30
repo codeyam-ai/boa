@@ -639,3 +639,34 @@ fn entry_for_dead_shape_never_hits_reused_address() {
     assert_eq!(ic.get(&live_shape), None);
     assert_eq!(ic.entry_count(), 0, "the dead entry is cleaned up");
 }
+
+#[test]
+fn accessor_mutating_receiver_prototype_does_not_corrupt_or_panic_ic() -> JsResult<()> {
+    let context = &mut Context::default();
+    let result = context.eval(Source::from_bytes(
+        r#"
+        // Exact Test262 built-ins/Object/prototype/__proto__/set-cycle-shadowed.js pattern:
+        // writing `__proto__` mutates the receiver's prototype to an empty object during `__set__`.
+        var root = {};
+        var intermediary = new Proxy(Object.create(root), {});
+        var leaf = Object.create(intermediary);
+        root.__proto__ = leaf;
+        const protoOk = Object.getPrototypeOf(root) === leaf;
+
+        // Getter that replaces receiver's prototype with an empty object during `__get__`.
+        const p = {
+            get flip() {
+                Object.setPrototypeOf(this, Object.create(null));
+                return 42;
+            }
+        };
+        const o = Object.create(p);
+        function readFlip(x) { return x.flip; }
+        const g1 = readFlip(o);
+        const g2 = readFlip(o);
+        protoOk && g1 === 42 && g2 === undefined;
+        "#,
+    ))?;
+    assert_eq!(result, JsValue::from(true));
+    Ok(())
+}

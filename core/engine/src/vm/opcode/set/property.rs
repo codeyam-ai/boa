@@ -91,6 +91,10 @@ fn set_by_name_value(
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
 
     let object_borrowed = object.borrow();
+    let before_shape_addr = object_borrowed.shape().to_addr_usize();
+    let before_proto_shape_addr =
+        crate::vm::inline_cache::prototype_shape_addr_of(object_borrowed.shape());
+    let before_epoch = boa_gc::collection_epoch();
     let before_transition = if same_receiver
         && object_borrowed.extensible
         && object_borrowed.shape().is_shared()
@@ -138,7 +142,19 @@ fn set_by_name_value(
         {
             ic.set_transition(&before_shape, shape, before_len, proto_shapes);
         } else if slot.is_cacheable() {
-            ic.set_with_table::<true>(shape, slot, &mut vm.megamorphic_cache);
+            // An accessor setter (such as `Object.prototype.__proto__`) can mutate
+            // `object`'s own shape or prototype during `__set__`, leaving `slot`
+            // stale for the post-call shape. Only cache accessor slots when the
+            // receiver's shape and direct prototype shape are unchanged.
+            let shape_unchanged = !slot.attributes.is_accessor_descriptor()
+                || (boa_gc::collection_epoch() == before_epoch
+                    && shape.to_addr_usize() == before_shape_addr
+                    && (!slot.attributes.contains(SlotAttributes::PROTOTYPE)
+                        || crate::vm::inline_cache::prototype_shape_addr_of(shape)
+                            == before_proto_shape_addr));
+            if shape_unchanged {
+                ic.set_with_table::<true>(shape, slot, &mut vm.megamorphic_cache);
+            }
         } else if slot
             .attributes
             .contains(SlotAttributes::PROTOTYPE | SlotAttributes::FOUND)
