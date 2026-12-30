@@ -1472,6 +1472,8 @@ impl IntrinsicObjects {
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct ObjectTemplates {
     iterator_result: ObjectTemplate,
+    data_property_descriptor: ObjectTemplate,
+    accessor_property_descriptor: ObjectTemplate,
     ordinary_object: ObjectTemplate,
     array: ObjectTemplate,
     number: ObjectTemplate,
@@ -1619,6 +1621,20 @@ impl ObjectTemplates {
             Attribute::WRITABLE | Attribute::CONFIGURABLE | Attribute::ENUMERABLE,
         );
 
+        let mut data_property_descriptor = ordinary_object.clone();
+        data_property_descriptor
+            .property(js_string!("value").into(), Attribute::all())
+            .property(js_string!("writable").into(), Attribute::all())
+            .property(js_string!("enumerable").into(), Attribute::all())
+            .property(js_string!("configurable").into(), Attribute::all());
+
+        let mut accessor_property_descriptor = ordinary_object.clone();
+        accessor_property_descriptor
+            .property(js_string!("get").into(), Attribute::all())
+            .property(js_string!("set").into(), Attribute::all())
+            .property(js_string!("enumerable").into(), Attribute::all())
+            .property(js_string!("configurable").into(), Attribute::all());
+
         let mut namespace = ObjectTemplate::new(root_shape);
         namespace.property(JsSymbol::to_string_tag().into(), Attribute::empty());
 
@@ -1647,6 +1663,8 @@ impl ObjectTemplates {
 
         Self {
             iterator_result,
+            data_property_descriptor,
+            accessor_property_descriptor,
             ordinary_object,
             array,
             number,
@@ -1681,6 +1699,16 @@ impl ObjectTemplates {
     /// 3. `"value"`: (`WRITABLE`, `CONFIGURABLE`, `ENUMERABLE`)
     pub(crate) const fn iterator_result(&self) -> &ObjectTemplate {
         &self.iterator_result
+    }
+
+    /// Cached data property descriptor template (`{ value, writable, enumerable, configurable }`).
+    pub(crate) const fn data_property_descriptor(&self) -> &ObjectTemplate {
+        &self.data_property_descriptor
+    }
+
+    /// Cached accessor property descriptor template (`{ get, set, enumerable, configurable }`).
+    pub(crate) const fn accessor_property_descriptor(&self) -> &ObjectTemplate {
+        &self.accessor_property_descriptor
     }
 
     /// Cached ordinary object template.

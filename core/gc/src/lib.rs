@@ -54,7 +54,7 @@ const SLAB_MAX_OBJ_ALIGN: usize = 16;
 const NUM_SIZE_CLASSES: usize = 20;
 const MIN_NURSERY_THRESHOLD: usize = 2 * 1_048_576;
 const MAX_NURSERY_THRESHOLD: usize = 8 * 1_048_576;
-const MIN_MAJOR_THRESHOLD: usize = 8 * 1_048_576;
+const MIN_MAJOR_THRESHOLD: usize = 16 * 1_048_576;
 const MIN_FREE_CHUNKS: usize = 16;
 const MAX_FREE_CHUNKS: usize = 64;
 const FAST_NURSERY_BUF_CAP: usize = 2048;
@@ -760,10 +760,12 @@ struct GcConfig {
 // TODO: Add a configure later
 impl GcConfig {
     const DEFAULT: Self = Self {
-        // Start major threshold at 8 MiB and young nursery at 2 MiB (V8-style young gen).
+        // Start major threshold at 16 MiB and young nursery at 2 MiB (V8-style young gen),
+        // targeting 2.5x live-set headroom (40% used-space ratio) to avoid major-GC thrashing
+        // during large script initialization while tab close still calls `force_collect()`.
         threshold: MIN_MAJOR_THRESHOLD,
         nursery_threshold: MIN_NURSERY_THRESHOLD,
-        used_space_percentage: 75,
+        used_space_percentage: 40,
     };
 
     #[inline]

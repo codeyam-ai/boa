@@ -239,6 +239,24 @@ pub(crate) enum LeafFastPath {
     SelectArgByThisMethod2 {
         method_ic: u16,
     },
+    /// Body is `return Object.prototype.toString.call(arg0).slice(start, end);`.
+    ObjectToStringSlice {
+        bind_idx: u16,
+        global_ic: u16,
+        start: i8,
+        end: i8,
+    },
+    /// Entry is `arg0.<prop> || ..., arg0.<prop>` or `return arg0.<prop> || ...;`:
+    /// if `arg0.<prop>` is a truthy data property, returns it without pushing a frame.
+    ReturnArgPropIfTruthy {
+        prop_ic: u16,
+    },
+    /// Entry is `arg[arg_idx] === outer_binding && ...` (void return):
+    /// if `arg[arg_idx] !== outer_binding`, returns `undefined` without pushing a frame.
+    GuardArgStrictEqEnv {
+        arg_idx: u8,
+        bind_idx: u16,
+    },
 }
 
 // SAFETY: Nothing in CodeBlockFlags needs tracing, so this is safe.
@@ -327,6 +345,10 @@ pub struct CodeBlock {
     /// Optional precompiled pure-integer micro-program for zero-frame execution.
     #[unsafe_ignore_trace]
     pub(crate) int_expr: Option<Box<super::int_expr::IntExprProgram>>,
+
+    /// Optional precompiled generic recursive `for..in` graph walker or ID-minter plan.
+    #[unsafe_ignore_trace]
+    pub(crate) graph_walk: Option<Box<super::graph_walk::GraphWalkMeta>>,
 
     /// Optional zero-frame simple property-initializing constructor pattern recognized at compile time.
     #[unsafe_ignore_trace]
@@ -417,6 +439,7 @@ impl CodeBlock {
             simple_param_regs: [0; 8],
             leaf_fast_path: LeafFastPath::None,
             int_expr: None,
+            graph_walk: None,
             leaf_ctor: LeafCtorFastPath::default(),
             this_mode: ThisMode::Global,
             mapped_arguments_binding_indices: ThinVec::new(),
@@ -478,19 +501,59 @@ impl CodeBlock {
                         body_span,
                         outer_scope,
                     } => {
-                        let utf16 = data
-                            .compiler
-                            .spanned_source_text
-                            .code_points_at(body_span)
-                            .expect("pre-scanned function body must have source text");
-                        let mut parser =
-                            boa_parser::Parser::new(boa_parser::Source::from_utf16(utf16));
-                        if data.compiler.strict {
-                            parser.set_strict();
-                        }
-                        let parsed_body = parser
-                            .parse_function_body(interner, false, false)
-                            .expect("pre-scanned function body must be valid ECMAScript");
+                        let linear_offset = body_span.start().pos();
+                        let parsed_body = if let Some(ascii) =
+                            data.compiler.spanned_source_text.ascii_at(body_span)
+                        {
+                            let mut parser = boa_parser::Parser::new_without_source(
+                                boa_parser::Source::from_utf8_slice(ascii),
+                                linear_offset,
+                            );
+                            if data.compiler.strict {
+                                parser.set_strict();
+                            }
+                            parser
+                                .parse_function_body(interner, false, false)
+                                .expect("pre-scanned function body must be valid ECMAScript")
+                        } else {
+                            let utf16 = data
+                                .compiler
+                                .spanned_source_text
+                                .code_points_at(body_span)
+                                .expect("pre-scanned function body must have source text");
+                            // Pre-scanned function bodies are validated as pure ASCII (`< 0x80`);
+                            // pack into a fast byte slice so `UTF8SliceInput` ASCII fast paths
+                            // and recursive pre-scanning apply even when the enclosing script
+                            // contains non-ASCII characters elsewhere.
+                            let mut stack_buf = [0u8; 4096];
+                            let mut heap_buf = Vec::new();
+                            let ascii_bytes: &[u8] = if utf16.len() <= stack_buf.len() {
+                                for (dst, &cu) in stack_buf.iter_mut().zip(utf16.iter()) {
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    {
+                                        *dst = cu as u8;
+                                    }
+                                }
+                                &stack_buf[..utf16.len()]
+                            } else {
+                                heap_buf.reserve(utf16.len());
+                                for &cu in utf16.iter() {
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    heap_buf.push(cu as u8);
+                                }
+                                &heap_buf
+                            };
+                            let mut parser = boa_parser::Parser::new_without_source(
+                                boa_parser::Source::from_utf8_slice(ascii_bytes),
+                                linear_offset,
+                            );
+                            if data.compiler.strict {
+                                parser.set_strict();
+                            }
+                            parser
+                                .parse_function_body(interner, false, false)
+                                .expect("pre-scanned function body must be valid ECMAScript")
+                        };
                         let dummy_pos = boa_ast::Position::new(1, 1);
                         let is_strict = data.compiler.strict || parsed_body.strict();
                         let mut decl = boa_ast::function::FunctionDeclaration::new(

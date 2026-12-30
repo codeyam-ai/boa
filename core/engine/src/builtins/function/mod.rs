@@ -181,6 +181,57 @@ unsafe impl Trace for ClassFieldDefinition {
     }}
 }
 
+/// Write-once, GC-traced cell holding the cached 1-slot binding-identifier
+/// [`EnvironmentStack`] for a named function expression (`function f() { ... }`).
+/// Once initialized, the inner `EnvironmentStack` lives at a fixed address inside
+/// the GC-pinned `OrdinaryFunction`, so fast inline frames can borrow it by pointer
+/// without cloning or RefCell borrow checks.
+#[derive(Debug, Finalize)]
+pub(crate) struct CachedBindingEnv(std::cell::OnceCell<EnvironmentStack>);
+
+impl CachedBindingEnv {
+    #[inline]
+    const fn new() -> Self {
+        Self(std::cell::OnceCell::new())
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> Option<&EnvironmentStack> {
+        self.0.get()
+    }
+
+    #[inline]
+    fn set(&self, env: EnvironmentStack) {
+        drop(self.0.set(env));
+    }
+}
+
+#[allow(unsafe_code)]
+unsafe impl Trace for CachedBindingEnv {
+    #[inline]
+    fn has_custom_finalizer() -> bool {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
+    custom_trace!(this, mark, {
+        if let Some(env) = this.0.get() {
+            mark(env);
+        }
+    });
+}
+
 /// Boa representation of a JavaScript Function Object.
 ///
 /// `FunctionBody` is specific to this interpreter, it will either be Rust code or JavaScript code
@@ -214,6 +265,11 @@ pub struct OrdinaryFunction {
     /// data property is an object on a shared constructor shape (both ES6 `class` and ES5 `function`).
     cached_instance_shape: GcRefCell<Option<CachedInstanceShape>>,
 
+    /// Cached 1-slot immutable binding-identifier environment stack for named function
+    /// expressions (`function f() { ... }`), avoiding a fresh `DeclarativeEnvironment`
+    /// GC allocation on every recursive invocation when outer scopes are unpoisoned.
+    pub(crate) cached_binding_env: CachedBindingEnv,
+
     /// When `true`, the own `"prototype"` data property has been deferred and will be
     /// materialized on first property/keys/extensibility/construct access.
     has_lazy_prototype: std::cell::Cell<bool>,
@@ -241,7 +297,7 @@ struct CachedInstanceShape {
     /// its realm's `%Function.prototype%` (whose `@@hasInstance` is non-writable & non-configurable).
     #[unsafe_ignore_trace]
     has_default_has_instance: bool,
-    instance_shape: WeakShape,
+    instance_shape: Option<WeakShape>,
     /// Pre-transitioned final [`Shape`] for [`crate::vm::code_block::LeafCtorFastPath`]
     /// when none of the initialized keys exist on the instance prototype chain.
     leaf_ctor_shape: Option<Shape>,
@@ -459,7 +515,7 @@ impl OrdinaryFunction {
         if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
             return None;
         }
-        entry.instance_shape.upgrade()
+        entry.instance_shape.as_ref()?.upgrade()
     }
 
     /// Validates and returns the cached final [`Shape`] for a zero-frame leaf constructor
@@ -538,6 +594,87 @@ impl OrdinaryFunction {
             || std::ptr::fn_addr_eq(ctor_obj.vtable().__get__, ctor_get)
     }
 
+    /// Lightweight refresh of `instanceof` metadata (`proto_obj_addr` and
+    /// `has_default_has_instance`) without creating or pruning `root_shape`
+    /// prototype transitions, preserving any existing cached `instance_shape`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refresh_has_instance_proto(&self, ctor_obj: &JsObject) -> Option<usize> {
+        if self.has_lazy_prototype.get() || !Self::has_ordinary_ctor_get(ctor_obj) {
+            return None;
+        }
+        let (ctor_shape_addr, proto_slot_index, proto_obj_addr, has_default_has_instance) = {
+            let borrowed = ctor_obj.borrow();
+            let shape = borrowed.shape();
+            if shape.is_unique() {
+                return None;
+            }
+            let proto_slot = shape.lookup(&PropertyKey::from(PROTOTYPE))?;
+            if proto_slot.attributes.is_accessor_descriptor() {
+                return None;
+            }
+            let proto_obj = borrowed.properties().storage[proto_slot.index as usize]
+                .as_object_borrowed()?;
+            let proto_obj_addr = std::ptr::from_ref(&**proto_obj.inner()) as usize;
+            let fn_proto = self
+                .realm
+                .intrinsics()
+                .constructors()
+                .function()
+                .prototype();
+            let hi_key = PropertyKey::Symbol(JsSymbol::has_instance());
+            let mut default_has_instance = false;
+            if shape.lookup(&hi_key).is_none() {
+                let mut cur_proto = shape.prototype();
+                let mut hops = 0u8;
+                while let Some(p) = cur_proto {
+                    if JsObject::equals(&p, &fn_proto) {
+                        default_has_instance = true;
+                        break;
+                    }
+                    hops += 1;
+                    if hops > 8
+                        || !std::ptr::fn_addr_eq(
+                            p.vtable().__get__,
+                            ORDINARY_INTERNAL_METHODS.__get__,
+                        )
+                    {
+                        break;
+                    }
+                    let pb = p.borrow();
+                    pb.mark_as_prototype();
+                    if pb.shape().lookup(&hi_key).is_some() {
+                        break;
+                    }
+                    cur_proto = pb.shape().prototype();
+                }
+            }
+            (
+                shape.to_addr_usize(),
+                proto_slot.index,
+                proto_obj_addr,
+                default_has_instance,
+            )
+        };
+        let mut slot = self.cached_instance_shape.borrow_mut();
+        let (prev_shape, prev_leaf) = match slot.as_ref() {
+            Some(prev) if prev.proto_obj_addr == proto_obj_addr => {
+                (prev.instance_shape.clone(), prev.leaf_ctor_shape.clone())
+            }
+            _ => (None, None),
+        };
+        *slot = Some(CachedInstanceShape {
+            epoch: boa_gc::collection_epoch(),
+            ctor_shape_addr,
+            proto_slot_index,
+            proto_obj_addr,
+            has_default_has_instance,
+            instance_shape: prev_shape,
+            leaf_ctor_shape: prev_leaf,
+        });
+        has_default_has_instance.then_some(proto_obj_addr)
+    }
+
     /// Recomputes and stores `cached_instance_shape` (initial shape, optional leaf-ctor
     /// final shape, and `instanceof` metadata) from `ctor_obj`'s current own `"prototype"`
     /// data property without executing JS.
@@ -570,12 +707,33 @@ impl OrdinaryFunction {
                 .constructors()
                 .function()
                 .prototype();
-            let default_has_instance = shape
-                .lookup(&PropertyKey::Symbol(JsSymbol::has_instance()))
-                .is_none()
-                && shape
-                    .prototype()
-                    .is_some_and(|p| JsObject::equals(&p, &fn_proto));
+            let hi_key = PropertyKey::Symbol(JsSymbol::has_instance());
+            let mut default_has_instance = false;
+            if shape.lookup(&hi_key).is_none() {
+                let mut cur_proto = shape.prototype();
+                let mut hops = 0u8;
+                while let Some(p) = cur_proto {
+                    if JsObject::equals(&p, &fn_proto) {
+                        default_has_instance = true;
+                        break;
+                    }
+                    hops += 1;
+                    if hops > 8
+                        || !std::ptr::fn_addr_eq(
+                            p.vtable().__get__,
+                            ORDINARY_INTERNAL_METHODS.__get__,
+                        )
+                    {
+                        break;
+                    }
+                    let pb = p.borrow();
+                    pb.mark_as_prototype();
+                    if pb.shape().lookup(&hi_key).is_some() {
+                        break;
+                    }
+                    cur_proto = pb.shape().prototype();
+                }
+            }
             (
                 shape.to_addr_usize(),
                 proto_slot.index,
@@ -596,7 +754,7 @@ impl OrdinaryFunction {
             proto_slot_index,
             proto_obj_addr,
             has_default_has_instance,
-            instance_shape: weak_shape,
+            instance_shape: Some(weak_shape),
             leaf_ctor_shape: leaf_ctor_shape.clone(),
         });
         Some((
@@ -679,6 +837,7 @@ impl OrdinaryFunction {
             fields: ThinVec::default(),
             private_methods: ThinVec::default(),
             cached_instance_shape: GcRefCell::new(None),
+            cached_binding_env: CachedBindingEnv::new(),
             has_lazy_prototype: std::cell::Cell::new(false),
         }
     }
@@ -1158,7 +1317,7 @@ impl BuiltInFunctionObject {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-function.prototype.apply
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Function/apply
-    fn apply(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    pub(crate) fn apply(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         // 1. Let func be the this value.
         // 2. If IsCallable(func) is false, throw a TypeError exception.
         let func = this.as_callable().ok_or_else(|| {
@@ -1349,8 +1508,8 @@ impl BuiltInFunctionObject {
             .ok_or_else(|| JsNativeError::typ().with_message("not a function"))?;
 
         let code = function.codeblock();
-        if let Some(code_points) = code.source_info().text_spanned().to_code_points() {
-            return Ok(JsString::from(code_points).into());
+        if let Some(src) = code.source_info().text_spanned().to_js_string() {
+            return Ok(src.into());
         }
 
         Ok(js_string!(
@@ -1423,6 +1582,27 @@ pub(crate) fn set_function_name(
         // todo: implement [[InitialName]] for builtins
     }
 
+    // Fast path for freshly-created functions whose shape is still one of the built-in
+    // function templates (`"length"` at slot 0, `"name"` at slot 1 with
+    // `READONLY | NON_ENUMERABLE | CONFIGURABLE`): overwrite slot 1 directly.
+    if std::ptr::fn_addr_eq(
+        function.vtable().__define_own_property__,
+        ORDINARY_INTERNAL_METHODS.__define_own_property__,
+    ) {
+        let templates = context.intrinsics().templates();
+        let mut borrowed = function.borrow_mut();
+        let shape_addr = borrowed.shape().to_addr_usize();
+        if shape_addr == templates.function().shape().to_addr_usize()
+            || shape_addr == templates.function_with_prototype().shape().to_addr_usize()
+            || shape_addr == templates.async_function().shape().to_addr_usize()
+            || shape_addr == templates.generator_function().shape().to_addr_usize()
+            || shape_addr == templates.async_generator_function().shape().to_addr_usize()
+        {
+            borrowed.properties_mut().storage[1] = JsValue::new(name);
+            return Ok(());
+        }
+    }
+
     // 6. Return ! DefinePropertyOrThrow(F, "name", PropertyDescriptor { [[Value]]: name,
     // [[Writable]]: false, [[Enumerable]]: false, [[Configurable]]: true }).
     function
@@ -1475,8 +1655,25 @@ pub(crate) fn function_call(
     }
 
     let code = function.code.clone();
-    let environments = function.environments.clone();
     let script_or_module = function.script_or_module.clone();
+    let global_env = realm.environment();
+    let can_cache_binding_env = !code.is_lazy()
+        && code.has_binding_identifier()
+        && !code.has_function_scope()
+        && !global_env.poisoned()
+        && !global_env.with()
+        && !function.environments.has_object_environment()
+        && function
+            .environments
+            .current_declarative_ref(global_env)
+            .is_none_or(|e| !e.poisoned() && !e.with());
+    let (environments, used_cached_binding_env) = if can_cache_binding_env
+        && let Some(cached) = function.cached_binding_env.get()
+    {
+        (cached.clone(), true)
+    } else {
+        (function.environments.clone(), false)
+    };
 
     drop(function);
 
@@ -1489,6 +1686,37 @@ pub(crate) fn function_call(
     } else {
         code
     };
+
+    if code
+        .graph_walk
+        .as_deref()
+        .is_some_and(crate::vm::graph_walk::GraphWalkMeta::is_clone)
+    {
+        if context.vm.skip_graph_clone_once {
+            context.vm.skip_graph_clone_once = false;
+        } else {
+            let stack_len = context.vm.stack.stack.len();
+            let base = stack_len - argument_count - 2;
+            let call_args: Vec<JsValue> = context.vm.stack.stack[base + 2..stack_len].to_vec();
+            let clone_fn_val = JsValue::new(function_object.clone());
+            let realm_addr = realm.addr() as usize;
+            let ic_epoch = boa_gc::collection_epoch();
+            if let Some(res) = crate::vm::graph_walk::try_exec_for_in_graph_clone(
+                &code,
+                &environments,
+                &clone_fn_val,
+                &call_args,
+                realm_addr,
+                ic_epoch,
+                context.context(),
+            ) {
+                context.vm.stack.stack.truncate(base);
+                let val = res?;
+                context.vm.stack.push(val);
+                return Ok(CallValue::Complete);
+            }
+        }
+    }
 
     let env_fp = environments.len() as u32;
 
@@ -1550,15 +1778,29 @@ pub(crate) fn function_call(
     let mut last_env = 0;
 
     if has_binding_identifier {
-        let frame = context.vm.frame_mut();
-        let global = frame.realm.environment();
-        let index = frame.environments.push_lexical(1, global);
-        frame.environments.put_lexical_value(
-            BindingLocatorScope::Stack(index),
-            0,
-            function_object.clone().into(),
-            global,
-        );
+        if !used_cached_binding_env {
+            let frame = context.vm.frame_mut();
+            let global = frame.realm.environment();
+            let index = frame.environments.push_lexical(1, global);
+            frame.environments.put_lexical_value(
+                BindingLocatorScope::Stack(index),
+                0,
+                function_object.clone().into(),
+                global,
+            );
+            if !has_function_scope
+                && !global.poisoned()
+                && !global.with()
+                && !frame.environments.has_object_environment()
+                && frame
+                    .environments
+                    .current_declarative_ref(global)
+                    .is_some_and(|e| !e.poisoned() && !e.with())
+                && let Some(func) = function_object.downcast_ref::<OrdinaryFunction>()
+            {
+                func.cached_binding_env.set(frame.environments.clone());
+            }
+        }
         last_env += 1;
     }
 

@@ -29,6 +29,7 @@ impl ByteCompiler<'_> {
         label: Option<Sym>,
         use_expr: bool,
     ) {
+        self.has_loop = true;
         let using_kind = match for_loop.init() {
             Some(ForLoopInitializer::Lexical(decl)) => decl.declaration().using_kind(),
             _ => None,
@@ -521,6 +522,7 @@ impl ByteCompiler<'_> {
         label: Option<Sym>,
         use_expr: bool,
     ) {
+        self.has_loop = true;
         // Handle https://tc39.es/ecma262/#prod-annexB-ForInOfStatement
         if let IterableLoopInitializer::Var(var) = for_in_loop.initializer()
             && let Binding::Identifier(ident) = var.binding()
@@ -556,7 +558,7 @@ impl ByteCompiler<'_> {
 
         let outer_scope = self.push_declarative_scope(for_in_loop.scope());
 
-        // For let/const with a local identifier binding, emit iterator_value
+        // For let/const/var with a local identifier binding, emit iterator_value
         // directly into the binding's persistent register to avoid a Move.
         if let IterableLoopInitializer::Let(Binding::Identifier(ident))
         | IterableLoopInitializer::Const(Binding::Identifier(ident)) = for_in_loop.initializer()
@@ -567,6 +569,15 @@ impl ByteCompiler<'_> {
             let reg = self.register_allocator.alloc_persistent();
             self.local_binding_registers.insert(binding, reg.index());
             self.bytecode.emit_iterator_value(reg.variable());
+        } else if !self.in_with
+            && let IterableLoopInitializer::Var(decl) = for_in_loop.initializer()
+            && let Binding::Identifier(ident) = decl.binding()
+            && let ident = ident.to_js_string(self.interner())
+            && let binding = self.lexical_scope.get_identifier_reference(ident)
+            && binding.local()
+            && let Some(&reg_idx) = self.local_binding_registers.get(&binding)
+        {
+            self.bytecode.emit_iterator_value(reg_idx.into());
         } else {
             let value = self.register_allocator.alloc();
             self.bytecode.emit_iterator_value(value.variable());
@@ -630,6 +641,7 @@ impl ByteCompiler<'_> {
         label: Option<Sym>,
         use_expr: bool,
     ) {
+        self.has_loop = true;
         let outer_scope = self.push_declarative_scope(for_of_loop.iterable_scope());
         let object = self.register_allocator.alloc();
         self.compile_expr(for_of_loop.iterable(), &object);
@@ -849,6 +861,7 @@ impl ByteCompiler<'_> {
         label: Option<Sym>,
         use_expr: bool,
     ) {
+        self.has_loop = true;
         // Hoist loop-invariant constants from the condition.
         let hoisted = self.try_hoist_loop_condition(Some(while_loop.condition()));
 
@@ -876,6 +889,7 @@ impl ByteCompiler<'_> {
         label: Option<Sym>,
         use_expr: bool,
     ) {
+        self.has_loop = true;
         // Hoist loop-invariant constants from the condition.
         let hoisted = self.try_hoist_loop_condition(Some(do_while_loop.cond()));
 

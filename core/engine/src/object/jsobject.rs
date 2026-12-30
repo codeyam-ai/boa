@@ -543,6 +543,46 @@ impl JsObject {
         self.is::<OrdinaryObject>()
     }
 
+    /// Checks whether this is an ordinary object with unmodified ordinary internal methods.
+    #[inline]
+    #[must_use]
+    pub fn is_plain_ordinary(&self) -> bool {
+        self.is::<OrdinaryObject>()
+            && fn_addr_eq(self.vtable().__get__, ORDINARY_INTERNAL_METHODS.__get__)
+            && fn_addr_eq(
+                self.vtable().__get_own_property__,
+                ORDINARY_INTERNAL_METHODS.__get_own_property__,
+            )
+            && fn_addr_eq(
+                self.vtable().__own_property_keys__,
+                ORDINARY_INTERNAL_METHODS.__own_property_keys__,
+            )
+    }
+
+    /// Returns a pointer-identity address for this object's backing GC allocation.
+    #[inline]
+    #[must_use]
+    pub fn ptr_addr(&self) -> usize {
+        std::ptr::from_ref(self.inner.as_ref()) as usize
+    }
+
+    /// Inserts or overwrites a writable, enumerable, configurable own data property.
+    #[inline]
+    pub fn insert_ordinary_data(&self, key: PropertyKey, value: JsValue) {
+        self.borrow_mut()
+            .properties_mut()
+            .insert_ordinary_data(key, value);
+    }
+
+    /// Populates contiguous dense indexed elements and sets the `"length"` slot
+    /// on a freshly created default-shape `Array`.
+    #[inline]
+    pub fn set_dense_array_elements(&self, elements: Vec<JsValue>, len: u32) {
+        self.borrow_mut()
+            .properties_mut()
+            .set_dense_array_elements(elements, len);
+    }
+
     /// Checks if it's an `Array` object.
     ///
     /// # Examples
@@ -802,6 +842,141 @@ impl JsObject {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-topropertydescriptor
     pub fn to_property_descriptor(&self, context: &mut Context) -> JsResult<PropertyDescriptor> {
+        // Fast path: ordinary descriptor object whose prototype is `null` or `%Object.prototype%`
+        // (with no descriptor keys defined on `%Object.prototype%`) and no accessor own fields.
+        if fn_addr_eq(
+            self.vtable().__get__,
+            ORDINARY_INTERNAL_METHODS.__get__,
+        ) && fn_addr_eq(
+            self.vtable().__has_property__,
+            ORDINARY_INTERNAL_METHODS.__has_property__,
+        ) {
+            let obj_proto = context
+                .intrinsics()
+                .constructors()
+                .object()
+                .prototype_ref();
+            let proto_clean = {
+                let b = self.borrow();
+                b.shape().with_prototype(|p| match p {
+                    None => true,
+                    Some(p) if Self::equals(p, obj_proto) => {
+                        let epoch = boa_gc::collection_epoch();
+                        let realm_addr = context.vm.frame().realm.addr() as usize;
+                        if context.vm.obj_proto_no_desc_epoch.get() == epoch
+                            && context.vm.obj_proto_no_desc_realm.get() == realm_addr
+                        {
+                            context.vm.obj_proto_no_desc_val.get()
+                        } else {
+                            let pb = p.borrow();
+                            pb.mark_as_prototype();
+                            let ps = pb.shape();
+                            let ok = ps.lookup(&PropertyKey::String(js_string!("enumerable"))).is_none()
+                                && ps.lookup(&PropertyKey::String(js_string!("configurable"))).is_none()
+                                && ps.lookup(&PropertyKey::String(js_string!("value"))).is_none()
+                                && ps.lookup(&PropertyKey::String(js_string!("writable"))).is_none()
+                                && ps.lookup(&PropertyKey::String(js_string!("get"))).is_none()
+                                && ps.lookup(&PropertyKey::String(js_string!("set"))).is_none();
+                            context.vm.obj_proto_no_desc_epoch.set(epoch);
+                            context.vm.obj_proto_no_desc_realm.set(realm_addr);
+                            context.vm.obj_proto_no_desc_val.set(ok);
+                            ok
+                        }
+                    }
+                    _ => false,
+                })
+            };
+            if proto_clean {
+                let mut hit_accessor = false;
+                let mut enumerable: Option<bool> = None;
+                let mut configurable: Option<bool> = None;
+                let mut value: Option<JsValue> = None;
+                let mut writable: Option<bool> = None;
+                let mut get: Option<JsValue> = None;
+                let mut set: Option<JsValue> = None;
+                {
+                    let b = self.borrow();
+                    let props = b.properties();
+                    props.shape.for_each_property(|key, slot| {
+                        let PropertyKey::String(s) = key else {
+                            return true;
+                        };
+                        let matched = if s == &crate::js_str!("value") {
+                            Some(0u8)
+                        } else if s == &crate::js_str!("writable") {
+                            Some(1u8)
+                        } else if s == &crate::js_str!("enumerable") {
+                            Some(2u8)
+                        } else if s == &crate::js_str!("configurable") {
+                            Some(3u8)
+                        } else if s == &crate::js_str!("get") {
+                            Some(4u8)
+                        } else if s == &crate::js_str!("set") {
+                            Some(5u8)
+                        } else {
+                            None
+                        };
+                        let Some(field) = matched else {
+                            return true;
+                        };
+                        if slot.attributes.is_accessor_descriptor() {
+                            hit_accessor = true;
+                            return false;
+                        }
+                        let v = &props.storage[slot.index as usize];
+                        match field {
+                            0 => value = Some(v.clone()),
+                            1 => writable = Some(v.to_boolean()),
+                            2 => enumerable = Some(v.to_boolean()),
+                            3 => configurable = Some(v.to_boolean()),
+                            4 => get = Some(v.clone()),
+                            5 => set = Some(v.clone()),
+                            _ => unreachable!(),
+                        }
+                        true
+                    });
+                }
+                if !hit_accessor {
+                    if let Some(ref getter) = get
+                        && !getter.is_undefined()
+                        && getter.as_object_borrowed().is_none_or(|o| !o.is_callable())
+                    {
+                        return Err(JsNativeError::typ()
+                            .with_message("Property descriptor getter must be callable")
+                            .into());
+                    }
+                    if let Some(ref setter) = set
+                        && !setter.is_undefined()
+                        && setter.as_object_borrowed().is_none_or(|o| !o.is_callable())
+                    {
+                        return Err(JsNativeError::typ()
+                            .with_message("Property descriptor setter must be callable")
+                            .into());
+                    }
+                    if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some())
+                    {
+                        return Err(JsNativeError::typ()
+                            .with_message(
+                                "Invalid property descriptor.\
+Cannot both specify accessors and a value or writable attribute",
+                            )
+                            .into());
+                    }
+                    let mut desc = PropertyDescriptor::builder()
+                        .maybe_enumerable(enumerable)
+                        .maybe_configurable(configurable);
+                    if let Some(v) = value {
+                        desc = desc.value(v);
+                    }
+                    if let Some(w) = writable {
+                        desc = desc.writable(w);
+                    }
+                    desc = desc.maybe_get(get).maybe_set(set);
+                    return Ok(desc.build());
+                }
+            }
+        }
+
         // 1 is implemented on the method `to_property_descriptor` of value
 
         // 2. Let desc be a new Property Descriptor that initially has no fields.

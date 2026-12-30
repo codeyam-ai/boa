@@ -36,12 +36,27 @@ use thin_vec::ThinVec;
 /// instead of falling back to a hash-backed `SparseElement` map.
 const HOLEY_DENSE_I32_MAX_GAP: u32 = 64;
 
+/// Maximum index allowed in `HoleyDenseElement` flat storage before falling back to
+/// `SparseElement(FxHashMap)`. Keeps integer-keyed lookup tables (`visited[id] = true`,
+/// memo tables, etc.) at O(1) slice indexing without hashing or rehashing.
+const HOLEY_DENSE_ELEMENT_MAX_INDEX: u32 = 16_384;
+
 /// Contiguous hole-aware `i32` array storage for mostly-dense integer arrays with
 /// small gaps (such as SHA-1 / MD5 padded message word buffers).
 #[derive(Debug, Finalize)]
 pub struct HoleyDenseI32Data {
     /// Contiguous elements where `None` represents an ECMAScript array hole.
     pub(crate) elements: ThinVec<Option<i32>>,
+    /// Exact count of present (`Some`) entries for O(1) `is_empty()` and `ExactSizeIterator::len()`.
+    pub(crate) count: usize,
+}
+
+/// Contiguous hole-aware `JsValue` storage for small integer-keyed objects and sparse arrays
+/// (e.g. visited maps, memo tables) avoiding `FxHashMap` hashing and rehashing overhead.
+#[derive(Debug, Trace, Finalize)]
+pub struct HoleyDenseElementData {
+    /// Contiguous elements where `None` represents a missing index / hole.
+    pub(crate) elements: Vec<Option<JsValue>>,
     /// Exact count of present (`Some`) entries for O(1) `is_empty()` and `ExactSizeIterator::len()`.
     pub(crate) count: usize,
 }
@@ -60,6 +75,9 @@ pub enum IndexedProperties {
 
     /// Contiguous `i32` storage that preserves holes (`None`) without hashing.
     HoleyDenseI32(Box<HoleyDenseI32Data>),
+
+    /// Contiguous `JsValue` storage that preserves holes (`None`) without hashing.
+    HoleyDenseElement(Box<HoleyDenseElementData>),
 
     /// Sparse storage that only keeps element values.
     SparseElement(Box<FxHashMap<u32, JsValue>>),
@@ -96,6 +114,7 @@ unsafe impl Trace for IndexedProperties {
         match this {
             Self::DenseI32(_) | Self::DenseF64(_) | Self::HoleyDenseI32(_) => {}
             Self::DenseElement(v) => mark(v),
+            Self::HoleyDenseElement(h) => mark(h),
             Self::SparseElement(m) => mark(m),
             Self::SparseProperty(m) => mark(m),
         }
@@ -128,6 +147,7 @@ impl IndexedProperties {
             Self::DenseF64(vec) => vec.is_empty(),
             Self::DenseElement(vec) => vec.is_empty(),
             Self::HoleyDenseI32(h) => h.count == 0,
+            Self::HoleyDenseElement(h) => h.count == 0,
             Self::SparseElement(map) => map.is_empty(),
             Self::SparseProperty(map) => map.is_empty(),
         }
@@ -140,7 +160,10 @@ impl IndexedProperties {
             Self::DenseI32(vec) => Some(vec.len()),
             Self::DenseF64(vec) => Some(vec.len()),
             Self::DenseElement(vec) => Some(vec.len()),
-            Self::HoleyDenseI32(_) | Self::SparseElement(_) | Self::SparseProperty(_) => None,
+            Self::HoleyDenseI32(_)
+            | Self::HoleyDenseElement(_)
+            | Self::SparseElement(_)
+            | Self::SparseProperty(_) => None,
         }
     }
 
@@ -173,6 +196,7 @@ impl IndexedProperties {
             Self::DenseF64(vec) => vec.get(key as usize).copied()?.into(),
             Self::DenseElement(vec) => vec.get(key as usize)?.clone(),
             Self::HoleyDenseI32(h) => (*h.elements.get(key as usize)?)?.into(),
+            Self::HoleyDenseElement(h) => h.elements.get(key as usize)?.as_ref()?.clone(),
             Self::SparseElement(map) => map.get(&key)?.clone(),
             Self::SparseProperty(map) => return map.get(&key).cloned(),
         };
@@ -240,6 +264,24 @@ impl IndexedProperties {
                                 .enumerable(true)
                                 .configurable(true)
                                 .value(JsValue::from(i))
+                                .build(),
+                        )
+                    })
+                })
+                .collect(),
+            Self::HoleyDenseElement(h) => h
+                .elements
+                .iter()
+                .enumerate()
+                .filter_map(|(index, v)| {
+                    v.as_ref().map(|val| {
+                        (
+                            index as u32,
+                            PropertyDescriptorBuilder::new()
+                                .writable(true)
+                                .enumerable(true)
+                                .configurable(true)
+                                .value(val.clone())
                                 .build(),
                         )
                     })
@@ -436,6 +478,32 @@ impl IndexedProperties {
                 *self = Self::SparseElement(Box::new(values));
                 replaced
             }
+            Self::HoleyDenseElement(h) => {
+                if key < HOLEY_DENSE_ELEMENT_MAX_INDEX {
+                    let idx = key as usize;
+                    if idx < h.elements.len() {
+                        let replaced = h.elements[idx].replace(value.clone()).is_some();
+                        if !replaced {
+                            h.count += 1;
+                        }
+                        return replaced;
+                    }
+                    let new_len = idx + 1;
+                    h.elements.resize(new_len, None);
+                    h.elements[idx] = Some(value.clone());
+                    h.count += 1;
+                    return false;
+                }
+                let mut values: FxHashMap<u32, JsValue> = h
+                    .elements
+                    .drain(..)
+                    .enumerate()
+                    .filter_map(|(i, v)| v.map(|val| (i as u32, val)))
+                    .collect();
+                let replaced = values.insert(key, value.clone()).is_some();
+                *self = Self::SparseElement(Box::new(values));
+                replaced
+            }
             // Creating a hole: transition dense storage into sparse element storage.
             Self::DenseI32(vec) => {
                 let mut values = Self::convert_dense_to_sparse_values(vec);
@@ -474,6 +542,15 @@ impl IndexedProperties {
             IndexedProperties::DenseF64(vec) => Self::convert_dense_to_sparse_values(vec),
             IndexedProperties::DenseElement(vec) => Self::convert_dense_to_sparse_values(vec),
             IndexedProperties::HoleyDenseI32(h) => {
+                if let Some(slot) = h.elements.get_mut(key as usize)
+                    && slot.take().is_some()
+                {
+                    h.count -= 1;
+                    return true;
+                }
+                return false;
+            }
+            IndexedProperties::HoleyDenseElement(h) => {
                 if let Some(slot) = h.elements.get_mut(key as usize)
                     && slot.take().is_some()
                 {
@@ -525,6 +602,16 @@ impl IndexedProperties {
                     false
                 }
             }
+            Self::HoleyDenseElement(h) => {
+                if let Some(slot) = h.elements.get_mut(key as usize)
+                    && slot.take().is_some()
+                {
+                    h.count -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
             // Slow Paths: non-contiguous storage.
             Self::SparseElement(map) => map.remove(&key).is_some(),
             Self::SparseProperty(map) => map.remove(&key).is_some(),
@@ -533,12 +620,17 @@ impl IndexedProperties {
     }
 
     /// Check if we contain the key to a property descriptor.
-    fn contains_key(&self, key: u32) -> bool {
+    /// Returns `true` if `key` is stored in these indexed properties.
+    #[inline]
+    pub(crate) fn contains_key(&self, key: u32) -> bool {
         match self {
             Self::DenseI32(vec) => (0..vec.len() as u32).contains(&key),
             Self::DenseF64(vec) => (0..vec.len() as u32).contains(&key),
             Self::DenseElement(vec) => (0..vec.len() as u32).contains(&key),
             Self::HoleyDenseI32(h) => h.elements.get(key as usize).is_some_and(Option::is_some),
+            Self::HoleyDenseElement(h) => {
+                h.elements.get(key as usize).is_some_and(Option::is_some)
+            }
             Self::SparseElement(map) => map.contains_key(&key),
             Self::SparseProperty(map) => map.contains_key(&key),
         }
@@ -582,7 +674,10 @@ impl IndexedProperties {
                 push_tracked(vec, value.clone());
                 true
             }
-            Self::HoleyDenseI32(_) | Self::SparseElement(_) | Self::SparseProperty(_) => false,
+            Self::HoleyDenseI32(_)
+            | Self::HoleyDenseElement(_)
+            | Self::SparseElement(_)
+            | Self::SparseProperty(_) => false,
         }
     }
 
@@ -593,7 +688,10 @@ impl IndexedProperties {
             Self::DenseI32(vec) => vec.pop().map(JsValue::from),
             Self::DenseF64(vec) => vec.pop().map(JsValue::from),
             Self::DenseElement(vec) => vec.pop(),
-            Self::HoleyDenseI32(_) | Self::SparseElement(_) | Self::SparseProperty(_) => None,
+            Self::HoleyDenseI32(_)
+            | Self::HoleyDenseElement(_)
+            | Self::SparseElement(_)
+            | Self::SparseProperty(_) => None,
         }
     }
 
@@ -635,6 +733,15 @@ impl IndexedProperties {
                         .collect(),
                 ));
             }
+            Self::HoleyDenseElement(h) => {
+                *self = Self::SparseElement(Box::new(
+                    h.elements
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| v.as_ref().map(|val| (i as u32, val.clone())))
+                        .collect(),
+                ));
+            }
             _ => {}
         }
     }
@@ -646,6 +753,9 @@ impl IndexedProperties {
             Self::DenseElement(vec) => IndexProperties::DenseElement(vec.iter().enumerate()),
             Self::HoleyDenseI32(h) => {
                 IndexProperties::HoleyDenseI32(h.elements.iter().enumerate(), h.count)
+            }
+            Self::HoleyDenseElement(h) => {
+                IndexProperties::HoleyDenseElement(h.elements.iter().enumerate(), h.count)
             }
             Self::SparseElement(map) => IndexProperties::SparseElement(map.iter()),
             Self::SparseProperty(map) => IndexProperties::SparseProperty(map.iter()),
@@ -660,6 +770,9 @@ impl IndexedProperties {
             Self::HoleyDenseI32(h) => {
                 IndexPropertyKeys::HoleyDenseI32(h.elements.iter().enumerate(), h.count)
             }
+            Self::HoleyDenseElement(h) => {
+                IndexPropertyKeys::HoleyDenseElement(h.elements.iter().enumerate(), h.count)
+            }
             Self::SparseElement(map) => IndexPropertyKeys::SparseElement(map.keys()),
             Self::SparseProperty(map) => IndexPropertyKeys::SparseProperty(map.keys()),
         }
@@ -672,6 +785,9 @@ impl IndexedProperties {
             Self::DenseElement(vec) => IndexPropertyValues::DenseElement(vec.iter()),
             Self::HoleyDenseI32(h) => {
                 IndexPropertyValues::HoleyDenseI32(h.elements.iter(), h.count)
+            }
+            Self::HoleyDenseElement(h) => {
+                IndexPropertyValues::HoleyDenseElement(h.elements.iter(), h.count)
             }
             Self::SparseElement(map) => IndexPropertyValues::SparseElement(map.values()),
             Self::SparseProperty(map) => IndexPropertyValues::SparseProperty(map.values()),
@@ -859,13 +975,25 @@ impl PropertyMap {
             return true;
         }
 
+        self.insert_new_with_slot(key, property, out_slot);
+        false
+    }
+
+    /// Inserts a non-index property known not to exist in `self.shape`, avoiding a second lookup.
+    #[inline]
+    pub(crate) fn insert_new_with_slot(
+        &mut self,
+        key: &PropertyKey,
+        property: PropertyDescriptor,
+        out_slot: &mut Slot,
+    ) {
+        let attributes = property.to_slot_attributes();
         let transition_key = TransitionKey {
             property_key: key.clone(),
             attributes,
         };
         self.shape = self.shape.insert_property_transition(transition_key);
 
-        // Make Sure that if we are inserting, it has the correct slot index.
         debug_assert_eq!(
             self.shape.lookup(key),
             Some(Slot {
@@ -897,8 +1025,6 @@ impl PropertyMap {
             self.storage
                 .push(property.value().cloned().unwrap_or_default());
         }
-
-        false
     }
 
     /// Remove the property with the given key from the [`PropertyMap`].
@@ -939,6 +1065,9 @@ impl PropertyMap {
             IndexedProperties::HoleyDenseI32(h) => {
                 h.elements.get(index).copied().flatten().map(JsValue::from)
             }
+            IndexedProperties::HoleyDenseElement(h) => {
+                h.elements.get(index).and_then(Option::as_ref).cloned()
+            }
             IndexedProperties::SparseProperty(_) | IndexedProperties::SparseElement(_) => None,
         }
     }
@@ -975,12 +1104,74 @@ impl PropertyMap {
                 _ if proto_has_no_indices => Some(JsValue::undefined()),
                 _ => None,
             },
+            IndexedProperties::HoleyDenseElement(h) => match h.elements.get(idx) {
+                Some(Some(v)) => Some(v.clone()),
+                _ if proto_has_no_indices => Some(JsValue::undefined()),
+                _ => None,
+            },
             IndexedProperties::SparseElement(map) => match map.get(&index) {
                 Some(v) => Some(v.clone()),
                 None if proto_has_no_indices => Some(JsValue::undefined()),
                 None => None,
             },
             IndexedProperties::SparseProperty(_) => None,
+        }
+    }
+
+    /// Fast-path `obj[index] = value` for an extensible ordinary non-Array object whose
+    /// prototype chain has no indexed properties. Returns `false` when `SparseProperty`
+    /// descriptors may enforce non-writable/accessor semantics and the caller must fall back
+    /// to `ordinary_set`.
+    #[inline]
+    pub(crate) fn set_ordinary_indexed_value(&mut self, key: u32, value: &JsValue) -> bool {
+        match &mut self.indexed_properties {
+            IndexedProperties::HoleyDenseElement(h) if key < HOLEY_DENSE_ELEMENT_MAX_INDEX => {
+                let idx = key as usize;
+                if idx < h.elements.len() {
+                    if h.elements[idx].replace(value.clone()).is_none() {
+                        h.count += 1;
+                    }
+                    return true;
+                }
+                let new_len = idx + 1;
+                h.elements.resize(new_len, None);
+                h.elements[idx] = Some(value.clone());
+                h.count += 1;
+                true
+            }
+            IndexedProperties::SparseElement(map) => {
+                map.insert(key, value.clone());
+                true
+            }
+            IndexedProperties::SparseProperty(_) => false,
+            IndexedProperties::DenseI32(vec)
+                if vec.is_empty() && key > 0 && key < HOLEY_DENSE_ELEMENT_MAX_INDEX =>
+            {
+                let mut elements = vec![None; key as usize + 1];
+                elements[key as usize] = Some(value.clone());
+                self.indexed_properties = IndexedProperties::HoleyDenseElement(Box::new(
+                    HoleyDenseElementData { elements, count: 1 },
+                ));
+                true
+            }
+            IndexedProperties::DenseI32(vec) if vec.is_empty() && key > 0 => {
+                let mut map = FxHashMap::default();
+                map.insert(key, value.clone());
+                self.indexed_properties = IndexedProperties::SparseElement(Box::new(map));
+                true
+            }
+            _ => {
+                self.indexed_properties.insert(
+                    key,
+                    PropertyDescriptorBuilder::new()
+                        .value(value.clone())
+                        .writable(true)
+                        .enumerable(true)
+                        .configurable(true)
+                        .build(),
+                );
+                true
+            }
         }
     }
 
@@ -1068,6 +1259,13 @@ impl PropertyMap {
                 *slot = Some(n);
                 true
             }
+            IndexedProperties::HoleyDenseElement(h) => {
+                let Some(slot @ Some(_)) = h.elements.get_mut(index) else {
+                    return false;
+                };
+                *slot = Some(value.clone());
+                true
+            }
             IndexedProperties::SparseProperty(_) | IndexedProperties::SparseElement(_) => false,
         }
     }
@@ -1083,6 +1281,7 @@ impl PropertyMap {
             }
             IndexedProperties::DenseElement(properties) => Some(properties.clone()),
             IndexedProperties::HoleyDenseI32(_)
+            | IndexedProperties::HoleyDenseElement(_)
             | IndexedProperties::SparseProperty(_)
             | IndexedProperties::SparseElement(_) => None,
         }
@@ -1137,6 +1336,163 @@ impl PropertyMap {
 
         false
     }
+
+    /// Visits every own enumerable string data property in insertion order without
+    /// allocating `PropertyDescriptor`s. Returns `false` if any own enumerable string
+    /// property is an accessor or if `f` returns `false`.
+    #[inline]
+    pub fn for_each_enumerable_string_data(
+        &self,
+        mut f: impl FnMut(&crate::JsString, &JsValue) -> bool,
+    ) -> bool {
+        let mut ok = true;
+        self.shape.for_each_property(|key, slot| {
+            if let PropertyKey::String(s) = key
+                && slot.attributes.contains(SlotAttributes::ENUMERABLE)
+            {
+                if slot.attributes.is_accessor_descriptor() {
+                    ok = false;
+                    return false;
+                }
+                let val = &self.storage[slot.index as usize];
+                if !f(s, val) {
+                    ok = false;
+                    return false;
+                }
+            }
+            true
+        });
+        ok
+    }
+
+    /// Visits every own enumerable indexed data property in ascending `u32` order.
+    /// Returns `false` if any own enumerable indexed property is an accessor or if `f` returns `false`.
+    pub fn for_each_enumerable_index_data(
+        &self,
+        mut f: impl FnMut(u32, &JsValue) -> bool,
+    ) -> bool {
+        match &self.indexed_properties {
+            IndexedProperties::DenseI32(vec) => {
+                for (i, &n) in vec.iter().enumerate() {
+                    let v = JsValue::from(n);
+                    if !f(i as u32, &v) {
+                        return false;
+                    }
+                }
+                true
+            }
+            IndexedProperties::DenseF64(vec) => {
+                for (i, &n) in vec.iter().enumerate() {
+                    let v = JsValue::from(n);
+                    if !f(i as u32, &v) {
+                        return false;
+                    }
+                }
+                true
+            }
+            IndexedProperties::DenseElement(vec) => {
+                for (i, v) in vec.iter().enumerate() {
+                    if !f(i as u32, v) {
+                        return false;
+                    }
+                }
+                true
+            }
+            IndexedProperties::HoleyDenseI32(h) => {
+                for (i, opt) in h.elements.iter().enumerate() {
+                    if let Some(n) = opt {
+                        let v = JsValue::from(*n);
+                        if !f(i as u32, &v) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            IndexedProperties::HoleyDenseElement(h) => {
+                for (i, opt) in h.elements.iter().enumerate() {
+                    if let Some(v) = opt
+                        && !f(i as u32, v)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            IndexedProperties::SparseElement(map) => {
+                let mut keys: Vec<u32> = map.keys().copied().collect();
+                keys.sort_unstable();
+                for k in keys {
+                    if !f(k, &map[&k]) {
+                        return false;
+                    }
+                }
+                true
+            }
+            IndexedProperties::SparseProperty(map) => {
+                let mut keys: Vec<u32> = map.keys().copied().collect();
+                keys.sort_unstable();
+                for k in keys {
+                    let desc = &map[&k];
+                    if !desc.enumerable().unwrap_or(false) {
+                        continue;
+                    }
+                    if !desc.is_data_descriptor() {
+                        return false;
+                    }
+                    let v = desc.value().cloned().unwrap_or_default();
+                    if !f(k, &v) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Inserts or overwrites a writable, enumerable, configurable own data property.
+    #[inline]
+    pub fn insert_ordinary_data(&mut self, key: PropertyKey, value: JsValue) {
+        if let PropertyKey::Index(index) = key {
+            self.set_ordinary_indexed_value(index.get(), &value);
+            return;
+        }
+        let attrs =
+            SlotAttributes::WRITABLE | SlotAttributes::ENUMERABLE | SlotAttributes::CONFIGURABLE;
+        if let Some(slot) = self.shape.lookup(&key) {
+            if slot.attributes == attrs {
+                self.storage[slot.index as usize] = value;
+                return;
+            }
+            self.insert(
+                &key,
+                PropertyDescriptorBuilder::new()
+                    .value(value)
+                    .writable(true)
+                    .enumerable(true)
+                    .configurable(true)
+                    .build(),
+            );
+            return;
+        }
+        self.shape = self.shape.insert_property_transition(TransitionKey {
+            property_key: key,
+            attributes: attrs,
+        });
+        self.storage.push(value);
+    }
+
+    /// Populates contiguous dense indexed elements and sets the `"length"` slot (`storage[0]`)
+    /// on a freshly created default-shape `Array`.
+    #[inline]
+    pub fn set_dense_array_elements(&mut self, elements: Vec<JsValue>, len: u32) {
+        let mut tv = ThinVec::with_capacity(elements.len());
+        tv.extend(elements);
+        self.indexed_properties = IndexedProperties::DenseElement(tv);
+        if !self.storage.is_empty() {
+            self.storage[0] = JsValue::from(len);
+        }
+    }
 }
 
 /// An iterator over the indexed property entries of an `Object`.
@@ -1154,6 +1510,12 @@ pub enum IndexProperties<'a> {
     /// An iterator over hole-aware dense `i32` indexed property entries of an `Object`.
     HoleyDenseI32(
         std::iter::Enumerate<std::slice::Iter<'a, Option<i32>>>,
+        usize,
+    ),
+
+    /// An iterator over hole-aware dense `JsValue` indexed property entries of an `Object`.
+    HoleyDenseElement(
+        std::iter::Enumerate<std::slice::Iter<'a, Option<JsValue>>>,
         usize,
     ),
 
@@ -1193,6 +1555,23 @@ impl Iterator for IndexProperties<'_> {
                 }
                 return None;
             }
+            Self::HoleyDenseElement(iter, remaining) => {
+                for (index, val) in iter.by_ref() {
+                    if let Some(v) = val {
+                        *remaining = remaining.saturating_sub(1);
+                        return Some((
+                            index as u32,
+                            PropertyDescriptorBuilder::new()
+                                .writable(true)
+                                .configurable(true)
+                                .enumerable(true)
+                                .value(v.clone())
+                                .build(),
+                        ));
+                    }
+                }
+                return None;
+            }
             Self::SparseProperty(map) => {
                 return map.next().map(|(index, value)| (*index, value.clone()));
             }
@@ -1218,7 +1597,9 @@ impl Iterator for IndexProperties<'_> {
             Self::DenseI32(vec) => vec.size_hint(),
             Self::DenseF64(vec) => vec.size_hint(),
             Self::DenseElement(vec) => vec.size_hint(),
-            Self::HoleyDenseI32(_, remaining) => (*remaining, Some(*remaining)),
+            Self::HoleyDenseI32(_, remaining) | Self::HoleyDenseElement(_, remaining) => {
+                (*remaining, Some(*remaining))
+            }
             Self::SparseProperty(map) => map.size_hint(),
             Self::SparseElement(map) => map.size_hint(),
         }
@@ -1232,7 +1613,7 @@ impl ExactSizeIterator for IndexProperties<'_> {
             Self::DenseI32(vec) => vec.len(),
             Self::DenseF64(vec) => vec.len(),
             Self::DenseElement(vec) => vec.len(),
-            Self::HoleyDenseI32(_, remaining) => *remaining,
+            Self::HoleyDenseI32(_, remaining) | Self::HoleyDenseElement(_, remaining) => *remaining,
             Self::SparseProperty(map) => map.len(),
             Self::SparseElement(map) => map.len(),
         }
@@ -1250,6 +1631,12 @@ pub enum IndexPropertyKeys<'a> {
     /// An iterator over hole-aware dense `i32` indexed keys.
     HoleyDenseI32(
         std::iter::Enumerate<std::slice::Iter<'a, Option<i32>>>,
+        usize,
+    ),
+
+    /// An iterator over hole-aware dense `JsValue` indexed keys.
+    HoleyDenseElement(
+        std::iter::Enumerate<std::slice::Iter<'a, Option<JsValue>>>,
         usize,
     ),
 
@@ -1276,6 +1663,15 @@ impl Iterator for IndexPropertyKeys<'_> {
                 }
                 None
             }
+            Self::HoleyDenseElement(iter, remaining) => {
+                for (index, val) in iter.by_ref() {
+                    if val.is_some() {
+                        *remaining = remaining.saturating_sub(1);
+                        return Some(index as u32);
+                    }
+                }
+                None
+            }
             Self::SparseProperty(map) => map.next().copied(),
             Self::SparseElement(map) => map.next().copied(),
         }
@@ -1285,7 +1681,9 @@ impl Iterator for IndexPropertyKeys<'_> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
             Self::Dense(vec) => vec.size_hint(),
-            Self::HoleyDenseI32(_, remaining) => (*remaining, Some(*remaining)),
+            Self::HoleyDenseI32(_, remaining) | Self::HoleyDenseElement(_, remaining) => {
+                (*remaining, Some(*remaining))
+            }
             Self::SparseProperty(map) => map.size_hint(),
             Self::SparseElement(map) => map.size_hint(),
         }
@@ -1297,7 +1695,7 @@ impl ExactSizeIterator for IndexPropertyKeys<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Dense(vec) => vec.len(),
-            Self::HoleyDenseI32(_, remaining) => *remaining,
+            Self::HoleyDenseI32(_, remaining) | Self::HoleyDenseElement(_, remaining) => *remaining,
             Self::SparseProperty(map) => map.len(),
             Self::SparseElement(map) => map.len(),
         }
@@ -1321,6 +1719,9 @@ pub enum IndexPropertyValues<'a> {
 
     /// An iterator over hole-aware dense `i32` indexed values.
     HoleyDenseI32(std::slice::Iter<'a, Option<i32>>, usize),
+
+    /// An iterator over hole-aware dense `JsValue` indexed values.
+    HoleyDenseElement(std::slice::Iter<'a, Option<JsValue>>, usize),
 
     /// An iterator over sparse, `HashMap` backed indexed property entries of an `Object`.
     SparseProperty(hash_map::Values<'a, u32, PropertyDescriptor>),
@@ -1353,6 +1754,22 @@ impl Iterator for IndexPropertyValues<'_> {
                 }
                 return None;
             }
+            Self::HoleyDenseElement(iter, remaining) => {
+                for val in iter.by_ref() {
+                    if let Some(v) = val {
+                        *remaining = remaining.saturating_sub(1);
+                        return Some(
+                            PropertyDescriptorBuilder::new()
+                                .writable(true)
+                                .configurable(true)
+                                .enumerable(true)
+                                .value(v.clone())
+                                .build(),
+                        );
+                    }
+                }
+                return None;
+            }
             Self::SparseProperty(map) => return map.next().cloned(),
             Self::SparseElement(map) => map.next().cloned()?,
         };
@@ -1373,7 +1790,9 @@ impl Iterator for IndexPropertyValues<'_> {
             Self::DenseI32(vec) => vec.size_hint(),
             Self::DenseF64(vec) => vec.size_hint(),
             Self::DenseElement(vec) => vec.size_hint(),
-            Self::HoleyDenseI32(_, remaining) => (*remaining, Some(*remaining)),
+            Self::HoleyDenseI32(_, remaining) | Self::HoleyDenseElement(_, remaining) => {
+                (*remaining, Some(*remaining))
+            }
             Self::SparseProperty(map) => map.size_hint(),
             Self::SparseElement(map) => map.size_hint(),
         }
@@ -1387,7 +1806,7 @@ impl ExactSizeIterator for IndexPropertyValues<'_> {
             Self::DenseI32(vec) => vec.len(),
             Self::DenseF64(vec) => vec.len(),
             Self::DenseElement(vec) => vec.len(),
-            Self::HoleyDenseI32(_, remaining) => *remaining,
+            Self::HoleyDenseI32(_, remaining) | Self::HoleyDenseElement(_, remaining) => *remaining,
             Self::SparseProperty(map) => map.len(),
             Self::SparseElement(map) => map.len(),
         }

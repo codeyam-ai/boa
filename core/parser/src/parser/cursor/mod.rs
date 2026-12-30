@@ -72,6 +72,24 @@ where
         }
     }
 
+    /// Creates a new cursor that tracks [`LinearPosition`] from `offset` without
+    /// allocating or buffering source text.
+    pub(super) fn new_without_source(reader: R, offset: usize) -> Self {
+        Self {
+            buffered_lexer: BufferedLexer::new_without_source(reader, offset),
+            arrow: false,
+            json_parse: false,
+            allow_prescan: false,
+            identifier: 0,
+            tagged_templates_count: 0,
+            cover_initialized_name_count: 0,
+            super_count: 0,
+            new_target_count: 0,
+            label_or_jump_count: 0,
+            direct_eval_count: 0,
+        }
+    }
+
     /// Sets the goal symbol of the cursor to `Module`.
     pub(super) fn set_module(&mut self) {
         self.buffered_lexer.set_module(true);
@@ -334,6 +352,12 @@ where
 
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.buffered_lexer.take_source()
+    }
+
+    /// Disables source-text buffering while preserving [`LinearPosition`] tracking from `offset`.
+    #[inline]
+    pub(super) fn disable_source_collection(&mut self, offset: usize) {
+        self.buffered_lexer.disable_source_collection(offset);
     }
 
     /// Sets whether lazy function-body pre-scanning is allowed.

@@ -41,6 +41,10 @@ pub(crate) fn prototype_shape_addr_of(shape: &Shape) -> Option<usize> {
 /// -> EventTarget -> Object`).
 pub(crate) const PROTO_IC_MAX_DEPTH: usize = 6;
 
+/// Sentinel `proto_depth` marking a negative inline-cache entry: the property was verified
+/// absent on the receiver and every prototype along its ordinary prototype chain.
+const PROTO_DEPTH_NOT_FOUND: u8 = u8::MAX;
+
 /// Marks every prototype along `depth` hops starting from `shape` with `is_prototype = true`,
 /// so any subsequent mutation to their properties or prototypes bumps `collection_epoch()`.
 #[inline]
@@ -274,7 +278,7 @@ pub(crate) const PIC_CAPACITY: usize = 8;
 const TRANSITION_CAPACITY: usize = 4;
 
 /// Number of entries in the direct-mapped megamorphic inline-cache table.
-const MEGAMORPHIC_CACHE_SIZE: usize = 4096;
+const MEGAMORPHIC_CACHE_SIZE: usize = 16384;
 const MEGAMORPHIC_CACHE_MASK: usize = MEGAMORPHIC_CACHE_SIZE - 1;
 
 #[inline]
@@ -353,6 +357,9 @@ impl MegamorphicCache {
             return None;
         }
         if entry.proto_depth > 0 {
+            if entry.proto_depth == PROTO_DEPTH_NOT_FOUND {
+                return None;
+            }
             if IS_SET && entry.proto_depth > 1 && !entry.slot.attributes.is_accessor_descriptor() {
                 return None;
             }
@@ -567,6 +574,20 @@ impl MegamorphicCache {
     }
 
     #[inline]
+    pub(crate) fn set_not_found(&mut self, shape: &Shape, name: &JsString, name_hash: u64) {
+        mark_all_protos_on_chain(shape);
+        self.set_raw::<false>(
+            shape,
+            PROTO_DEPTH_NOT_FOUND,
+            [0; PROTO_IC_MAX_DEPTH],
+            crate::JsValue::undefined().to_raw_bits(),
+            name,
+            name_hash,
+            Slot::new(),
+        );
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn set_raw<const IS_SET: bool>(
         &mut self,
@@ -635,6 +656,9 @@ impl CacheEntry {
         if self.proto_depth == 0 {
             return false;
         }
+        if self.proto_depth == PROTO_DEPTH_NOT_FOUND {
+            return self.epoch != epoch;
+        }
         if self.epoch != epoch && self.proto_shapes.iter().any(|cached| !cached.is_alive()) {
             return true;
         }
@@ -656,6 +680,33 @@ pub(crate) fn has_ordinary_proto_lookup(obj: &crate::JsObject) -> bool {
         vt.__get_prototype_of__,
         ORDINARY_INTERNAL_METHODS.__get_prototype_of__,
     )
+}
+
+/// Returns `true` when `object` uses a shared shape and every object along its prototype chain
+/// uses ordinary property lookup and prototype traversal, making a missing-property (negative)
+/// inline-cache entry sound until the next `collection_epoch()` bump.
+#[inline]
+pub(crate) fn is_ordinary_not_found_cacheable(object: &crate::JsObject) -> bool {
+    if !has_ordinary_proto_lookup(object) {
+        return false;
+    }
+    let mut cur_proto = {
+        let borrowed = object.borrow();
+        if !borrowed.shape().is_shared() {
+            return false;
+        }
+        borrowed.shape().prototype()
+    };
+    let mut hops = 0usize;
+    while let Some(proto) = cur_proto {
+        if hops >= 16 || !has_ordinary_proto_lookup(&proto) {
+            return false;
+        }
+        let borrowed = proto.borrow();
+        cur_proto = borrowed.shape().prototype();
+        hops += 1;
+    }
+    true
 }
 
 /// Returns `true` if `obj` uses ordinary `[[Set]]` + `[[DefineOwnProperty]]` + prototype semantics.
@@ -1268,6 +1319,51 @@ impl InlineCache {
         }
     }
 
+    /// Records a negative (property-absent) inline-cache hit for `shape` whose entire ordinary
+    /// prototype chain was verified not to contain `self.name`.
+    pub(crate) fn set_not_found_with_table(&self, shape: &Shape, mega: &mut MegamorphicCache) {
+        if self.megamorphic.get() {
+            mega.set_not_found(shape, &self.name, self.name_hash);
+            return;
+        }
+        mark_all_protos_on_chain(shape);
+        let shape_addr = shape.to_addr_usize();
+        let epoch = boa_gc::collection_epoch();
+        let mut slow_guard = self.slow.borrow_mut();
+        let slow = slow_guard.get_or_insert_with(|| Box::new(InlineCacheSlow::default()));
+        if slow
+            .entries
+            .try_push(CacheEntry {
+                shape: shape.into(),
+                shape_addr,
+                slot: Slot::new(),
+                proto_shapes: ArrayVec::new(),
+                proto_depth: PROTO_DEPTH_NOT_FOUND,
+                proto_shape_addrs: [0; PROTO_IC_MAX_DEPTH],
+                #[cfg(test)]
+                prototype_shape_addr: 0,
+                epoch,
+            })
+            .is_err()
+        {
+            self.megamorphic.set(true);
+            self.invalidate_fast();
+            slow.entries.clear();
+            drop(slow_guard);
+            mega.set_not_found(shape, &self.name, self.name_hash);
+            return;
+        }
+        self.update_fast(
+            shape_addr,
+            PROTO_DEPTH_NOT_FOUND,
+            crate::JsValue::undefined().to_raw_bits(),
+            std::ptr::null(),
+            0,
+            Slot::new(),
+            epoch,
+        );
+    }
+
     /// Inserts a multi-hop prototype entry into the per-site PIC; returns `false` if full.
     fn set_proto_chain_in_pic<const IS_SET: bool>(
         &self,
@@ -1642,6 +1738,47 @@ impl InlineCache {
         None
     }
 
+    /// Like [`Self::with_value_ref`], but also checks the [`MegamorphicCache`] when the site
+    /// has transitioned to megamorphic, using a caller-supplied `epoch`.
+    #[inline]
+    pub(crate) fn with_value_ref_with_mega<R>(
+        &self,
+        object: &crate::object::Object<crate::object::ErasedObjectData>,
+        epoch: u64,
+        mega: &MegamorphicCache,
+        f: impl FnOnce(Slot, &crate::JsValue) -> R,
+    ) -> Option<R> {
+        let shape = object.shape();
+        let shape_addr = shape.to_addr_usize();
+        if self.fast_epoch.get() == epoch {
+            for cell in &self.fast {
+                let entry = cell.get();
+                if entry.shape_addr == shape_addr {
+                    if entry.proto_depth == 0 {
+                        let idx = entry.slot_index as usize;
+                        debug_assert!(idx < object.properties().storage.len());
+                        return Some(f(entry.slot(), unsafe {
+                            object.properties().storage.get_unchecked(idx)
+                        }));
+                    }
+                    if !entry.proto_val.is_empty() {
+                        #[cfg(not(feature = "jsvalue-enum"))]
+                        {
+                            let borrowed =
+                                unsafe { crate::JsValue::from_raw_bits_borrowed(entry.proto_val) };
+                            return Some(f(entry.slot(), &borrowed));
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+        if self.megamorphic.get() {
+            return mega.with_value(object, &self.name, self.name_hash, epoch, f);
+        }
+        None
+    }
+
     /// Fast combined lookup + value read for `GetPropertyByName` using a caller-cached `ic_epoch`.
     #[inline(always)]
     #[allow(clippy::inline_always)]
@@ -1668,6 +1805,11 @@ impl InlineCache {
                     return Some((entry.slot(), (*borrowed).clone()));
                 }
             }
+        }
+        if self.megamorphic.get() {
+            return mega.with_value(object, &self.name, self.name_hash, ic_epoch, |slot, v| {
+                (slot, v.clone())
+            });
         }
         self.get_value_with_table_slow(object, shape, shape_addr, ic_epoch, mega)
     }
@@ -1705,6 +1847,22 @@ impl InlineCache {
             let mut has_stale = false;
             for entry in entries.iter() {
                 if entry.is_for(shape_addr, epoch) {
+                    if entry.proto_depth == PROTO_DEPTH_NOT_FOUND {
+                        if entry.epoch == epoch {
+                            self.update_fast(
+                                shape_addr,
+                                PROTO_DEPTH_NOT_FOUND,
+                                crate::JsValue::undefined().to_raw_bits(),
+                                std::ptr::null(),
+                                0,
+                                Slot::new(),
+                                epoch,
+                            );
+                            return Some((Slot::new(), crate::JsValue::undefined()));
+                        }
+                        has_stale = true;
+                        break;
+                    }
                     if entry.proto_depth > 0 {
                         if entry.epoch != epoch
                             && entry.proto_shapes.iter().any(|cached| !cached.is_alive())
@@ -1768,6 +1926,9 @@ impl InlineCache {
             }
         }
         let (slot, depth, addrs) = self.cleanup_pic(shape, shape_addr, epoch)?;
+        if depth == PROTO_DEPTH_NOT_FOUND {
+            return Some((Slot::new(), crate::JsValue::undefined()));
+        }
         let val = if depth > 0 {
             with_proto_chain_slot(shape, depth, &addrs, slot.index as usize, Clone::clone)?
         } else {
@@ -1843,6 +2004,9 @@ impl InlineCache {
             let mut has_stale = false;
             for entry in entries.iter() {
                 if entry.is_for(shape_addr, epoch) {
+                    if entry.proto_depth == PROTO_DEPTH_NOT_FOUND {
+                        return None;
+                    }
                     if entry.proto_depth > 0 {
                         if !entry.slot.attributes.is_accessor_descriptor() && entry.proto_depth > 1
                         {

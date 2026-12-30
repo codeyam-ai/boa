@@ -46,6 +46,8 @@ bitflags! {
     pub struct ShapeFlags: u8 {
         /// Represents the transition type of a [`SharedShape`].
         const TRANSITION_TYPE = 0b0000_0011;
+        /// Set monotonically when this shape or any ancestor has a `PropertyKey::Symbol` own property.
+        const HAS_SYMBOL_KEY = 0b0000_0100;
     }
 }
 
@@ -167,7 +169,7 @@ impl SharedShape {
         (key.clone(), *slot)
     }
     /// Get the flags of the shape.
-    fn flags(&self) -> ShapeFlags {
+    pub(crate) fn flags(&self) -> ShapeFlags {
         self.inner.flags
     }
     /// Getter for the [`ForwardTransition`] field.
@@ -233,12 +235,11 @@ impl SharedShape {
     /// Create a [`SharedShape`] insert property transition.
     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
         // Check if we have already created such a transition, if so use it!
-        if let Some(shape) = self.forward_transitions().get_property(&key) {
-            if let Some(inner) = shape.upgrade() {
-                return Self { inner };
+        if let Some(res) = self.forward_transitions().get_property_upgraded(&key) {
+            match res {
+                Ok(inner) => return Self { inner },
+                Err(()) => self.forward_transitions().prune_property_transitions(),
             }
-
-            self.forward_transitions().prune_property_transitions();
         }
 
         let property_table = self.property_table().add_property_deep_clone_if_needed(
@@ -246,6 +247,10 @@ impl SharedShape {
             key.attributes,
             self.property_count(),
         );
+        let mut flags = ShapeFlags::insert_property_transition_from(self.flags());
+        if matches!(key.property_key, PropertyKey::Symbol(_)) {
+            flags |= ShapeFlags::HAS_SYMBOL_KEY;
+        }
         let new_inner_shape = Inner {
             prototype: self.prototype(),
             forward_transitions: ForwardTransition::default(),
@@ -253,7 +258,7 @@ impl SharedShape {
             property_count: self.property_count() + 1,
             previous: Some(self.clone()),
             transition_count: self.transition_count() + 1,
-            flags: ShapeFlags::insert_property_transition_from(self.flags()),
+            flags,
         };
         let new_shape = Self::new(new_inner_shape);
 
@@ -271,25 +276,26 @@ impl SharedShape {
         let slot = self.property_table().get_expect(&key.property_key);
 
         // Check if we have already created such a transition, if so use it!
-        if let Some(shape) = self.forward_transitions().get_property(&key) {
-            if let Some(inner) = shape.upgrade() {
-                let action = if slot.attributes.width_match(key.attributes) {
-                    ChangeTransitionAction::Nothing
-                } else if slot.attributes.is_accessor_descriptor() {
-                    // Accessor property --> Data property
-                    ChangeTransitionAction::Remove
-                } else {
-                    // Data property --> Accessor property
-                    ChangeTransitionAction::Insert
-                };
+        if let Some(res) = self.forward_transitions().get_property_upgraded(&key) {
+            match res {
+                Ok(inner) => {
+                    let action = if slot.attributes.width_match(key.attributes) {
+                        ChangeTransitionAction::Nothing
+                    } else if slot.attributes.is_accessor_descriptor() {
+                        // Accessor property --> Data property
+                        ChangeTransitionAction::Remove
+                    } else {
+                        // Data property --> Accessor property
+                        ChangeTransitionAction::Insert
+                    };
 
-                return ChangeTransition {
-                    shape: Self { inner },
-                    action,
-                };
+                    return ChangeTransition {
+                        shape: Self { inner },
+                        action,
+                    };
+                }
+                Err(()) => self.forward_transitions().prune_property_transitions(),
             }
-
-            self.forward_transitions().prune_property_transitions();
         }
 
         // The attribute change transitions, didn't change from accessor to data property or vice-versa.

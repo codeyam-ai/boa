@@ -747,6 +747,13 @@ impl Scope {
     }
 }
 
+/// A thread-safe (`Send + Clone`) snapshot of a [`ScopeLayout`] suitable for
+/// background script pre-parsing on a worker thread.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PortableScopeLayout {
+    bindings: Vec<(Vec<u16>, u32, u8)>,
+}
+
 /// A snapshot of the bindings of a [`Scope`], see [`Scope::layout`].
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ScopeLayout {
@@ -754,6 +761,35 @@ pub struct ScopeLayout {
 }
 
 impl ScopeLayout {
+    /// Converts this layout into a thread-safe [`PortableScopeLayout`].
+    #[must_use]
+    pub fn to_portable(&self) -> PortableScopeLayout {
+        PortableScopeLayout {
+            bindings: self
+                .bindings
+                .iter()
+                .map(|b| (b.name.iter().collect(), b.index, b.flags.bits()))
+                .collect(),
+        }
+    }
+
+    /// Reconstructs a [`ScopeLayout`] from a [`PortableScopeLayout`] on the
+    /// current thread without sharing any non-atomic string handles.
+    #[must_use]
+    pub fn from_portable(portable: &PortableScopeLayout) -> Self {
+        Self {
+            bindings: portable
+                .bindings
+                .iter()
+                .map(|(units, index, flags)| Binding {
+                    name: JsString::from(units.as_slice()),
+                    index: *index,
+                    flags: BindingFlags::from_bits_truncate(*flags),
+                })
+                .collect(),
+        }
+    }
+
     /// Returns the number of bindings in this layout.
     #[must_use]
     pub fn len(&self) -> usize {

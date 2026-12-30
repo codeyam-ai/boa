@@ -96,6 +96,18 @@ impl Shape {
         matches!(self.inner, Inner::Unique(_))
     }
 
+    /// Returns `false` if this shape is guaranteed to have zero `PropertyKey::Symbol` own keys.
+    #[inline]
+    #[must_use]
+    pub fn may_have_symbol_keys(&self) -> bool {
+        match &self.inner {
+            Inner::Shared(shape) => shape
+                .flags()
+                .contains(shared_shape::ShapeFlags::HAS_SYMBOL_KEY),
+            Inner::Unique(_) => true,
+        }
+    }
+
     pub(crate) const fn as_unique(&self) -> Option<&UniqueShape> {
         if let Inner::Unique(shape) = &self.inner {
             return Some(shape);

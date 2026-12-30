@@ -54,9 +54,39 @@ where
         scope: scope.clone(),
         last_escaped_scope: None,
         interner,
+        fn_depth: 0,
+        has_escaping_construct: false,
     };
     match visitor.visit(node) {
         ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(reason) => Err(reason),
+    }
+}
+
+/// Like [`collect_bindings`], but returns whether the visited function body contained any
+/// construct capable of escaping local bindings or creating nested scopes (inner functions,
+/// classes, methods, `with`, lexical block/loop/catch scopes, or `eval`/`arguments` references).
+///
+/// When `Ok(false)` is returned for a pre-scanned function whose enclosing scope is already
+/// escaped, the second-pass [`analyze_binding_escapes`] walk can be skipped cleanly.
+pub(crate) fn collect_bindings_for_lazy_fn(
+    node: &mut FunctionDeclaration,
+    strict: bool,
+    scope: &Scope,
+    interner: &Interner,
+) -> Result<bool, &'static str> {
+    let mut visitor = BindingCollectorVisitor {
+        strict,
+        eval: false,
+        in_arrow: false,
+        scope: scope.clone(),
+        last_escaped_scope: None,
+        interner,
+        fn_depth: 0,
+        has_escaping_construct: node.contains_direct_eval(),
+    };
+    match visitor.visit(node) {
+        ControlFlow::Continue(()) => Ok(visitor.has_escaping_construct),
         ControlFlow::Break(reason) => Err(reason),
     }
 }
@@ -786,10 +816,20 @@ struct BindingCollectorVisitor<'interner> {
     last_escaped_scope: Option<Scope>,
     in_arrow: bool,
     interner: &'interner Interner,
+    fn_depth: u32,
+    has_escaping_construct: bool,
 }
 
 impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     type BreakTy = &'static str;
+
+    fn visit_identifier_mut(&mut self, node: &'ast mut Identifier) -> ControlFlow<Self::BreakTy> {
+        let sym = node.sym();
+        if sym == Sym::ARGUMENTS || sym == Sym::EVAL {
+            self.has_escaping_construct = true;
+        }
+        ControlFlow::Continue(())
+    }
 
     fn visit_this_mut(
         &mut self,
@@ -830,6 +870,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         &mut self,
         node: &'ast mut FunctionDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
+        if self.fn_depth > 0 {
+            self.has_escaping_construct = true;
+        }
         if node.body.is_lazy() {
             // A pre-scanned lazy function body may reference variables from any enclosing
             // scope, so mark enclosing scopes escaped once per enclosing scope so their
@@ -916,6 +959,9 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         &mut self,
         node: &'ast mut FunctionExpression,
     ) -> ControlFlow<Self::BreakTy> {
+        if self.fn_depth > 0 {
+            self.has_escaping_construct = true;
+        }
         if node.body.is_lazy() {
             if !self
                 .last_escaped_scope
@@ -1061,6 +1107,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         &mut self,
         node: &'ast mut ClassDeclaration,
     ) -> ControlFlow<Self::BreakTy> {
+        self.has_escaping_construct = true;
         let mut name_scope = Scope::new(self.scope.clone(), false);
         let name = node.name().to_js_string(self.interner);
         name_scope.create_immutable_binding(name, true);
@@ -1083,6 +1130,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         &mut self,
         node: &'ast mut ClassExpression,
     ) -> ControlFlow<Self::BreakTy> {
+        self.has_escaping_construct = true;
         let mut name_scope = None;
         if let Some(name) = node.name
             && node.name_scope.is_some()
@@ -1199,6 +1247,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
             None
         };
         if let Some(scope) = &mut scope {
+            self.has_escaping_construct = true;
             std::mem::swap(&mut self.scope, scope);
         }
         self.visit_statement_list_mut(&mut node.statements)?;
@@ -1213,6 +1262,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         self.visit_expression_mut(&mut node.val)?;
         let mut scope = block_declaration_instantiation(node, self.scope.clone(), self.interner);
         if let Some(scope) = &mut scope {
+            self.has_escaping_construct = true;
             std::mem::swap(&mut self.scope, scope);
         }
         for case in &mut *node.cases {
@@ -1226,6 +1276,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     }
 
     fn visit_with_mut(&mut self, node: &'ast mut With) -> ControlFlow<Self::BreakTy> {
+        self.has_escaping_construct = true;
         self.visit_expression_mut(&mut node.expression)?;
         let mut scope = Scope::new(self.scope.clone(), false);
         std::mem::swap(&mut self.scope, &mut scope);
@@ -1236,6 +1287,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     }
 
     fn visit_catch_mut(&mut self, node: &'ast mut Catch) -> ControlFlow<Self::BreakTy> {
+        self.has_escaping_construct = true;
         let mut scope = Scope::new(self.scope.clone(), false);
         if let Some(binding) = node.parameter() {
             match binding {
@@ -1264,6 +1316,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     fn visit_for_loop_mut(&mut self, node: &'ast mut ForLoop) -> ControlFlow<Self::BreakTy> {
         let scope = match &mut node.inner.init {
             Some(ForLoopInitializer::Lexical(decl)) => {
+                self.has_escaping_construct = true;
                 let mut scope = Scope::new(self.scope.clone(), false);
                 let names = bound_names(&decl.declaration);
                 if decl.declaration.is_immutable() {
@@ -1308,6 +1361,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         if initializer_bound_names.is_empty() {
             self.visit_expression_mut(&mut node.target)?;
         } else {
+            self.has_escaping_construct = true;
             let mut scope = Scope::new(self.scope.clone(), false);
             for name in &initializer_bound_names {
                 let name = name.to_js_string(self.interner);
@@ -1377,6 +1431,7 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
         if initializer_bound_names.is_empty() {
             self.visit_expression_mut(&mut node.iterable)?;
         } else {
+            self.has_escaping_construct = true;
             let mut scope = Scope::new(self.scope.clone(), false);
             for name in &initializer_bound_names {
                 let name = name.to_js_string(self.interner);
@@ -1475,6 +1530,10 @@ impl BindingCollectorVisitor<'_> {
         arrow: bool,
     ) -> ControlFlow<&'static str> {
         let strict = self.strict || strict;
+        if self.fn_depth > 0 {
+            self.has_escaping_construct = true;
+        }
+        self.fn_depth += 1;
         let old_in_arrow = self.in_arrow;
         self.in_arrow = arrow;
 
@@ -1503,16 +1562,27 @@ impl BindingCollectorVisitor<'_> {
         let mut body_scope = function_scopes.body_scope();
 
         std::mem::swap(&mut self.scope, &mut params_scope);
-        self.visit_formal_parameter_list_mut(parameters)?;
+        let p_res = self.visit_formal_parameter_list_mut(parameters);
         std::mem::swap(&mut self.scope, &mut params_scope);
+        if let ControlFlow::Break(err) = p_res {
+            self.in_arrow = old_in_arrow;
+            self.fn_depth -= 1;
+            return ControlFlow::Break(err);
+        }
 
         std::mem::swap(&mut self.scope, &mut body_scope);
-        self.visit_function_body_mut(body)?;
+        let b_res = self.visit_function_body_mut(body);
         std::mem::swap(&mut self.scope, &mut body_scope);
+        if let ControlFlow::Break(err) = b_res {
+            self.in_arrow = old_in_arrow;
+            self.fn_depth -= 1;
+            return ControlFlow::Break(err);
+        }
 
         *scopes = function_scopes;
 
         self.in_arrow = old_in_arrow;
+        self.fn_depth -= 1;
 
         ControlFlow::Continue(())
     }

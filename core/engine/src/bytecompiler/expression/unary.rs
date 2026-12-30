@@ -18,6 +18,13 @@ impl ByteCompiler<'_> {
                 }
             }
             UnaryOp::Minus => {
+                if let Expression::Literal(lit) = unary.target().flatten()
+                    && let boa_ast::expression::literal::LiteralKind::Int(n) = lit.kind()
+                    && *n > 0
+                {
+                    self.emit_store_integer(-*n, dst);
+                    return;
+                }
                 self.compile_expr(unary.target(), dst);
                 self.bytecode.emit_neg(dst.variable());
             }

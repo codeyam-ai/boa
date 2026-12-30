@@ -40,6 +40,10 @@ impl<T: Debug + Trace + Finalize> TransitionMap<T> {
 /// The internal representation of [`ForwardTransition`].
 #[derive(Default, Debug, Finalize)]
 struct Inner {
+    /// Inline single-entry property transition (and 1-entry MRU cache once `properties`
+    /// spills to a hash map), avoiding `Box<TransitionMap>` allocation and hashing for
+    /// linear shape chains that have only one outgoing property transition.
+    single_property: Option<(TransitionKey, WeakGc<SharedShapeInner>)>,
     properties: Option<Box<TransitionMap<TransitionKey>>>,
     prototypes: Option<Box<TransitionMap<JsPrototype>>>,
     last_prototype: Option<WeakGc<SharedShapeInner>>,
@@ -70,6 +74,9 @@ unsafe impl Trace for Inner {
     }
 
     boa_gc::custom_trace!(this, mark, {
+        if let Some((_, ref weak)) = this.single_property {
+            mark(weak);
+        }
         mark(&this.properties);
         mark(&this.prototypes);
         mark(&this.last_prototype);
@@ -88,13 +95,38 @@ impl ForwardTransition {
     /// Insert a property transition.
     pub(super) fn insert_property(&self, key: TransitionKey, value: &Gc<SharedShapeInner>) {
         let mut this = self.inner.borrow_mut();
+        let weak = WeakGc::new(value);
+        if this.properties.is_none() {
+            match &mut this.single_property {
+                None => {
+                    this.single_property = Some((key, weak));
+                    return;
+                }
+                Some((existing_key, existing_weak))
+                    if *existing_key == key || !existing_weak.is_upgradable() =>
+                {
+                    *existing_key = key;
+                    *existing_weak = weak;
+                    return;
+                }
+                Some(_) => {
+                    let prev = this.single_property.take().expect("matched Some");
+                    let mut map = Box::<TransitionMap<TransitionKey>>::default();
+                    map.map.insert(prev.0, prev.1);
+                    let _ = map.get_and_increment_count();
+                    this.properties = Some(map);
+                }
+            }
+        }
+
+        this.single_property = Some((key.clone(), weak.clone()));
         let properties = this.properties.get_or_insert_with(Box::default);
 
         if properties.get_and_increment_count() == u8::MAX {
             properties.map.retain(|_, v| v.is_upgradable());
         }
 
-        properties.map.insert(key, WeakGc::new(value));
+        properties.map.insert(key, weak);
     }
 
     /// Insert a prototype transition.
@@ -111,11 +143,24 @@ impl ForwardTransition {
         prototypes.map.insert(key, weak);
     }
 
-    /// Get a property transition, return [`None`] otherwise.
-    pub(super) fn get_property(&self, key: &TransitionKey) -> Option<WeakGc<SharedShapeInner>> {
+    /// Get an upgraded property transition directly, checking the inline single/MRU
+    /// entry first to avoid hashing and `WeakGc` ref-count churn.
+    /// Returns `Some(Ok(shape))` on hit, `Some(Err(()))` if an expired weak entry
+    /// needs pruning, or `None` if no entry exists.
+    #[inline]
+    pub(super) fn get_property_upgraded(
+        &self,
+        key: &TransitionKey,
+    ) -> Option<Result<Gc<SharedShapeInner>, ()>> {
         let this = self.inner.borrow();
+        if let Some((ref k, ref weak)) = this.single_property
+            && k == key
+        {
+            return Some(weak.upgrade().ok_or(()));
+        }
         let transitions = this.properties.as_ref()?;
-        transitions.map.get(key).cloned()
+        let weak = transitions.map.get(key)?;
+        Some(weak.upgrade().ok_or(()))
     }
 
     /// Get an upgraded prototype transition directly (checking a 1-entry MRU slot first
@@ -151,6 +196,11 @@ impl ForwardTransition {
     /// Prunes the [`WeakGc`]s that have been garbage collected.
     pub(super) fn prune_property_transitions(&self) {
         let mut this = self.inner.borrow_mut();
+        if let Some((_, ref weak)) = this.single_property
+            && !weak.is_upgradable()
+        {
+            this.single_property = None;
+        }
         let Some(transitions) = this.properties.as_deref_mut() else {
             return;
         };
@@ -173,12 +223,16 @@ impl ForwardTransition {
     #[cfg(test)]
     pub(crate) fn property_transitions_count(&self) -> (usize, u8) {
         let this = self.inner.borrow();
-        this.properties.as_ref().map_or((0, 0), |transitions| {
+        if let Some(transitions) = this.properties.as_ref() {
             (
                 transitions.map.len(),
                 transitions.insertion_count_since_prune,
             )
-        })
+        } else if this.single_property.is_some() {
+            (1, 1)
+        } else {
+            (0, 0)
+        }
     }
 
     #[cfg(test)]

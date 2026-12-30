@@ -4,12 +4,118 @@ use std::cell::RefCell;
 
 use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::OrdinaryFunction};
 
+/// Inline-first storage for function environment bindings so small closures
+/// (`<= 4` bindings) avoid a separate heap `Vec` allocation per call.
+#[derive(Debug, Finalize)]
+enum BindingsStorage {
+    Inline([Option<JsValue>; 4], u8),
+    Heap(Vec<Option<JsValue>>),
+}
+
+unsafe impl Trace for BindingsStorage {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
+    custom_trace!(this, mark, {
+        match this {
+            Self::Inline(arr, len) => {
+                for slot in &arr[..usize::from(*len)] {
+                    mark(slot);
+                }
+            }
+            Self::Heap(vec) => mark(vec),
+        }
+    });
+}
+
+impl BindingsStorage {
+    #[inline]
+    fn new(count: u32) -> Self {
+        if count <= 4 {
+            Self::Inline([None, None, None, None], count as u8)
+        } else {
+            Self::Heap(vec![None; count as usize])
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Option<JsValue>] {
+        match self {
+            Self::Inline(arr, len) => &arr[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [Option<JsValue>] {
+        match self {
+            Self::Inline(arr, len) => &mut arr[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(_, len) => usize::from(*len),
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    fn resize_none(&mut self, new_len: usize) {
+        match self {
+            Self::Inline(arr, len) => {
+                let cur = usize::from(*len);
+                if new_len <= cur {
+                    return;
+                }
+                if new_len <= 4 {
+                    *len = new_len as u8;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    for slot in &mut arr[..cur] {
+                        v.push(slot.take());
+                    }
+                    v.resize(new_len, None);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(vec) => {
+                if new_len > vec.len() {
+                    vec.resize(new_len, None);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Finalize)]
 pub(crate) struct FunctionEnvironment {
-    bindings: GcRefCell<Vec<Option<JsValue>>>,
-    deletable_bindings: RefCell<Vec<bool>>,
-    deleted_bindings: RefCell<Vec<bool>>,
-    slots: Box<FunctionSlots>,
+    bindings: GcRefCell<BindingsStorage>,
+    /// Lazily allocated `(deletable_bindings, deleted_bindings)` pair, populated only when
+    /// direct sloppy `eval` extends the function environment at runtime.
+    eval_deletable: RefCell<Option<Box<(Vec<bool>, Vec<bool>)>>>,
+    slots: FunctionSlots,
 
     // Safety: Nothing in `Scope` needs tracing.
     scope: Scope,
@@ -49,10 +155,9 @@ impl FunctionEnvironment {
     /// Creates a new `FunctionEnvironment`.
     pub(crate) fn new(bindings_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
         Self {
-            bindings: GcRefCell::new(vec![None; bindings_count as usize]),
-            deletable_bindings: RefCell::new(vec![false; bindings_count as usize]),
-            deleted_bindings: RefCell::new(vec![false; bindings_count as usize]),
-            slots: Box::new(slots),
+            bindings: GcRefCell::new(BindingsStorage::new(bindings_count)),
+            eval_deletable: RefCell::new(None),
+            slots,
             scope,
         }
     }
@@ -74,7 +179,7 @@ impl FunctionEnvironment {
     /// Panics if the binding value is out of range or not initialized.
     #[track_caller]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
-        self.bindings.borrow()[index as usize].clone()
+        self.bindings.borrow().as_slice()[index as usize].clone()
     }
 
     /// Sets the binding value from the environment by index.
@@ -84,7 +189,7 @@ impl FunctionEnvironment {
     /// Panics if the binding value is out of range.
     #[track_caller]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut()[index as usize] = Some(value);
+        self.bindings.borrow_mut().as_mut_slice()[index as usize] = Some(value);
     }
 
     /// Updates an initialized binding in-place with a single mutable borrow.
@@ -94,7 +199,10 @@ impl FunctionEnvironment {
         F: FnOnce(&JsValue) -> Option<JsValue>,
     {
         let mut bindings = self.bindings.borrow_mut();
-        if let Some(slot) = bindings.get_mut(index as usize).and_then(Option::as_mut)
+        if let Some(slot) = bindings
+            .as_mut_slice()
+            .get_mut(index as usize)
+            .and_then(Option::as_mut)
             && let Some(new_val) = f(slot)
         {
             *slot = new_val;
@@ -112,29 +220,31 @@ impl FunctionEnvironment {
             return;
         }
 
-        bindings.resize(compile_bindings_len, None);
+        bindings.resize_none(compile_bindings_len);
 
-        let mut deletable_bindings = self.deletable_bindings.borrow_mut();
-        deletable_bindings.resize(compile_bindings_len, false);
-        deletable_bindings[bindings_len..].fill(true);
-
-        self.deleted_bindings
-            .borrow_mut()
-            .resize(compile_bindings_len, false);
+        let mut guard = self.eval_deletable.borrow_mut();
+        let (deletable_bindings, _) =
+            &mut **guard.get_or_insert_with(|| Box::new((Vec::new(), Vec::new())));
+        if deletable_bindings.len() < bindings_len {
+            deletable_bindings.resize(bindings_len, false);
+        }
+        deletable_bindings.resize(compile_bindings_len, true);
     }
 
     pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
-        self.deleted_bindings
+        self.eval_deletable
             .borrow()
-            .get(index as usize)
-            .copied()
+            .as_deref()
+            .and_then(|(_, deleted)| deleted.get(index as usize).copied())
             .unwrap_or_default()
     }
 
     #[track_caller]
     pub(crate) fn restore_deleted_binding(&self, index: u32) {
         let index = index as usize;
-        if let Some(deleted) = self.deleted_bindings.borrow_mut().get_mut(index) {
+        if let Some(pair) = self.eval_deletable.borrow_mut().as_deref_mut()
+            && let Some(deleted) = pair.1.get_mut(index)
+        {
             *deleted = false;
         }
     }
@@ -142,29 +252,24 @@ impl FunctionEnvironment {
     #[track_caller]
     pub(crate) fn delete_binding(&self, index: u32) -> bool {
         let index = index as usize;
+        let mut guard = self.eval_deletable.borrow_mut();
+        let Some(pair) = guard.as_deref_mut() else {
+            return false;
+        };
 
-        if self
-            .deleted_bindings
-            .borrow()
-            .get(index)
-            .copied()
-            .unwrap_or_default()
-        {
+        if pair.1.get(index).copied().unwrap_or_default() {
             return true;
         }
 
-        if !self
-            .deletable_bindings
-            .borrow()
-            .get(index)
-            .copied()
-            .unwrap_or_default()
-        {
+        if !pair.0.get(index).copied().unwrap_or_default() {
             return false;
         }
 
-        self.bindings.borrow_mut()[index] = None;
-        self.deleted_bindings.borrow_mut()[index] = true;
+        self.bindings.borrow_mut().as_mut_slice()[index] = None;
+        if pair.1.len() <= index {
+            pair.1.resize(index + 1, false);
+        }
+        pair.1[index] = true;
         true
     }
 

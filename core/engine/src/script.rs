@@ -239,6 +239,142 @@ impl Script {
         })?;
         Ok((script, reusable.then_some(compiled)))
     }
+}
+
+/// A classic script that has been lexed, parsed, and scope-analyzed off the
+/// main thread (holding zero GC allocations), ready to be compiled and
+/// evaluated on the main thread via [`Script::from_preparsed`].
+#[derive(Debug)]
+pub struct PreparsedScript {
+    code: boa_ast::Script,
+    source_text: SourceText,
+    interner: boa_interner::Interner,
+    scope: Scope,
+    before: ScopeLayout,
+    path: Option<PathBuf>,
+    strict: bool,
+}
+
+// SAFETY: Every `Rc<ScopeInner>`, `SourceText`, and `JsString` inside
+// `PreparsedScript` is freshly allocated inside `Script::preparse` on a single
+// worker thread with zero references retained outside `PreparsedScript`.
+// Because `PreparsedScript` is neither `Clone` nor `Sync`, transferring it by
+// value across a thread boundary moves the entire isolated ownership graph with
+// no concurrent access.
+#[allow(unsafe_code)]
+unsafe impl Send for PreparsedScript {}
+
+impl Script {
+    /// Parses and scope-analyzes `source` on any thread without touching a
+    /// [`Context`] or the garbage collector.
+    ///
+    /// Returns `Ok(None)` when `source` contains a direct `eval` call (which
+    /// must be analyzed against the live realm scope at execution time).
+    pub fn preparse(
+        source: &str,
+        path: Option<PathBuf>,
+        before: &boa_ast::scope::PortableScopeLayout,
+        strict: bool,
+    ) -> Result<Option<PreparsedScript>, String> {
+        Self::preparse_with_options(source, path, before, strict, false)
+    }
+
+    /// Like [`Self::preparse`], with `eager_parse` disabling function-body
+    /// pre-scanning so all inner function ASTs and scopes are analyzed on the
+    /// worker thread instead of re-parsed on first call on the main thread.
+    pub fn preparse_with_options(
+        source: &str,
+        path: Option<PathBuf>,
+        before: &boa_ast::scope::PortableScopeLayout,
+        strict: bool,
+        eager_parse: bool,
+    ) -> Result<Option<PreparsedScript>, String> {
+        static NEXT_PREPARSE_ID: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0x8000_0000);
+        let before_layout = ScopeLayout::from_portable(before);
+        let scope = Scope::new_global_from_layout(&before_layout);
+        let mut interner = boa_interner::Interner::default();
+        let src = Source::from_utf8_slice(source.as_bytes());
+        let mut parser = Parser::new(src);
+        parser.set_identifier(NEXT_PREPARSE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        if strict {
+            parser.set_strict();
+        }
+        if eager_parse {
+            parser.set_disable_prescan(true);
+        }
+        let (code, source_units) = parser
+            .parse_script_with_source(&scope, &mut interner)
+            .map_err(|e| e.to_string())?;
+        if parser.direct_eval_count() > 0 && contains_direct_eval(&code) {
+            return Ok(None);
+        }
+        let source_text = SourceText::new(source_units);
+        Ok(Some(PreparsedScript {
+            code,
+            source_text,
+            interner,
+            scope,
+            before: before_layout,
+            path,
+            strict,
+        }))
+    }
+
+    /// Compiles a [`PreparsedScript`] into a runnable [`Script`] for the
+    /// current realm without re-parsing its source text.
+    ///
+    /// Returns `Ok(None)` if the realm's global lexical scope or strictness
+    /// diverged since pre-parsing, or if annex B block-level function hoisting
+    /// occurred (in which case the caller falls back to [`Script::parse`]).
+    pub fn from_preparsed(
+        preparsed: PreparsedScript,
+        context: &mut Context,
+    ) -> JsResult<Option<Self>> {
+        let PreparsedScript {
+            mut code,
+            source_text,
+            mut interner,
+            scope,
+            before,
+            path,
+            strict,
+        } = preparsed;
+        let realm = context.realm().clone();
+        if context.is_strict() != strict || !realm.scope().has_layout(&before) {
+            return Ok(None);
+        }
+        let lazy_interner: LazyInterner = Rc::new(RefCell::new(None));
+        std::mem::swap(context.interner_mut(), &mut interner);
+        let compiled_result = (|| -> JsResult<_> {
+            if !context.optimizer_options().is_empty() {
+                context.optimize_statement_list(code.statements_mut());
+            }
+            compile_script(
+                &code,
+                &scope,
+                source_text.clone(),
+                path.as_deref(),
+                Some(lazy_interner.clone()),
+                context,
+            )
+        })();
+        std::mem::swap(context.interner_mut(), &mut interner);
+        *lazy_interner.borrow_mut() = Some(interner);
+
+        let (codeblock, annex_b_hoisting) = compiled_result?;
+        if annex_b_hoisting {
+            return Ok(None);
+        }
+        let after = scope.layout();
+        realm.scope().extend_from_layout(&after, before.len());
+        Ok(Some(Self::from_codeblock(
+            realm,
+            codeblock,
+            source_text,
+            path,
+        )))
+    }
 
     fn from_codeblock(
         realm: Realm,

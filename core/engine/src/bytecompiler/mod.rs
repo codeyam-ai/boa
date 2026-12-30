@@ -118,10 +118,36 @@ pub(crate) trait ToJsString {
 impl ToJsString for Sym {
     #[allow(clippy::cast_possible_truncation)]
     fn to_js_string(&self, interner: &Interner) -> JsString {
-        let utf16 = interner.resolve_expect(*self).utf16();
+        let resolved = interner.resolve_expect(*self);
+        if let Some(utf8) = resolved.utf8()
+            && utf8.is_ascii()
+        {
+            let bytes = utf8.as_bytes();
+            if bytes.len() == 1 {
+                return StaticJsStrings::ascii_char(bytes[0]);
+            }
+            let js_str = JsStr::latin1(bytes);
+            if let Some(s) = StaticJsStrings::get_string(&js_str) {
+                return s;
+            }
+            return js_string!(js_str);
+        }
+        let utf16 = resolved.utf16();
         if interner.is_latin1(*self) {
-            let bytes: Vec<u8> = utf16.iter().map(|&c| c as u8).collect();
-            js_string!(JsStr::latin1(&bytes))
+            if utf16.len() <= 64 {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf.iter_mut().zip(utf16.iter()) {
+                    *dst = src as u8;
+                }
+                let js_str = JsStr::latin1(&buf[..utf16.len()]);
+                if let Some(s) = StaticJsStrings::get_string(&js_str) {
+                    return s;
+                }
+                js_string!(js_str)
+            } else {
+                let bytes: Vec<u8> = utf16.iter().map(|&c| c as u8).collect();
+                js_string!(JsStr::latin1(&bytes))
+            }
         } else {
             js_string!(utf16)
         }
@@ -587,6 +613,8 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) global_lexs: Vec<u32>,
     pub(crate) global_fns: Vec<GlobalFunctionBinding>,
     pub(crate) global_vars: Vec<u32>,
+    pub(crate) graph_walk: Option<Box<crate::vm::graph_walk::GraphWalkMeta>>,
+    pub(crate) has_loop: bool,
 
     #[cfg(feature = "annex-b")]
     pub(crate) annex_b_function_names: Vec<Sym>,
@@ -713,6 +741,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             global_lexs: Vec::new(),
             global_fns: Vec::new(),
             global_vars: Vec::new(),
+            graph_walk: None,
+            has_loop: false,
         }
     }
 
@@ -4152,6 +4182,141 @@ impl<'ctx> ByteCompiler<'ctx> {
                     && rem[1] == Opcode::Return as u8
                 {
                     LeafFastPath::ReturnUndefined
+                } else if param_count == 1
+                    && rem.len() >= 70
+                    && rem[0] == Opcode::GetNameGlobal as u8
+                    && rem[13] == Opcode::GetPropertyByName as u8
+                    && rem[26] == Opcode::GetPropertyByName as u8
+                    && (rem[39] == Opcode::CallMethod1 as u8
+                        || rem[39] == Opcode::CallMethod1Take as u8)
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 18)
+                    && read_u32_at(entry_pc + 14) == read_u32_at(entry_pc + 31)
+                    && read_u32_at(entry_pc + 27) == read_u32_at(entry_pc + 44)
+                    && read_u32_at(entry_pc + 52) == u32::from(param_regs[0])
+                    && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && bindings[usize::from(bind_idx)].is_global()
+                    && let Ok(global_ic) = u16::try_from(read_u32_at(entry_pc + 9))
+                    && ic[usize::from(global_ic)].name == crate::js_str!("Object")
+                    && ic[read_u32_at(entry_pc + 22) as usize].name == crate::js_str!("prototype")
+                    && ic[read_u32_at(entry_pc + 35) as usize].name == crate::js_str!("toString")
+                    && ic[read_u32_at(entry_pc + 48) as usize].name == crate::js_str!("call")
+                    && let Some((r_start, start, off1)) = {
+                        let o = entry_pc + 56;
+                        if o + 5 <= bytes.len() && bytes[o] == Opcode::StoreZero as u8 {
+                            Some((read_u32_at(o + 1), 0i8, o + 5))
+                        } else if o + 5 <= bytes.len() && bytes[o] == Opcode::StoreOne as u8 {
+                            Some((read_u32_at(o + 1), 1i8, o + 5))
+                        } else if o + 6 <= bytes.len() && bytes[o] == Opcode::StoreInt8 as u8 {
+                            Some((read_u32_at(o + 1), bytes[o + 5] as i8, o + 6))
+                        } else {
+                            None
+                        }
+                    }
+                    && let Some((r_end, end, off2)) = {
+                        if off1 + 5 <= bytes.len() && bytes[off1] == Opcode::StoreZero as u8 {
+                            Some((read_u32_at(off1 + 1), 0i8, off1 + 5))
+                        } else if off1 + 5 <= bytes.len() && bytes[off1] == Opcode::StoreOne as u8 {
+                            Some((read_u32_at(off1 + 1), 1i8, off1 + 5))
+                        } else if off1 + 6 <= bytes.len() && bytes[off1] == Opcode::StoreInt8 as u8 {
+                            Some((read_u32_at(off1 + 1), bytes[off1 + 5] as i8, off1 + 6))
+                        } else {
+                            None
+                        }
+                    }
+                    && off2 + 26 <= bytes.len()
+                    && bytes[off2] == Opcode::CallMethod2 as u8
+                    && bytes[off2 + 21] == Opcode::ReturnValue as u8
+                    && read_u32_at(off2 + 5) == read_u32_at(entry_pc + 40)
+                    && ic[read_u32_at(off2 + 9) as usize].name == crate::js_str!("slice")
+                    && read_u32_at(off2 + 13) == r_start
+                    && read_u32_at(off2 + 17) == r_end
+                    && read_u32_at(off2 + 1) == read_u32_at(off2 + 22)
+                {
+                    LeafFastPath::ObjectToStringSlice {
+                        bind_idx,
+                        global_ic,
+                        start,
+                        end,
+                    }
+                } else if param_count == 1
+                    && rem.len() >= 27
+                    && rem[0] == Opcode::GetPropertyByName as u8
+                    && rem[13] == Opcode::LogicalOr as u8
+                    && read_u32_at(entry_pc + 5) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 18)
+                    && let Ok(prop_ic) = u16::try_from(read_u32_at(entry_pc + 9))
+                    && {
+                        let target = read_u32_at(entry_pc + 14) as usize;
+                        let r_tmp = read_u32_at(entry_pc + 1);
+                        let direct_ret = target + 5 <= bytes.len()
+                            && bytes[target] == Opcode::ReturnValue as u8
+                            && read_u32_at(target + 1) == r_tmp;
+                        let reload_ret = target + 18 <= bytes.len()
+                            && bytes[target] == Opcode::GetPropertyByName as u8
+                            && bytes[target + 13] == Opcode::ReturnValue as u8
+                            && read_u32_at(target + 5) == u32::from(param_regs[0])
+                            && read_u32_at(target + 1) == read_u32_at(target + 14)
+                            && ic[read_u32_at(target + 9) as usize].name
+                                == ic[usize::from(prop_ic)].name;
+                        direct_ret || reload_ret
+                    }
+                {
+                    LeafFastPath::ReturnArgPropIfTruthy { prop_ic }
+                } else if param_count >= 1
+                    && rem.len() >= 33
+                    && rem[0] == Opcode::GetName as u8
+                    && rem[9] == Opcode::StrictEq as u8
+                    && (rem[22] == Opcode::LogicalAnd as u8 || rem[22] == Opcode::JumpIfFalse as u8)
+                    && let Ok(bind_idx) = u16::try_from(read_u32_at(entry_pc + 5))
+                    && !bindings[usize::from(bind_idx)].is_global()
+                    && let Some(arg_idx) = {
+                        let r_bind = read_u32_at(entry_pc + 1);
+                        let r_dst = read_u32_at(entry_pc + 10);
+                        if read_u32_at(entry_pc + 27) != r_dst {
+                            None
+                        } else {
+                            let lhs = read_u32_at(entry_pc + 14);
+                            let rhs = read_u32_at(entry_pc + 18);
+                            let other = if lhs == r_bind {
+                                Some(rhs)
+                            } else if rhs == r_bind {
+                                Some(lhs)
+                            } else {
+                                None
+                            };
+                            let arg_opt = other.and_then(|r| {
+                                (0..param_count)
+                                    .find(|&i| u32::from(param_regs[i as usize]) == r)
+                            });
+                            if arg_opt.is_some() {
+                                let mut cur = read_u32_at(entry_pc + 23) as usize;
+                                let mut reaches_void_ret = false;
+                                for _ in 0..8 {
+                                    if cur + 2 <= bytes.len()
+                                        && bytes[cur] == Opcode::CheckReturn as u8
+                                        && bytes[cur + 1] == Opcode::Return as u8
+                                    {
+                                        reaches_void_ret = true;
+                                        break;
+                                    }
+                                    if cur + 9 <= bytes.len()
+                                        && (bytes[cur] == Opcode::LogicalAnd as u8
+                                            || bytes[cur] == Opcode::JumpIfFalse as u8)
+                                        && read_u32_at(cur + 5) == r_dst
+                                    {
+                                        cur = read_u32_at(cur + 1) as usize;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if reaches_void_ret { arg_opt } else { None }
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                {
+                    LeafFastPath::GuardArgStrictEqEnv { arg_idx, bind_idx }
                 } else {
                     LeafFastPath::None
                 }
@@ -4298,12 +4463,14 @@ impl<'ctx> ByteCompiler<'ctx> {
             (param_count, param_regs, leaf, int_expr, leaf_ctor)
         };
 
-        liveness::rewrite_last_use_moves(
-            &mut bytecode,
-            register_count,
-            &self.handlers,
-            self.code_block_flags,
-        );
+        if self.has_loop || !self.handlers.is_empty() {
+            liveness::rewrite_last_use_moves(
+                &mut bytecode,
+                register_count,
+                &self.handlers,
+                self.code_block_flags,
+            );
+        }
 
         CodeBlock {
             length: self.length,
@@ -4312,6 +4479,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             simple_param_regs,
             leaf_fast_path,
             int_expr,
+            graph_walk: self.graph_walk,
             leaf_ctor,
             this_mode: self.this_mode,
             parameter_length: self.params.as_ref().len() as u32,

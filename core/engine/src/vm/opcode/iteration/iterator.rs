@@ -28,12 +28,15 @@ impl IteratorPop {
         (iterator, next): (RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let iterator_record = context
+        let mut iterator_record = context
             .vm
             .frame_mut()
             .iterators
             .pop()
             .js_expect("iterator stack should have at least an iterator")?;
+        if iterator_record.is_fast_array() {
+            iterator_record.materialize_fast_array(context);
+        }
 
         context
             .vm
@@ -221,9 +224,7 @@ impl IteratorResult {
             .iterators
             .last()
             .expect("iterator on the call frame must exist")
-            .last_result()
-            .object()
-            .clone();
+            .last_result_object();
         context.vm.set_register(value.into(), last_result.into());
     }
 }
@@ -306,7 +307,7 @@ impl IteratorReturn {
         (value, called): (RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        let Some(record) = context.vm.frame_mut().iterators.pop() else {
+        let Some(mut record) = context.vm.frame_mut().iterators.pop() else {
             context.vm.set_register(called.into(), false.into());
             return Ok(());
         };
@@ -314,6 +315,9 @@ impl IteratorReturn {
         if record.done() {
             context.vm.set_register(called.into(), false.into());
             return Ok(());
+        }
+        if record.is_fast_array() {
+            record.materialize_fast_array(context);
         }
 
         let Some(ret) = record

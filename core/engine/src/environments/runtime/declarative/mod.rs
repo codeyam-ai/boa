@@ -163,6 +163,7 @@ impl DeclarativeEnvironment {
 
 /// The kind of the declarative environment.
 #[derive(Debug, Trace, Finalize)]
+#[allow(variant_size_differences)]
 pub(crate) enum DeclarativeEnvironmentKind {
     /// Only stores lexical bindings.
     Lexical(LexicalEnvironment),

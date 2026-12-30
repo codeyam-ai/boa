@@ -147,15 +147,27 @@ impl<R> Tokenizer<R> for RegexLiteral {
             }
         }
 
-        // Only try to parse and validate, do not optimize/compile.
-        drop(
-            regress::backends::try_parse(body.into_iter(), flags.into()).map_err(|error| {
-                Error::syntax(
-                    format!("Invalid regular expression literal: {error}"),
-                    start_pos,
-                )
-            })?,
-        );
+        // Fast conservative syntax check for common non-Unicode ASCII regular expressions:
+        // proves syntactic validity without allocating `regress`'s parser IR or hash maps.
+        // Any complex construct (Unicode mode, backreferences, named groups, lookbehind,
+        // non-ASCII, or unusual escapes) returns `false` and falls through to `regress`.
+        if !is_definitely_valid_simple_regex(&body, flags) {
+            // Only try to parse and validate, do not optimize/compile.
+            // For non-Unicode patterns (neither /u nor /v), syntax validity is independent of /i;
+            // skipping `icase` avoids expensive Unicode case-folding tables during lexing.
+            let mut parse_flags: Flags = flags.into();
+            if !flags.contains(RegExpFlags::UNICODE) && !flags.contains(RegExpFlags::UNICODE_SETS) {
+                parse_flags.icase = false;
+            }
+            drop(
+                regress::backends::try_parse(body.into_iter(), parse_flags).map_err(|error| {
+                    Error::syntax(
+                        format!("Invalid regular expression literal: {error}"),
+                        start_pos,
+                    )
+                })?,
+            );
+        }
 
         let mut flags_buf = [0u8; MAXIMUM_REGEX_FLAGS];
         let flags_str = flags.write_to_buf(&mut flags_buf);
@@ -358,5 +370,309 @@ impl From<RegExpFlags> for Flags {
             unicode_sets: value.contains(RegExpFlags::UNICODE_SETS),
             ..Self::default()
         }
+    }
+}
+
+/// Conservative zero-allocation syntax proof for common non-Unicode ASCII regular expressions.
+///
+/// Returns `true` ONLY when `body` is guaranteed valid ECMAScript RegExp syntax under `flags`.
+/// Any Unicode flag (`/u`, `/v`), non-ASCII code point, backreference, named group, lookbehind,
+/// Annex B bare `}`/`]`/`{`, or unrecognized escape returns `false` so `regress::backends::try_parse`
+/// validates it authoritatively.
+fn is_definitely_valid_simple_regex(body: &[u32], flags: RegExpFlags) -> bool {
+    if flags.contains(RegExpFlags::UNICODE) || flags.contains(RegExpFlags::UNICODE_SETS) {
+        return false;
+    }
+
+    #[inline]
+    fn simple_escaped_char(b: u8) -> Option<u8> {
+        match b {
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            b'f' => Some(0x0C),
+            b'v' => Some(0x0B),
+            b'\\' | b'/' | b'.' | b'*' | b'+' | b'?' | b'^' | b'$' | b'|' | b'(' | b')'
+            | b'[' | b']' | b'{' | b'}' | b'-' | b':' | b'=' | b'!' | b',' | b'<' | b'>'
+            | b'\'' | b'"' | b' ' | b'`' | b'~' | b'#' | b'@' | b'%' | b'&' | b';' | b'_' => {
+                Some(b)
+            }
+            _ => None,
+        }
+    }
+
+    let len = body.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0u32;
+    let mut lookahead_mask = 0u64;
+    let mut can_quantify = false;
+
+    while i < len {
+        let cp = body[i];
+        if cp >= 0x80 {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let b = cp as u8;
+        match b {
+            b'\\' => {
+                i += 1;
+                if i >= len || body[i] >= 0x80 {
+                    return false;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let esc = body[i] as u8;
+                i += 1;
+                match esc {
+                    b'b' | b'B' => {
+                        can_quantify = false;
+                    }
+                    b'd' | b'D' | b'w' | b'W' | b's' | b'S' => {
+                        can_quantify = true;
+                    }
+                    b'0' => {
+                        if i < len && body[i] >= u32::from(b'0') && body[i] <= u32::from(b'9') {
+                            return false;
+                        }
+                        can_quantify = true;
+                    }
+                    c if simple_escaped_char(c).is_some() => {
+                        can_quantify = true;
+                    }
+                    _ => return false,
+                }
+            }
+            b'[' => {
+                i += 1;
+                if i < len && body[i] == u32::from(b'^') {
+                    i += 1;
+                }
+                let mut closed = false;
+                let mut prev_single: Option<u8> = None;
+                let mut in_range = false;
+                while i < len {
+                    let c = body[i];
+                    if c >= 0x80 {
+                        return false;
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    let cb = c as u8;
+                    if cb == b']' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if cb == b'-' && !in_range && prev_single.is_some() {
+                        // Look ahead: if next is `]`, `-` is a literal char.
+                        if i + 1 < len && body[i + 1] == u32::from(b']') {
+                            i += 1;
+                            prev_single = Some(b'-');
+                            continue;
+                        }
+                        i += 1;
+                        in_range = true;
+                        continue;
+                    }
+                    let atom: Option<u8> = if cb == b'\\' {
+                        i += 1;
+                        if i >= len || body[i] >= 0x80 {
+                            return false;
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let esc = body[i] as u8;
+                        i += 1;
+                        match esc {
+                            b'd' | b'D' | b'w' | b'W' | b's' | b'S' => {
+                                if in_range {
+                                    return false;
+                                }
+                                None
+                            }
+                            b'b' => Some(0x08),
+                            b'0' => {
+                                if i < len
+                                    && body[i] >= u32::from(b'0')
+                                    && body[i] <= u32::from(b'9')
+                                {
+                                    return false;
+                                }
+                                Some(0)
+                            }
+                            c => {
+                                let Some(v) = simple_escaped_char(c) else {
+                                    return false;
+                                };
+                                Some(v)
+                            }
+                        }
+                    } else {
+                        i += 1;
+                        Some(cb)
+                    };
+                    if in_range {
+                        let (Some(lo), Some(hi)) = (prev_single, atom) else {
+                            return false;
+                        };
+                        if lo > hi {
+                            return false;
+                        }
+                        prev_single = None;
+                        in_range = false;
+                    } else {
+                        prev_single = atom;
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+                can_quantify = true;
+            }
+            b'(' => {
+                if paren_depth >= 64 {
+                    return false;
+                }
+                i += 1;
+                let mut is_lookahead = false;
+                if i < len && body[i] == u32::from(b'?') {
+                    i += 1;
+                    if i >= len {
+                        return false;
+                    }
+                    match body[i] {
+                        0x3A => {
+                            // `(?:` non-capturing group
+                            i += 1;
+                        }
+                        0x3D | 0x21 => {
+                            // `(?=` or `(?!` lookahead
+                            i += 1;
+                            is_lookahead = true;
+                        }
+                        _ => return false,
+                    }
+                }
+                if is_lookahead {
+                    lookahead_mask |= 1u64 << paren_depth;
+                } else {
+                    lookahead_mask &= !(1u64 << paren_depth);
+                }
+                paren_depth += 1;
+                can_quantify = false;
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+                let is_lookahead = (lookahead_mask & (1u64 << paren_depth)) != 0;
+                i += 1;
+                can_quantify = !is_lookahead;
+            }
+            b'|' | b'^' | b'$' => {
+                i += 1;
+                can_quantify = false;
+            }
+            b'*' | b'+' | b'?' => {
+                if !can_quantify {
+                    return false;
+                }
+                i += 1;
+                if i < len && body[i] == u32::from(b'?') {
+                    i += 1;
+                }
+                can_quantify = false;
+            }
+            b'{' => {
+                if !can_quantify {
+                    return false;
+                }
+                i += 1;
+                let mut min: u64 = 0;
+                let mut digits = 0usize;
+                while i < len && body[i] >= u32::from(b'0') && body[i] <= u32::from(b'9') {
+                    min = min.saturating_mul(10).saturating_add(u64::from(body[i] - u32::from(b'0')));
+                    digits += 1;
+                    i += 1;
+                }
+                if digits == 0 || digits > 7 || i >= len {
+                    return false;
+                }
+                if body[i] == u32::from(b',') {
+                    i += 1;
+                    if i < len && body[i] != u32::from(b'}') {
+                        let mut max: u64 = 0;
+                        let mut max_digits = 0usize;
+                        while i < len && body[i] >= u32::from(b'0') && body[i] <= u32::from(b'9') {
+                            max = max
+                                .saturating_mul(10)
+                                .saturating_add(u64::from(body[i] - u32::from(b'0')));
+                            max_digits += 1;
+                            i += 1;
+                        }
+                        if max_digits == 0 || max_digits > 7 || max < min {
+                            return false;
+                        }
+                    }
+                }
+                if i >= len || body[i] != u32::from(b'}') {
+                    return false;
+                }
+                i += 1;
+                if i < len && body[i] == u32::from(b'?') {
+                    i += 1;
+                }
+                can_quantify = false;
+            }
+            b'}' | b']' => return false,
+            _ => {
+                i += 1;
+                can_quantify = true;
+            }
+        }
+    }
+
+    paren_depth == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_u32s(s: &str) -> Vec<u32> {
+        s.chars().map(u32::from).collect()
+    }
+
+    #[test]
+    fn simple_regex_validator_accepts_valid_and_rejects_ambiguous_or_invalid() {
+        assert!(is_definitely_valid_simple_regex(
+            &to_u32s("^[a-zA-Z0-9_]+(?:\\.[a-z]{1,4})?$"),
+            RegExpFlags::GLOBAL | RegExpFlags::IGNORE_CASE
+        ));
+        // /u and /v always defer to the full validator.
+        assert!(!is_definitely_valid_simple_regex(
+            &to_u32s("abc"),
+            RegExpFlags::UNICODE
+        ));
+        assert!(!is_definitely_valid_simple_regex(
+            &to_u32s("abc"),
+            RegExpFlags::UNICODE_SETS
+        ));
+        // Invalid quantifiers and unbalanced groups defer to the full validator.
+        assert!(!is_definitely_valid_simple_regex(
+            &to_u32s("a{5,2}"),
+            RegExpFlags::empty()
+        ));
+        assert!(!is_definitely_valid_simple_regex(
+            &to_u32s("(abc"),
+            RegExpFlags::empty()
+        ));
+        assert!(!is_definitely_valid_simple_regex(
+            &to_u32s("*abc"),
+            RegExpFlags::empty()
+        ));
+        assert!(!is_definitely_valid_simple_regex(
+            &to_u32s("[z-a]"),
+            RegExpFlags::empty()
+        ));
     }
 }

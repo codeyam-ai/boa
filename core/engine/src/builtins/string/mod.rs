@@ -36,6 +36,8 @@ use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 mod string_iterator;
 pub(crate) use string_iterator::StringIterator;
 
+#[cfg(not(feature = "annex-b"))]
+use crate::JsStr;
 #[cfg(feature = "annex-b")]
 pub use crate::{JsStr, js_str};
 
@@ -1084,7 +1086,7 @@ impl String {
                 out.extend_from_slice(&hay[..position]);
                 out.extend_from_slice(repl);
                 out.extend_from_slice(&hay[position + needle.len()..]);
-                return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                return Ok(JsString::from(JsStr::latin1(&out)).into());
             }
         }
 
@@ -1237,7 +1239,7 @@ impl String {
                         out.push(b);
                     }
                     out.extend_from_slice(repl);
-                    return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                    return Ok(JsString::from(JsStr::latin1(&out)).into());
                 }
                 if needle.len() == 1 {
                     let b = needle[0];
@@ -1255,7 +1257,7 @@ impl String {
                         last_end = pos + 1;
                     }
                     out.extend_from_slice(&hay[last_end..]);
-                    return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                    return Ok(JsString::from(JsStr::latin1(&out)).into());
                 }
                 let finder = memchr::memmem::Finder::new(needle);
                 let mut iter = finder.find_iter(hay);
@@ -1272,7 +1274,7 @@ impl String {
                     last_end = pos + needle.len();
                 }
                 out.extend_from_slice(&hay[last_end..]);
-                return Ok(JsString::from(boa_string::JsStr::latin1(&out)).into());
+                return Ok(JsString::from(JsStr::latin1(&out)).into());
             }
 
             if search_length > 0 && !replace_str.contains(b'$') {
@@ -2117,7 +2119,7 @@ impl String {
             if let boa_string::JsStrVariant::Latin1(hay) = this_str.as_str().variant() {
                 let mut elems = thin_vec::ThinVec::with_capacity(take);
                 for &b in &hay[..take] {
-                    elems.push(JsValue::from(JsString::from(boa_string::JsStr::latin1(&[
+                    elems.push(JsValue::from(JsString::from(JsStr::latin1(&[
                         b,
                     ]))));
                 }
@@ -2157,7 +2159,7 @@ impl String {
                     if chunk.is_empty() {
                         JsValue::from(js_string!())
                     } else {
-                        JsValue::from(JsString::from(boa_string::JsStr::latin1(chunk)))
+                        JsValue::from(JsString::from(JsStr::latin1(chunk)))
                     }
                 }
 

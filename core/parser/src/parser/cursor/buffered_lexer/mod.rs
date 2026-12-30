@@ -57,6 +57,31 @@ where
     }
 }
 
+impl<R> BufferedLexer<R>
+where
+    R: ReadChar,
+{
+    pub(super) fn new_without_source(reader: R, offset: usize) -> Self {
+        Self {
+            lexer: Lexer::new_without_source(reader, offset),
+            peeked: [
+                None::<Token>,
+                None::<Token>,
+                None::<Token>,
+                None::<Token>,
+                None::<Token>,
+                None::<Token>,
+                None::<Token>,
+                None::<Token>,
+                None::<Token>,
+            ],
+            read_index: 0,
+            write_index: 0,
+            last_linear_pos: LinearPosition::new(offset),
+        }
+    }
+}
+
 impl<R> From<R> for BufferedLexer<R>
 where
     R: ReadChar,
@@ -298,6 +323,12 @@ where
 
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.lexer.take_source()
+    }
+
+    #[inline]
+    pub(super) fn disable_source_collection(&mut self, offset: usize) {
+        self.lexer.disable_source_collection(offset);
+        self.last_linear_pos = LinearPosition::new(offset);
     }
 
     #[inline]

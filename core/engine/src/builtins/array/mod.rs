@@ -1399,6 +1399,7 @@ impl Array {
                     }
                 }
                 IndexedProperties::HoleyDenseI32(_)
+                | IndexedProperties::HoleyDenseElement(_)
                 | IndexedProperties::SparseElement(_)
                 | IndexedProperties::SparseProperty(_) => {}
             }
@@ -2660,6 +2661,7 @@ impl Array {
                         IndexedProperties::DenseElement(vec[start..end].iter().cloned().collect())
                     }
                     IndexedProperties::HoleyDenseI32(_)
+                    | IndexedProperties::HoleyDenseElement(_)
                     | IndexedProperties::SparseElement(_)
                     | IndexedProperties::SparseProperty(_) => {
                         unreachable!()

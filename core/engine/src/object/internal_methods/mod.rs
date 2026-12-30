@@ -650,6 +650,47 @@ pub(crate) fn ordinary_define_own_property(
     desc: PropertyDescriptor,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
+    // Fast path for ordinary non-index property definition: single borrow and single
+    // shape lookup when the property does not yet exist.
+    if !matches!(key, PropertyKey::Index(_))
+        && std::ptr::fn_addr_eq(
+            obj.vtable().__get_own_property__,
+            ORDINARY_INTERNAL_METHODS.__get_own_property__,
+        )
+        && std::ptr::fn_addr_eq(
+            obj.vtable().__is_extensible__,
+            ORDINARY_INTERNAL_METHODS.__is_extensible__,
+        )
+    {
+        let mut borrowed = obj.borrow_mut();
+        if borrowed.shape().lookup(key).is_none() {
+            if !borrowed.extensible {
+                return Ok(false);
+            }
+            let defaulted = if desc.is_generic_descriptor() || desc.is_data_descriptor() {
+                desc.into_data_defaulted()
+            } else {
+                desc.into_accessor_defaulted()
+            };
+            borrowed
+                .properties_mut()
+                .insert_new_with_slot(key, defaulted, context.slot());
+            return Ok(true);
+        }
+        let current = borrowed
+            .properties()
+            .get_with_slot(key, context.slot());
+        let extensible = borrowed.extensible;
+        drop(borrowed);
+        return Ok(validate_and_apply_property_descriptor(
+            Some((obj, key)),
+            extensible,
+            desc,
+            current,
+            context.slot(),
+        ));
+    }
+
     // 1. Let current be ? O.[[GetOwnProperty]](P).
     let current = obj.__get_own_property__(key, context)?;
 

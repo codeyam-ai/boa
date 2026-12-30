@@ -85,6 +85,64 @@ impl ArrayIterator {
         array_iterator.into()
     }
 
+    /// Creates an `ArrayIterator` positioned at `(next_index, done)` for materializing
+    /// an inline `FastArrayIter` on slow paths.
+    pub(crate) fn create_array_iterator_at(
+        array: JsObject,
+        kind: PropertyNameKind,
+        next_index: u64,
+        done: bool,
+        context: &Context,
+    ) -> JsObject {
+        JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            context.intrinsics().objects().iterator_prototypes().array(),
+            Self {
+                array,
+                kind,
+                next_index,
+                done,
+            },
+        )
+        .upcast()
+    }
+
+    /// Fast in-place step for a `PropertyNameKind::Value` `ArrayIterator` over a dense
+    /// standard `Array`, avoiding `{ value, done }` object allocation and native call
+    /// dispatch. Returns `Some(None)` when exhausted, `Some(Some(val))` on yield, or
+    /// `None` when the general `ArrayIterator::next` path must run.
+    #[inline]
+    pub(crate) fn try_step_dense_value(&mut self, context: &Context) -> Option<Option<JsValue>> {
+        if self.done {
+            return Some(None);
+        }
+        if !matches!(self.kind, PropertyNameKind::Value) || !self.array.is_array() {
+            return None;
+        }
+        let borrowed = self.array.borrow();
+        let props = borrowed.properties();
+        let len = props.storage[0]
+            .as_i32()
+            .and_then(|n| u32::try_from(n).ok())?;
+        let index = self.next_index;
+        if index >= u64::from(len) {
+            self.done = true;
+            return Some(None);
+        }
+        let idx = index as u32;
+        if let Some(val) = props.get_dense_property(idx) {
+            self.next_index = index + 1;
+            return Some(Some(val));
+        }
+        if Array::array_proto_chain_has_no_indices(context)
+            && props.get_fast_indexed_property(idx, true).is_some()
+        {
+            self.next_index = index + 1;
+            return Some(Some(JsValue::undefined()));
+        }
+        None
+    }
+
     /// %ArrayIteratorPrototype%.next( )
     ///
     /// Gets the next result in the array.

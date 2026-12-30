@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-pub use utf8::UTF8Input;
+pub use utf8::{UTF8Input, UTF8SliceInput};
 pub use utf16::UTF16Input;
 
 mod utf16;
@@ -40,6 +40,17 @@ impl<'bytes> Source<'static, UTF8Input<&'bytes [u8]>> {
         let bytes = source.as_ref();
         Self {
             reader: UTF8Input::with_size_hint(bytes, bytes.len()),
+            path: None,
+        }
+    }
+}
+
+impl<'bytes> Source<'static, UTF8SliceInput<'bytes>> {
+    /// Creates a zero-copy `Source` directly over an in-memory UTF-8 byte slice.
+    #[must_use]
+    pub fn from_utf8_slice<T: AsRef<[u8]> + ?Sized>(source: &'bytes T) -> Self {
+        Self {
+            reader: UTF8SliceInput::new(source.as_ref()),
             path: None,
         }
     }

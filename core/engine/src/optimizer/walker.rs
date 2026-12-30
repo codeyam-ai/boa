@@ -43,14 +43,27 @@ where
 
     /// Visits the tree in postorder.
     fn visit_expression_mut(&mut self, expr: &'ast mut Expression) -> ControlFlow<Self::BreakTy> {
+        if matches!(
+            expr,
+            Expression::Identifier(_)
+                | Expression::Literal(_)
+                | Expression::This(_)
+                | Expression::RegExpLiteral(_)
+                | Expression::NewTarget(_)
+                | Expression::ImportMeta(_)
+        ) {
+            return ControlFlow::Continue(());
+        }
         expr.visit_with_mut(self)?;
 
-        match (self.f)(expr) {
-            PassAction::Keep => {}
-            PassAction::Modified => self.changed = true,
-            PassAction::Replace(new) => {
-                *expr = new;
-                self.changed = true;
+        if matches!(expr, Expression::Unary(_) | Expression::Binary(_)) {
+            match (self.f)(expr) {
+                PassAction::Keep => {}
+                PassAction::Modified => self.changed = true,
+                PassAction::Replace(new) => {
+                    *expr = new;
+                    self.changed = true;
+                }
             }
         }
 

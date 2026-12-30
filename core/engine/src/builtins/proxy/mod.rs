@@ -881,6 +881,7 @@ fn target_own_property_is_absent_or_configurable(target: &JsObject, key: &Proper
                 | IndexedProperties::DenseF64(_)
                 | IndexedProperties::DenseElement(_)
                 | IndexedProperties::HoleyDenseI32(_)
+                | IndexedProperties::HoleyDenseElement(_)
                 | IndexedProperties::SparseElement(_) => true,
                 IndexedProperties::SparseProperty(map) => map
                     .get(&idx.get())

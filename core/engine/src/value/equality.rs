@@ -38,11 +38,20 @@ impl JsValue {
         if let Some(equal) = self.0.strict_equals_by_bits(&other.0) {
             return equal;
         }
+        // Inline fast path for two strings: length mismatch rejects immediately without
+        // entering `#[inline(never)] strict_equals_slow`.
+        if let (Some(a), Some(b)) = (self.as_string(), other.as_string()) {
+            return a.len() == b.len() && a == b;
+        }
         self.strict_equals_slow(other)
     }
 
     #[inline(never)]
     fn strict_equals_slow(&self, other: &Self) -> bool {
+        // Zero-clone fast path for two strings (avoids cloning via `variant()` twice).
+        if let (Some(a), Some(b)) = (self.as_string(), other.as_string()) {
+            return a == b;
+        }
         // 1. If Type(x) is different from Type(y), return false.
         if self.get_type() != other.get_type() {
             return false;
@@ -259,6 +268,12 @@ impl JsValue {
 
     fn same_value_non_numeric(x: &Self, y: &Self) -> bool {
         debug_assert_eq!(x.get_type(), y.get_type());
+        if let (Some(a), Some(b)) = (x.as_string(), y.as_string()) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (x.as_object_borrowed(), y.as_object_borrowed()) {
+            return JsObject::equals(&a, &b);
+        }
         match (x.variant(), y.variant()) {
             (JsVariant::Null, JsVariant::Null) | (JsVariant::Undefined, JsVariant::Undefined) => {
                 true

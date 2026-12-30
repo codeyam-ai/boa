@@ -26,7 +26,7 @@ use boa_gc::{Finalize, Trace};
 use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
 use regress::{Flags, Regex};
-use std::{rc::Rc, str::FromStr};
+use std::{cell::OnceCell, rc::Rc, str::FromStr};
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
@@ -43,14 +43,62 @@ pub(crate) use regexp_string_iterator::RegExpStringIterator;
 mod tests;
 
 #[derive(Debug)]
-struct RegExpInner {
-    /// Regex matcher.
-    matcher: Regex,
-    /// Precomputed SIMD literal-prefix / anchor prefilter.
-    prefilter: prefilter::Prefilter,
+pub(crate) struct RegExpInner {
+    /// Lazily compiled regex matcher + SIMD prefilter.
+    ///
+    /// For `new RegExp(p, f)` / `RegExp(p, f)`, this is populated eagerly so invalid syntax
+    /// throws `SyntaxError` immediately. For parser-validated regex literals (`StoreRegexp`),
+    /// compilation is deferred until the first match operation.
+    compiled: OnceCell<(Regex, prefilter::Prefilter)>,
     flags: RegExpFlags,
     original_source: JsString,
     original_flags: JsString,
+}
+
+impl RegExpInner {
+    fn compile_matcher_and_prefilter(
+        p: &JsString,
+        flags: RegExpFlags,
+    ) -> JsResult<(Regex, prefilter::Prefilter)> {
+        let unicode_sets = flags.contains(RegExpFlags::UNICODE_SETS);
+        let full_unicode = flags.contains(RegExpFlags::UNICODE) || unicode_sets;
+
+        let compiled_cps = if full_unicode {
+            let raw_cps: Vec<u32> = p.code_points().map(CodePoint::as_u32).collect();
+            let cps = if unicode_sets {
+                unicode_sets::rewrite_unicode_sets_icase(
+                    &raw_cps,
+                    flags.contains(RegExpFlags::IGNORE_CASE),
+                )
+            } else {
+                raw_cps
+            };
+            named_groups::rewrite_duplicate_named_backrefs(cps, unicode_sets)
+        } else {
+            // Non-Unicode mode: compile pattern body as raw UTF-16 code units so surrogate pairs
+            // match correctly via `find_from_ucs2`, while preserving full Unicode code points
+            // inside `(?<Name>...)` and `\k<Name>` specifiers.
+            let utf16_units = named_groups::encode_non_unicode_pattern(p);
+            named_groups::rewrite_duplicate_named_backrefs(utf16_units, false)
+        };
+
+        let matcher =
+            Regex::from_unicode(compiled_cps.into_iter(), Flags::from(flags)).map_err(|error| {
+                JsNativeError::syntax()
+                    .with_message(format!("failed to create matcher: {}", error.text))
+            })?;
+
+        let prefilter = prefilter::extract_prefilter(p, flags);
+        Ok((matcher, prefilter))
+    }
+
+    #[inline]
+    fn get_or_compile(&self) -> &(Regex, prefilter::Prefilter) {
+        self.compiled.get_or_init(|| {
+            Self::compile_matcher_and_prefilter(&self.original_source, self.flags)
+                .expect("parser-validated RegExp literal must compile")
+        })
+    }
 }
 
 /// The internal representation of a `RegExp` object.
@@ -258,6 +306,50 @@ impl BuiltInConstructor for RegExp {
 
         // 4. If pattern is an Object and pattern has a [[RegExpMatcher]] internal slot, then
         let object = pattern.clone().as_object();
+        // Fast path: `new RegExp(existingRegExp)` with `flags === undefined` shares the
+        // already-validated `Rc<RegExpInner>` directly without recompiling the regex.
+        if flags.is_undefined()
+            && let Some(re_obj) = object.as_ref()
+            && let Some(existing) = re_obj.downcast_ref::<RegExp>()
+        {
+            let proto =
+                get_prototype_from_constructor(new_target, StandardConstructors::regexp, context)?;
+            #[cfg(feature = "annex-b")]
+            let legacy_realm = if new_target.is_undefined()
+                || JsValue::same_value(
+                    new_target,
+                    &JsValue::new(context.intrinsics().constructors().regexp().constructor()),
+                ) {
+                Some(context.realm().clone())
+            } else {
+                None
+            };
+            let regexp = RegExp {
+                inner: Rc::clone(&existing.inner),
+                #[cfg(feature = "annex-b")]
+                legacy_realm,
+            };
+            let obj = if JsObject::equals(
+                &proto,
+                context.intrinsics().constructors().regexp().prototype_ref(),
+            ) {
+                context
+                    .intrinsics()
+                    .templates()
+                    .regexp()
+                    .create(regexp, vec![0.into()])
+            } else {
+                let mut template = context
+                    .intrinsics()
+                    .templates()
+                    .regexp_without_proto()
+                    .clone();
+                template.set_prototype(proto);
+                template.create(regexp, vec![0.into()])
+            };
+            return Ok(obj.into());
+        }
+
         let (p, f) =
             if let Some(pattern) = object.as_ref().and_then(JsObject::downcast_ref::<RegExp>) {
                 // a. Let P be pattern.[[OriginalSource]].
@@ -389,57 +481,86 @@ impl RegExp {
 
         // 13. Let parseResult be ParsePattern(patternText, u, v).
         // 14. If parseResult is a non-empty List of SyntaxError objects, throw a SyntaxError exception.
-
-        // If u or v flag is set, fullUnicode is true — compile as full codepoints.
-        let unicode_sets = flags.contains(RegExpFlags::UNICODE_SETS);
-        let full_unicode = flags.contains(RegExpFlags::UNICODE) || unicode_sets;
-
-        let compiled_cps = if full_unicode {
-            let raw_cps: Vec<u32> = p.code_points().map(CodePoint::as_u32).collect();
-            let cps = if unicode_sets {
-                unicode_sets::rewrite_unicode_sets_icase(
-                    &raw_cps,
-                    flags.contains(RegExpFlags::IGNORE_CASE),
-                )
-            } else {
-                raw_cps
-            };
-            named_groups::rewrite_duplicate_named_backrefs(cps, unicode_sets)
-        } else {
-            // Non-Unicode mode: compile pattern body as raw UTF-16 code units so surrogate pairs
-            // match correctly via `find_from_ucs2`, while preserving full Unicode code points
-            // inside `(?<Name>...)` and `\k<Name>` specifiers.
-            let utf16_units = named_groups::encode_non_unicode_pattern(&p);
-            named_groups::rewrite_duplicate_named_backrefs(utf16_units, false)
+        let cache_idx = {
+            use std::hash::{Hash, Hasher};
+            let mut h = rustc_hash::FxHasher::default();
+            p.hash(&mut h);
+            flags.bits().hash(&mut h);
+            (h.finish() as usize) & (crate::vm::REGEXP_CACHE_SIZE - 1)
         };
+        if let Some(hit) = context
+            .vm
+            .regexp_cache
+            .borrow()
+            .as_deref()
+            .and_then(|table| {
+                let entry = table[cache_idx].as_ref()?;
+                (entry.flags.bits() == flags.bits()
+                    && entry.original_source == p
+                    && entry.original_flags == f)
+                    .then(|| Rc::clone(entry))
+            })
+        {
+            return Ok(RegExp {
+                inner: hit,
+                #[cfg(feature = "annex-b")]
+                legacy_realm,
+            });
+        }
 
-        let matcher =
-            Regex::from_unicode(compiled_cps.into_iter(), Flags::from(flags)).map_err(|error| {
-                JsNativeError::syntax()
-                    .with_message(format!("failed to create matcher: {}", error.text))
-            })?;
+        let compiled_pair = RegExpInner::compile_matcher_and_prefilter(&p, flags)?;
+        let compiled = OnceCell::from(compiled_pair);
+        let inner = Rc::new(RegExpInner {
+            compiled,
+            flags,
+            original_source: p,
+            original_flags: f,
+        });
+        {
+            let mut guard = context.vm.regexp_cache.borrow_mut();
+            let table = guard.get_or_insert_with(|| {
+                vec![None; crate::vm::REGEXP_CACHE_SIZE].into_boxed_slice()
+            });
+            table[cache_idx] = Some(Rc::clone(&inner));
+        }
 
-        // 15. Assert: parseResult is a Pattern Parse Node.
-        // 16. Set obj.[[OriginalSource]] to P.
-        // 17. Set obj.[[OriginalFlags]] to F.
-        // 18. Let capturingGroupsCount be CountLeftCapturingParensWithin(parseResult).
-        // 19. Let rer be the RegExp Record { [[IgnoreCase]]: i, [[Multiline]]: m,
-        //     [[DotAll]]: s, [[Unicode]]: u, [[UnicodeSets]]: v,
-        //     [[CapturingGroupsCount]]: capturingGroupsCount }.
-        // 20. Set obj.[[RegExpRecord]] to rer.
-        // 21. Set obj.[[RegExpMatcher]] to CompilePattern of parseResult with argument rer.
-        let prefilter = prefilter::extract_prefilter(&p, flags);
         Ok(RegExp {
-            inner: Rc::new(RegExpInner {
-                matcher,
-                prefilter,
-                flags,
-                original_source: p,
-                original_flags: f,
-            }),
+            inner,
             #[cfg(feature = "annex-b")]
             legacy_realm,
         })
+    }
+
+    /// Creates a `RegExp` object from a parser-validated literal (`StoreRegexp`), deferring
+    /// `regress` regex compilation and prefilter extraction until first match.
+    pub(crate) fn new_literal(
+        pattern: JsString,
+        flags_str: JsString,
+        context: &mut Context,
+    ) -> JsResult<JsObject> {
+        let flags = if flags_str.is_empty() {
+            RegExpFlags::empty()
+        } else {
+            match RegExpFlags::from_str(&flags_str.to_std_string_escaped()) {
+                Err(msg) => return Err(JsNativeError::syntax().with_message(msg).into()),
+                Ok(result) => result,
+            }
+        };
+        let regexp = RegExp {
+            inner: Rc::new(RegExpInner {
+                compiled: OnceCell::new(),
+                flags,
+                original_source: pattern,
+                original_flags: flags_str,
+            }),
+            #[cfg(feature = "annex-b")]
+            legacy_realm: Some(context.realm().clone()),
+        };
+        Ok(context
+            .intrinsics()
+            .templates()
+            .regexp()
+            .create(regexp, vec![0.into()]))
     }
 
     /// `RegExpInitialize ( obj, pattern, flags )`
@@ -1148,9 +1269,10 @@ impl RegExp {
             rx.flags.contains(RegExpFlags::UNICODE) || rx.flags.contains(RegExpFlags::UNICODE_SETS);
         let search_index = adjust_full_unicode_last_index(input, last_index, full_unicode);
 
+        let (matcher, prefilter) = rx.get_or_compile();
         let Some(found) = prefilter::find_match(
-            &rx.matcher,
-            &rx.prefilter,
+            matcher,
+            prefilter,
             full_unicode,
             sticky,
             input,
@@ -1318,7 +1440,7 @@ impl RegExp {
         }
 
         // 8. Let matcher be R.[[RegExpMatcher]].
-        let matcher = &rx.matcher;
+        let (matcher, prefilter) = rx.get_or_compile();
 
         // 9. If flags contains "u" or flags contains "v", let fullUnicode be true; else let fullUnicode be false.
         let full_unicode =
@@ -1344,7 +1466,7 @@ impl RegExp {
         let search_index = adjust_full_unicode_last_index(input, last_index, full_unicode);
         let r = prefilter::find_match(
             matcher,
-            &rx.prefilter,
+            prefilter,
             full_unicode,
             sticky,
             input,

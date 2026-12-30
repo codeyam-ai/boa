@@ -119,6 +119,19 @@ impl<R> Lexer<R> {
         }
     }
 
+    /// Creates a new lexer that tracks [`LinearPosition`] from `offset` without
+    /// allocating or buffering source text.
+    pub(crate) fn new_without_source(reader: R, offset: usize) -> Self
+    where
+        R: ReadChar,
+    {
+        Self {
+            cursor: Cursor::new_without_source(reader, offset),
+            goal_symbol: InputElement::default(),
+            seen_private_identifier: false,
+        }
+    }
+
     /// Handles lexing of a token starting '/' with the '/' already being consumed.
     /// This could be a divide symbol or the start of a regex.
     ///
@@ -416,6 +429,11 @@ impl<R> Lexer<R> {
 
     pub(super) fn take_source(&mut self) -> boa_ast::SourceText {
         self.cursor.take_source()
+    }
+
+    #[inline]
+    pub(super) fn disable_source_collection(&mut self, offset: usize) {
+        self.cursor.disable_source_collection(offset);
     }
 
     #[inline]

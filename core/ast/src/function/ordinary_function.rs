@@ -132,7 +132,29 @@ impl FunctionDeclaration {
         scope: &Scope,
         interner: &Interner,
     ) -> Result<(), &'static str> {
-        collect_bindings(self, strict, false, scope, interner)?;
+        let has_escaping =
+            crate::scope_analyzer::collect_bindings_for_lazy_fn(self, strict, scope, interner)?;
+        if !has_escaping {
+            // Leaf function with no nested callables, `with`, `eval`, `arguments`, or inner
+            // lexical/catch scopes: no binding declared here can escape and the enclosing
+            // `scope` was already escaped when this body was pre-scanned.
+            let mut idx = scope.scope_index();
+            let req = self.scopes.function_scope.escaped_this();
+            self.scopes.function_scope.set_requires_function_scope(req);
+            idx += u32::from(req);
+            self.scopes.function_scope.set_index(idx);
+            if let Some(s) = &self.scopes.parameters_eval_scope {
+                s.set_index(idx);
+            }
+            if let Some(s) = &self.scopes.parameters_scope {
+                s.set_index(idx);
+            }
+            if let Some(s) = &self.scopes.lexical_scope {
+                s.set_index(idx);
+            }
+            self.scopes.reorder_binding_indices();
+            return Ok(());
+        }
         let opt_ops = analyze_binding_escapes(self, false, scope.clone(), interner)?;
         optimize_scope_indices_ops(&opt_ops, scope);
         Ok(())

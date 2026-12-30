@@ -1,7 +1,8 @@
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use boa_ast::LinearSpan;
 use boa_gc::{ExternalBytes, Finalize, Trace};
+use boa_string::{JsStr, JsString};
 
 struct Inner {
     source_text: boa_ast::SourceText,
@@ -100,7 +101,7 @@ impl SpannedSourceText {
 
     /// Gets inner code points.
     #[must_use]
-    pub fn to_code_points(&self) -> Option<&[u16]> {
+    pub fn to_code_points(&self) -> Option<Cow<'_, [u16]>> {
         if let (Some(source_text), Some(span)) = (self.source_text.inner(), self.span) {
             Some(source_text.get_code_points_from_span(span))
         } else {
@@ -108,9 +109,31 @@ impl SpannedSourceText {
         }
     }
 
+    /// Converts the spanned source slice directly into a [`JsString`], avoiding UTF-16
+    /// widening when the backing [`SourceText`] is pure ASCII.
+    #[must_use]
+    pub fn to_js_string(&self) -> Option<JsString> {
+        let (Some(source_text), Some(span)) = (self.source_text.inner(), self.span) else {
+            return None;
+        };
+        if let Some(ascii) = source_text.as_ascii_span(span) {
+            return Some(JsString::from(JsStr::latin1(ascii)));
+        }
+        Some(JsString::from(source_text.get_code_points_from_span(span).as_ref()))
+    }
+
+    /// Returns the raw ASCII byte slice for an explicit sub-span when stored as pure ASCII.
+    #[inline]
+    #[must_use]
+    pub(crate) fn ascii_at(&self, span: LinearSpan) -> Option<&[u8]> {
+        self.source_text
+            .inner()
+            .and_then(|st| st.as_ascii_span(span))
+    }
+
     /// Gets code points for an explicit sub-span of this source text.
     #[must_use]
-    pub(crate) fn code_points_at(&self, span: LinearSpan) -> Option<&[u16]> {
+    pub(crate) fn code_points_at(&self, span: LinearSpan) -> Option<Cow<'_, [u16]>> {
         self.source_text
             .inner()
             .map(|st| st.get_code_points_from_span(span))

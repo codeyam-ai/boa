@@ -754,8 +754,12 @@ impl NanBoxedValue {
         if x == y {
             return Some(!(bits::is_float(x) && f64::from_bits(x).is_nan()));
         }
-        if bits::is_integer32(x) && bits::is_integer32(y) {
-            return Some(false);
+        if !bits::is_float(x) && !bits::is_float(y) {
+            let both_str = bits::is_string(x) && bits::is_string(y);
+            let both_bigint = bits::is_bigint(x) && bits::is_bigint(y);
+            if !both_str && !both_bigint {
+                return Some(false);
+            }
         }
         None
     }

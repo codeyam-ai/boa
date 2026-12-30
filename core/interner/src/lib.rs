@@ -249,12 +249,26 @@ impl core::fmt::Display for JSInternedStrRef<'_, '_> {
 }
 
 /// The string interner for Boa.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Interner {
     utf8_interner: RawInterner<u8>,
     utf16_interner: RawInterner<u16>,
     /// Latin1-encodability cache for dynamically-interned strings (all code units ≤ 0xFF).
     latin1_flags: Vec<bool>,
+    /// Direct-indexed cache of interned 1-byte ASCII symbols (`0` = not yet interned).
+    ascii_1char: [usize; 128],
+}
+
+impl Default for Interner {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            utf8_interner: RawInterner::default(),
+            utf16_interner: RawInterner::default(),
+            latin1_flags: Vec::new(),
+            ascii_1char: [0; 128],
+        }
+    }
 }
 
 impl Interner {
@@ -293,6 +307,7 @@ impl Interner {
             utf8_interner: RawInterner::with_capacity(capacity),
             utf16_interner: RawInterner::with_capacity(capacity),
             latin1_flags: Vec::with_capacity(capacity),
+            ascii_1char: [0; 128],
         }
     }
 
@@ -351,6 +366,20 @@ impl Interner {
         T: Into<JStrRef<'a>>,
     {
         let string = string.into();
+        if let JStrRef::Utf8(s) = string {
+            let bytes = s.as_bytes();
+            if bytes.len() == 1 && bytes[0] < 128 {
+                let cached = self.ascii_1char[bytes[0] as usize];
+                if cached != 0 {
+                    // SAFETY: `cached` was stored from a valid `Sym::get()` (non-zero).
+                    return Some(unsafe { Sym::new_unchecked(cached) });
+                }
+                return self.utf8_interner.get(bytes).map(|i| {
+                    // SAFETY: same overflow invariant as below.
+                    unsafe { Sym::new_unchecked(i + 1 + COMMON_STRINGS_UTF8.len()) }
+                });
+            }
+        }
         Self::get_common(string).or_else(|| {
             let index = match string {
                 JStrRef::Utf8(s) => self.utf8_interner.get(s.as_bytes()),
@@ -389,7 +418,58 @@ impl Interner {
         T: Into<JStrRef<'a>>,
     {
         let string = string.into();
+        if let JStrRef::Utf8(s) = string {
+            let bytes = s.as_bytes();
+            if bytes.len() == 1 && bytes[0] < 128 {
+                let b = bytes[0] as usize;
+                let cached = self.ascii_1char[b];
+                if cached != 0 {
+                    // SAFETY: `cached` was stored from a valid `Sym::get()` (non-zero).
+                    return unsafe { Sym::new_unchecked(cached) };
+                }
+                if let Some(i) = self.utf8_interner.get(bytes) {
+                    // SAFETY: same overflow invariant as below.
+                    let sym = unsafe { Sym::new_unchecked(i + 1 + COMMON_STRINGS_UTF8.len()) };
+                    self.ascii_1char[b] = sym.get();
+                    return sym;
+                }
+                let index = self.utf8_interner.intern(bytes);
+                let cu = [u16::from(bytes[0])];
+                let utf16_index = self.utf16_interner.intern(&cu);
+                debug_assert_eq!(index, utf16_index);
+                self.latin1_flags.push(true);
+                let sym = index
+                    .checked_add(1 + COMMON_STRINGS_UTF8.len())
+                    .and_then(Sym::new)
+                    .expect("Cannot intern new string: integer overflow");
+                self.ascii_1char[b] = sym.get();
+                return sym;
+            }
+        }
         self.get(string).unwrap_or_else(|| {
+            if let JStrRef::Utf8(s) = string
+                && s.is_ascii()
+            {
+                let bytes = s.as_bytes();
+                let index = self.utf8_interner.intern(bytes);
+                let utf16_index = if bytes.len() <= 64 {
+                    let mut buf = [0u16; 64];
+                    for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
+                        *dst = u16::from(b);
+                    }
+                    self.utf16_interner.intern(&buf[..bytes.len()])
+                } else {
+                    let mut wide = Vec::with_capacity(bytes.len());
+                    wide.extend(bytes.iter().map(|&b| u16::from(b)));
+                    self.utf16_interner.intern(&wide)
+                };
+                debug_assert_eq!(index, utf16_index);
+                self.latin1_flags.push(true);
+                return index
+                    .checked_add(1 + COMMON_STRINGS_UTF8.len())
+                    .and_then(Sym::new)
+                    .expect("Cannot intern new string: integer overflow");
+            }
             let (utf8, utf16) = match string {
                 JStrRef::Utf8(s) => (
                     Some(Cow::Borrowed(s)),
@@ -417,10 +497,17 @@ impl Interner {
 
             self.latin1_flags.push(utf16.iter().all(|&c| c <= 0xFF));
 
-            index
+            let sym = index
                 .checked_add(1 + COMMON_STRINGS_UTF8.len())
                 .and_then(Sym::new)
-                .expect("Cannot intern new string: integer overflow")
+                .expect("Cannot intern new string: integer overflow");
+            if let JStrRef::Utf16(u) = string
+                && u.len() == 1
+                && u[0] < 128
+            {
+                self.ascii_1char[u[0] as usize] = sym.get();
+            }
+            sym
         })
     }
 
@@ -581,19 +668,30 @@ impl Interner {
     }
 
     fn get_common(string: JStrRef<'_>) -> Option<Sym> {
+        // Every entry in `COMMON_STRINGS_UTF8` has length 0 or 2..=12 (ASCII).
         match string {
-            JStrRef::Utf8(s) => COMMON_STRINGS_UTF8.get_index(s).map(|idx| {
-                // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
-                // In this case, we don't need to worry about overflows because we have a static
-                // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
-                unsafe { Sym::new_unchecked(idx + 1) }
-            }),
-            JStrRef::Utf16(s) => COMMON_STRINGS_UTF16.get_index_of(&s).map(|idx| {
-                // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
-                // In this case, we don't need to worry about overflows because we have a static
-                // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
-                unsafe { Sym::new_unchecked(idx + 1) }
-            }),
+            JStrRef::Utf8(s) => {
+                if s.len() == 1 || s.len() > 12 {
+                    return None;
+                }
+                COMMON_STRINGS_UTF8.get_index(s).map(|idx| {
+                    // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
+                    // In this case, we don't need to worry about overflows because we have a static
+                    // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
+                    unsafe { Sym::new_unchecked(idx + 1) }
+                })
+            }
+            JStrRef::Utf16(s) => {
+                if s.len() == 1 || s.len() > 12 {
+                    return None;
+                }
+                COMMON_STRINGS_UTF16.get_index_of(&s).map(|idx| {
+                    // SAFETY: `idx >= 0`, since it's an `usize`, and `idx + 1 > 0`.
+                    // In this case, we don't need to worry about overflows because we have a static
+                    // assertion in place checking that `COMMON_STRINGS.len() < usize::MAX`.
+                    unsafe { Sym::new_unchecked(idx + 1) }
+                })
+            }
         }
     }
 }
@@ -616,5 +714,46 @@ where
 {
     fn to_interned_string(&self, interner: &Interner) -> String {
         self.to_indented_string(interner, 0)
+    }
+}
+
+#[cfg(test)]
+mod ascii_cache_tests {
+    use super::*;
+    use alloc::string::String;
+
+    #[test]
+    fn get_common_length_guard_matches_all_common_entries() {
+        for (idx, s) in COMMON_STRINGS_UTF8.iter().enumerate() {
+            let sym = Interner::get_common(JStrRef::Utf8(s))
+                .expect("every COMMON_STRINGS_UTF8 entry must match get_common");
+            assert_eq!(sym.get(), idx + 1);
+        }
+        assert!(Interner::get_common(JStrRef::Utf8("x")).is_none());
+        assert!(Interner::get_common(JStrRef::Utf8("thirteenchars")).is_none());
+    }
+
+    #[test]
+    fn ascii_1char_and_stack_widening_roundtrip() {
+        let mut interner = Interner::new();
+        for b in 0u8..128 {
+            let buf = [b];
+            let s = core::str::from_utf8(&buf).unwrap();
+            let sym1 = interner.get_or_intern(s);
+            let sym2 = interner.get_or_intern(s);
+            assert_eq!(sym1, sym2);
+            assert_eq!(interner.get(s), Some(sym1));
+            assert_eq!(interner.resolve_expect(sym1).utf8(), Some(s));
+            assert!(interner.is_latin1(sym1));
+        }
+
+        let short_ascii = "identifier_42";
+        let long_ascii: String = core::iter::repeat_n('a', 120).collect();
+        let s1 = interner.get_or_intern(short_ascii);
+        let s2 = interner.get_or_intern(long_ascii.as_str());
+        assert_eq!(interner.get(short_ascii), Some(s1));
+        assert_eq!(interner.get(long_ascii.as_str()), Some(s2));
+        assert_eq!(interner.resolve_expect(s1).utf8(), Some(short_ascii));
+        assert_eq!(interner.resolve_expect(s2).utf8(), Some(long_ascii.as_str()));
     }
 }

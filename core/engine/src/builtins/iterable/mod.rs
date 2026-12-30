@@ -392,8 +392,23 @@ pub struct IteratorRecord {
     /// Whether the iterator has been closed.
     done: bool,
 
-    /// The result of the last call to `next`.
-    last_result: IteratorResult,
+    /// The result of the last call to `next` (lazy to avoid allocating an empty
+    /// placeholder object on every iterator creation).
+    last_result: Option<IteratorResult>,
+
+    /// Inline fast state for `for..in` loops, avoiding per-loop GC object /
+    /// `NativeFunction` allocations and per-step `{ value, done }` objects.
+    for_in: Option<Box<crate::builtins::object::for_in_iterator::FastForIn>>,
+
+    /// Cached value yielded by an inline fast iterator step (e.g., dense `ArrayIterator`),
+    /// avoiding allocating a `{ value, done }` `IteratorResult` object per step.
+    fast_value: Option<JsValue>,
+
+    /// Inline index for zero-allocation dense `Array` iteration (`u32::MAX` when inactive).
+    /// While active, `iterator` stores the target `Array` object directly and `next_method`
+    /// is `undefined` until materialized via [`Self::materialize_fast_array`].
+    #[unsafe_ignore_trace]
+    fast_array_idx: u32,
 }
 
 impl IteratorRecord {
@@ -405,9 +420,126 @@ impl IteratorRecord {
             iterator,
             next_method,
             done: false,
-            last_result: IteratorResult {
-                object: JsObject::with_null_proto(),
-            },
+            last_result: None,
+            for_in: None,
+            fast_value: None,
+            fast_array_idx: u32::MAX,
+        }
+    }
+
+    /// Creates an inline dense-array [`IteratorRecord`] without allocating an `ArrayIterator`
+    /// GC object. Caller must have verified `%Array.prototype%[@@iterator]` and
+    /// `%ArrayIteratorPrototype%.next` are intrinsic (and no `return` method on chain).
+    #[inline]
+    pub(crate) fn new_fast_array(array: JsObject) -> Self {
+        Self {
+            iterator: array,
+            next_method: JsValue::undefined(),
+            done: false,
+            last_result: None,
+            for_in: None,
+            fast_value: None,
+            fast_array_idx: 0,
+        }
+    }
+
+    /// Creates a fast `for..in` [`IteratorRecord`] backed by a pooled `Box<FastForIn>`.
+    #[inline]
+    pub(crate) fn new_fast_for_in_boxed(
+        object: JsObject,
+        fast: Box<crate::builtins::object::for_in_iterator::FastForIn>,
+    ) -> Self {
+        Self {
+            iterator: object,
+            next_method: JsValue::undefined(),
+            done: false,
+            last_result: None,
+            for_in: Some(fast),
+            fast_value: None,
+            fast_array_idx: u32::MAX,
+        }
+    }
+
+    /// Returns `true` if this record is an inline zero-allocation dense array iterator.
+    #[inline]
+    pub(crate) const fn is_fast_array(&self) -> bool {
+        self.fast_array_idx != u32::MAX
+    }
+
+    /// Materializes an inline `FastArrayIter` into a standard `ArrayIterator` object +
+    /// intrinsic `next` method for slow-path operations (`IteratorPop`, sparse hole fallback,
+    /// or custom `return` method added mid-loop).
+    pub(crate) fn materialize_fast_array(&mut self, context: &Context) {
+        if self.fast_array_idx == u32::MAX {
+            return;
+        }
+        let idx = u64::from(self.fast_array_idx);
+        let iter_obj = crate::builtins::array::ArrayIterator::create_array_iterator_at(
+            self.iterator.clone(),
+            crate::property::PropertyNameKind::Value,
+            idx,
+            self.done,
+            context,
+        );
+        let next_fn = context
+            .intrinsics()
+            .objects()
+            .iterator_prototypes()
+            .array()
+            .borrow()
+            .properties()
+            .get(&crate::property::PropertyKey::String(js_string!("next")))
+            .and_then(|d| d.value().cloned())
+            .unwrap_or_else(JsValue::undefined);
+        self.iterator = iter_obj;
+        self.next_method = next_fn;
+        self.fast_array_idx = u32::MAX;
+    }
+
+    /// Ultra-fast fused in-place step for inline dense `Array` iteration, returning
+    /// `Some(None)` on done, `Some(Some(val))` on yield, or `None` when the array has a
+    /// hole / non-dense layout and must materialize.
+    #[inline]
+    pub(crate) fn try_step_fast_array_direct_value(
+        &mut self,
+        context: &Context,
+    ) -> Option<Option<JsValue>> {
+        if self.fast_array_idx == u32::MAX {
+            return None;
+        }
+        if self.done {
+            return Some(None);
+        }
+        let borrowed = unsafe { self.iterator.as_ref_fast() };
+        let props = borrowed.properties();
+        let len = props.storage[0]
+            .as_i32()
+            .and_then(|n| u32::try_from(n).ok())?;
+        let idx = self.fast_array_idx;
+        if idx >= len {
+            self.done = true;
+            return Some(None);
+        }
+        if let Some(val) = props.get_dense_property(idx) {
+            self.fast_array_idx = idx + 1;
+            self.done = false;
+            return Some(Some(val));
+        }
+        if crate::builtins::Array::array_proto_chain_has_no_indices(context)
+            && props.get_fast_indexed_property(idx, true).is_some()
+        {
+            self.fast_array_idx = idx + 1;
+            self.done = false;
+            return Some(Some(JsValue::undefined()));
+        }
+        None
+    }
+
+    /// Returns any pooled [`FastForIn`] back to `vm`'s free list before dropping.
+    #[inline]
+    pub(crate) fn recycle_fast_for_in(&mut self, vm: &crate::vm::Vm) {
+        if let Some(boxed) = self.for_in.take() {
+            crate::builtins::object::for_in_iterator::FastForIn::recycle(boxed, vm);
         }
     }
 
@@ -422,8 +554,10 @@ impl IteratorRecord {
     }
 
     /// Gets the last result object of the iterator record.
-    pub(crate) const fn last_result(&self) -> &IteratorResult {
-        &self.last_result
+    pub(crate) fn last_result_object(&self) -> JsObject {
+        self.last_result
+            .as_ref()
+            .map_or_else(JsObject::with_null_proto, |r| r.object().clone())
     }
 
     /// Runs `f`, setting the `done` field of this `IteratorRecord` to `true` if `f` returns
@@ -441,7 +575,125 @@ impl IteratorRecord {
 
     /// Gets the current value of the `IteratorRecord`.
     pub(crate) fn value(&mut self, context: &mut Context) -> JsResult<JsValue> {
-        self.set_done_on_err(|iter| iter.last_result.value(context))
+        if let Some(fi) = &self.for_in {
+            return Ok(fi.current_value());
+        }
+        if let Some(v) = &self.fast_value {
+            return Ok(v.clone());
+        }
+        self.set_done_on_err(|iter| match &iter.last_result {
+            Some(r) => r.value(context),
+            None => Ok(JsValue::undefined()),
+        })
+    }
+
+    /// Returns `true` if this record is backed by a [`FastForIn`] state.
+    #[inline]
+    pub(crate) const fn is_fast_for_in(&self) -> bool {
+        self.for_in.is_some()
+    }
+
+    /// Returns a clone of the current value if backed by [`FastForIn`] or an inline
+    /// fast iterator step.
+    #[inline]
+    pub(crate) fn fast_inline_value(&self) -> Option<JsValue> {
+        if let Some(fi) = &self.for_in {
+            return Some(fi.current_value());
+        }
+        self.fast_value.clone()
+    }
+
+    /// Ultra-fast fused in-place step for `FastForIn` returning `Some(None)` on done
+    /// or `Some(Some(val))` directly without storing/re-cloning `current`.
+    #[inline]
+    pub(crate) fn try_step_fast_for_in_inline_value(
+        &mut self,
+        cur_epoch: u64,
+        cache: &std::cell::Cell<crate::vm::PropKeyCacheEntry>,
+    ) -> Option<Option<JsValue>> {
+        let res = self
+            .for_in
+            .as_mut()?
+            .try_step_fast_inline_value(cur_epoch, cache)?;
+        self.done = res.is_none();
+        Some(res)
+    }
+
+    /// Ultra-fast in-place step for `FastForIn` without borrowing `Context`.
+    #[inline]
+    pub(crate) fn try_step_fast_for_in_inline(
+        &mut self,
+        cur_epoch: u64,
+        cache: &std::cell::Cell<crate::vm::PropKeyCacheEntry>,
+    ) -> Option<bool> {
+        let done = self.for_in.as_mut()?.try_step_fast_inline(cur_epoch, cache)?;
+        self.done = done;
+        Some(done)
+    }
+
+    /// Fast in-place step for a dense `ArrayIterator` whose `next_method` is the intrinsic
+    /// `%ArrayIteratorPrototype%.next`, avoiding `{ value, done }` object allocation.
+    #[inline]
+    pub(crate) fn try_step_fast_array_inline(&mut self, context: &Context) -> Option<bool> {
+        if self.for_in.is_some() {
+            return None;
+        }
+        if self.fast_array_idx != u32::MAX {
+            return match self.try_step_fast_array_direct_value(context)? {
+                Some(val) => {
+                    self.fast_value = Some(val);
+                    self.last_result = None;
+                    Some(false)
+                }
+                None => {
+                    self.fast_value = Some(JsValue::undefined());
+                    self.last_result = None;
+                    Some(true)
+                }
+            };
+        }
+        let next_obj = self.next_method.as_object_borrowed()?;
+        let native_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> =
+            crate::native_function::native_function_call;
+        if !std::ptr::fn_addr_eq(next_obj.vtable().__call__, native_call) {
+            return None;
+        }
+        let arr_iter_next: crate::native_function::NativeFunctionPointer =
+            crate::builtins::array::ArrayIterator::next;
+        let is_intrinsic_next = next_obj
+            .downcast_ref::<crate::native_function::NativeFunctionObject>()
+            .is_some_and(|nf| {
+                nf.constructor.is_none()
+                    && nf
+                        .f
+                        .as_fn_ptr()
+                        .is_some_and(|p| std::ptr::fn_addr_eq(p, arr_iter_next))
+            });
+        if !is_intrinsic_next {
+            return None;
+        }
+        let mut arr_iter = self
+            .iterator
+            .downcast_mut::<crate::builtins::array::ArrayIterator>()?;
+        let step_res = arr_iter.try_step_dense_value(context)?;
+        match step_res {
+            Some(val) => {
+                self.done = false;
+                self.fast_value = Some(val);
+                self.last_result = None;
+                Some(false)
+            }
+            None => {
+                self.done = true;
+                self.fast_value = Some(JsValue::undefined());
+                self.last_result = None;
+                Some(true)
+            }
+        }
     }
 
     /// Get the `[[Done]]` field of the `IteratorRecord`.
@@ -451,6 +703,7 @@ impl IteratorRecord {
 
     /// Updates the current result value of this iterator record.
     pub(crate) fn update_result(&mut self, result: JsValue, context: &mut Context) -> JsResult<()> {
+        self.fast_value = None;
         self.set_done_on_err(|iter| {
             // 3. If Type(result) is not Object, throw a TypeError exception.
             // 4. Return result.
@@ -465,7 +718,7 @@ impl IteratorRecord {
             // 3. If done is true, return false.
             iter.done = result.complete(context)?;
 
-            iter.last_result = result;
+            iter.last_result = Some(result);
 
             Ok(())
         })
@@ -500,6 +753,9 @@ impl IteratorRecord {
         // 6. Return result.
         // NOTE: In this case, `set_done_on_err` does all the heavylifting for us, which
         // simplifies the instructions below.
+        if self.fast_array_idx != u32::MAX {
+            self.materialize_fast_array(context);
+        }
         self.set_done_on_err(|iter| {
             iter.next_method
                 .call(
@@ -522,6 +778,25 @@ impl IteratorRecord {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-iteratorstep
     pub(crate) fn step(&mut self, context: &mut Context) -> JsResult<bool> {
+        if let Some(fi) = &mut self.for_in {
+            match fi.step(context) {
+                Ok(done) => {
+                    self.done = done;
+                    return Ok(done);
+                }
+                Err(err) => {
+                    self.done = true;
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(done) = self.try_step_fast_array_inline(context) {
+            return Ok(done);
+        }
+        if self.fast_array_idx != u32::MAX {
+            self.materialize_fast_array(context);
+        }
+        self.fast_value = None;
         self.set_done_on_err(|iter| {
             // 1. Let result be ? IteratorNext(iteratorRecord).
             let result = iter.next(None, context)?;
@@ -536,7 +811,7 @@ impl IteratorRecord {
             //     b. Return done.
             iter.done = result.complete(context)?;
 
-            iter.last_result = result;
+            iter.last_result = Some(result);
 
             // 6. Return result.
             Ok(iter.done)
@@ -605,6 +880,42 @@ impl IteratorRecord {
         completion: JsResult<JsValue>,
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        if self.for_in.is_some() {
+            return completion;
+        }
+        if self.fast_array_idx != u32::MAX {
+            let ic_epoch = boa_gc::collection_epoch();
+            let realm_addr = context.vm.frame().realm.addr() as usize;
+            if OrdinaryObject::array_iter_next_if_intrinsic(context, ic_epoch, realm_addr).is_some()
+            {
+                return completion;
+            }
+            let mat = crate::builtins::array::ArrayIterator::create_array_iterator_at(
+                self.iterator.clone(),
+                crate::property::PropertyNameKind::Value,
+                u64::from(self.fast_array_idx),
+                self.done,
+                context,
+            );
+            let inner_result = mat.get_method(js_string!("return"), context);
+            let inner_result = match inner_result {
+                Ok(Some(r)) => r.call(&mat.into(), &[], context),
+                Ok(None) => return completion,
+                Err(e) => {
+                    completion?;
+                    return Err(e);
+                }
+            };
+            let completion = completion?;
+            let inner_result = inner_result?;
+            return if inner_result.is_object() {
+                Ok(completion)
+            } else {
+                Err(JsNativeError::typ()
+                    .with_message("inner result was not an object")
+                    .into())
+            };
+        }
         // 1. Assert: Type(iteratorRecord.[[Iterator]]) is Object.
 
         // 2. Let iterator be iteratorRecord.[[Iterator]].

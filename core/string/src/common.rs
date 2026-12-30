@@ -59,11 +59,25 @@ impl StaticJsStrings {
         panic!("couldn't find the required string on the common string array");
     }
 
+    /// Returns a zero-allocation static 1-character [`JsString`] for any ASCII byte (`< 0x80`).
+    #[inline]
+    #[must_use]
+    pub const fn ascii_char(b: u8) -> JsString {
+        debug_assert!(b < 128);
+        JsString::from_static(&ASCII_SINGLE_CHAR[b as usize])
+    }
+
     /// Gets the `JsString` corresponding to `string`, or `None` if the string
     /// doesn't exist inside the static array.
     #[inline]
     #[must_use]
     pub fn get_string(string: &JsStr<'_>) -> Option<JsString> {
+        if string.len() == 1
+            && let Some(latin1) = string.as_latin1()
+            && latin1[0] < 128
+        {
+            return Some(Self::ascii_char(latin1[0]));
+        }
         if string.len() > MAX_STATIC_LENGTH {
             return None;
         }
@@ -970,3 +984,41 @@ const RAW_STATICS: &[StaticString] = &[
     StaticString::new(JsStr::latin1("_".as_bytes())),
     StaticString::new(JsStr::latin1("$".as_bytes())),
 ];
+
+static ASCII_BYTES: [u8; 128] = {
+    let mut bytes = [0u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        bytes[i] = i as u8;
+        i += 1;
+    }
+    bytes
+};
+
+static ASCII_SINGLE_CHAR: [StaticString; 128] = {
+    let mut out = [StaticString::new(JsStr::latin1(&[])); 128];
+    let mut i = 0;
+    while i < 128 {
+        out[i] = StaticString::new(JsStr::latin1(ASCII_BYTES.split_at(i).1.split_at(1).0));
+        i += 1;
+    }
+    out
+};
+
+#[cfg(test)]
+mod ascii_char_tests {
+    use super::*;
+
+    #[test]
+    fn ascii_char_returns_exact_single_byte_static_strings() {
+        for b in 0u8..128 {
+            let s = StaticJsStrings::ascii_char(b);
+            assert_eq!(s.len(), 1);
+            let expected = [b];
+            assert_eq!(
+                s.to_std_string_escaped(),
+                core::str::from_utf8(&expected).unwrap()
+            );
+        }
+    }
+}

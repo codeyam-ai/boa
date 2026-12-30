@@ -123,6 +123,9 @@ pub struct Parser<'a, R> {
     path: Option<&'a Path>,
     /// Cursor of the parser, pointing to the lexer and used to get tokens for the parser.
     cursor: Cursor<R>,
+    /// When `true`, skips function-body pre-scanning so all inner function ASTs
+    /// and scopes are parsed eagerly (used for off-main-thread pre-parsing).
+    disable_prescan: bool,
 }
 
 impl<'a, R: ReadChar> Parser<'a, R> {
@@ -131,7 +134,36 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         Self {
             path: source.path,
             cursor: Cursor::new(source.reader),
+            disable_prescan: false,
         }
+    }
+
+    /// Creates a new `Parser` that tracks [`LinearPosition`](boa_ast::LinearPosition)
+    /// starting at `linear_offset` without allocating or buffering a [`SourceText`](boa_ast::SourceText).
+    ///
+    /// Intended for sub-parsers (such as lazy function body re-parsing) whose parent
+    /// already retains the full script's [`SourceText`](boa_ast::SourceText).
+    pub fn new_without_source(source: Source<'a, R>, linear_offset: usize) -> Self {
+        Self {
+            path: source.path,
+            cursor: Cursor::new_without_source(source.reader, linear_offset),
+            disable_prescan: false,
+        }
+    }
+
+    /// Disables function-body pre-scanning when `disable` is `true`.
+    #[inline]
+    pub fn set_disable_prescan(&mut self, disable: bool) {
+        self.disable_prescan = disable;
+    }
+
+    /// Returns the number of syntactic direct `eval(...)` calls observed while parsing.
+    ///
+    /// When `0`, the parsed AST is guaranteed to contain no direct `eval` call.
+    #[inline]
+    #[must_use]
+    pub const fn direct_eval_count(&self) -> u32 {
+        self.cursor.direct_eval_count()
     }
 
     /// Parse the full input as a [ECMAScript Script][spec] into the boa AST representation without source text.
@@ -147,6 +179,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         scope: &Scope,
         interner: &mut Interner,
     ) -> ParseResult<boa_ast::Script> {
+        self.cursor.disable_source_collection(0);
         self.cursor.set_allow_prescan(false);
         self.cursor.set_goal(InputElement::HashbangOrRegExp);
         let (mut ast, _source) = ScriptParser::new(false).parse(&mut self.cursor, interner)?;
@@ -169,7 +202,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         scope: &Scope,
         interner: &mut Interner,
     ) -> ParseResult<ScriptParseOutput> {
-        self.cursor.set_allow_prescan(true);
+        self.cursor.set_allow_prescan(!self.disable_prescan);
         self.cursor.set_goal(InputElement::HashbangOrRegExp);
         let (mut ast, source) = ScriptParser::new(false).parse(&mut self.cursor, interner)?;
         if let Err(reason) = ast.analyze_scope(scope, interner) {
@@ -219,6 +252,7 @@ impl<'a, R: ReadChar> Parser<'a, R> {
     where
         R: ReadChar,
     {
+        self.cursor.disable_source_collection(0);
         self.cursor.set_allow_prescan(false);
         self.cursor.set_goal(InputElement::HashbangOrRegExp);
         let (mut module, _source) = ModuleParser.parse(&mut self.cursor, interner)?;
@@ -285,6 +319,23 @@ impl<'a, R: ReadChar> Parser<'a, R> {
         allow_await: bool,
     ) -> ParseResult<FunctionBody> {
         let mut parser = FunctionStatementList::new(allow_yield, allow_await, "function body");
+        parser.parse_full_input(true);
+        parser.parse(&mut self.cursor, interner)
+    }
+
+    /// Parses a previously pre-scanned plain function body, allowing nested function
+    /// bodies inside it to be pre-scanned recursively against the parent script's
+    /// [`SourceText`](boa_ast::SourceText) using the linear offset configured on this parser.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` on any parsing error, including invalid reads of the bytes being parsed.
+    pub fn parse_prescanned_function_body(
+        &mut self,
+        interner: &mut Interner,
+    ) -> ParseResult<FunctionBody> {
+        self.cursor.set_allow_prescan(!self.disable_prescan);
+        let mut parser = FunctionStatementList::new(false, false, "function body");
         parser.parse_full_input(true);
         parser.parse(&mut self.cursor, interner)
     }

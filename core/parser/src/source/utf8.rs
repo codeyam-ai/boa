@@ -138,6 +138,79 @@ impl<R: Read> ReadChar for UTF8Input<R> {
     }
 }
 
+/// Zero-copy input for in-memory UTF-8 byte slices.
+///
+/// Unlike [`UTF8Input`], this reader reads directly from the borrowed byte slice
+/// without a 16 KiB staging buffer or `memmove` shifts during lookahead/pre-scanning.
+#[derive(Debug)]
+pub struct UTF8SliceInput<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> UTF8SliceInput<'a> {
+    /// Creates a new `UTF8SliceInput` over `bytes`.
+    #[must_use]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    #[inline(always)]
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+}
+
+impl ReadChar for UTF8SliceInput<'_> {
+    #[inline]
+    fn size_hint(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
+    fn buffered_slice(&self) -> &[u8] {
+        &self.bytes[self.pos..]
+    }
+
+    #[inline]
+    fn advance_buffered(&mut self, n: usize) {
+        debug_assert!(self.pos + n <= self.bytes.len());
+        self.pos += n;
+    }
+
+    #[inline]
+    fn ensure_buffered(&mut self, _min_bytes: usize) -> io::Result<&[u8]> {
+        Ok(&self.bytes[self.pos..])
+    }
+
+    #[inline]
+    fn next_char(&mut self) -> io::Result<Option<u32>> {
+        let Some(&x) = self.bytes.get(self.pos) else {
+            return Ok(None);
+        };
+        self.pos += 1;
+        if x < 128 {
+            return Ok(Some(u32::from(x)));
+        }
+
+        let init = utf8_first_byte(x, 2);
+        let y = self.next_byte().unwrap_or(0);
+        let mut ch = utf8_acc_cont_byte(init, y);
+        if x >= 0xE0 {
+            let z = self.next_byte().unwrap_or(0);
+            let y_z = utf8_acc_cont_byte(u32::from(y & CONT_MASK), z);
+            ch = (init << 12) | y_z;
+            if x >= 0xF0 {
+                let w = self.next_byte().unwrap_or(0);
+                ch = ((init & 7) << 18) | utf8_acc_cont_byte(y_z, w);
+            }
+        }
+        Ok(Some(ch))
+    }
+}
+
 /// Mask of the value bits of a continuation byte.
 const CONT_MASK: u8 = 0b0011_1111;
 

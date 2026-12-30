@@ -48,6 +48,7 @@ mod call_frame;
 mod code_block;
 mod completion_record;
 pub(crate) mod inline_cache;
+pub(crate) mod graph_walk;
 pub(crate) mod int_expr;
 mod runtime_limits;
 
@@ -60,6 +61,42 @@ pub mod flowgraph;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) const FOR_IN_KEYS_CACHE_SIZE: usize = 2048;
+
+/// Number of slots in the direct-mapped `new RegExp(pattern, flags)` compilation cache.
+pub(crate) const REGEXP_CACHE_SIZE: usize = 1024;
+
+/// Number of slots in the direct-mapped epoch-keyed shape->id_slot cache for `ForInGraphWalk`.
+pub(crate) const GRAPH_WALK_ID_CACHE_SIZE: usize = 512;
+
+/// Single-entry direct-mapped cache for `(shape_addr, key_bits) -> (slot_index, attrs)`
+/// populated by `FastForIn` and `GetPropertyByValue` / `hasOwnProperty` so repeated
+/// dynamic string-key accesses on the same `(object, key)` skip `SharedShape::lookup`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PropKeyCacheEntry {
+    pub(crate) epoch: u64,
+    pub(crate) shape_addr: usize,
+    #[cfg(not(feature = "jsvalue-enum"))]
+    pub(crate) key_bits: crate::value::RawJsValueBits,
+    pub(crate) slot_index: u32,
+    pub(crate) attrs: crate::object::shape::slot::SlotAttributes,
+    /// `true` when `FastForIn` verified the object has no own `"hasOwnProperty"` and its
+    /// prototype chain delegates directly to `%Object.prototype%` (or `%Array.prototype%`).
+    pub(crate) clean_for_hop: bool,
+}
+
+impl PropKeyCacheEntry {
+    pub(crate) const EMPTY: Self = Self {
+        epoch: u64::MAX,
+        shape_addr: 0,
+        #[cfg(not(feature = "jsvalue-enum"))]
+        key_bits: crate::value::RawJsValueBits::EMPTY,
+        slot_index: 0,
+        attrs: crate::object::shape::slot::SlotAttributes::empty(),
+        clean_for_hop: false,
+    };
+}
 
 /// Virtual Machine.
 #[derive(Debug)]
@@ -104,6 +141,78 @@ pub struct Vm {
     pub(crate) array_proto_no_indices_epoch: std::cell::Cell<u64>,
     pub(crate) array_proto_no_indices_realm: std::cell::Cell<usize>,
     pub(crate) array_proto_no_indices_val: std::cell::Cell<bool>,
+
+    /// Epoch-keyed cache for `%Object.prototype%` having zero enumerable own properties.
+    pub(crate) obj_proto_no_enum_epoch: std::cell::Cell<u64>,
+    pub(crate) obj_proto_no_enum_realm: std::cell::Cell<usize>,
+    pub(crate) obj_proto_no_enum_val: std::cell::Cell<bool>,
+
+    /// Epoch-keyed cache for `%String.prototype%.slice` being the intrinsic `String::slice`.
+    pub(crate) str_proto_slice_epoch: std::cell::Cell<u64>,
+    pub(crate) str_proto_slice_realm: std::cell::Cell<usize>,
+    pub(crate) str_proto_slice_val: std::cell::Cell<bool>,
+
+    /// Epoch-keyed cache for core built-in prototypes having no `@@toStringTag`.
+    pub(crate) builtin_protos_no_tag_epoch: std::cell::Cell<u64>,
+    pub(crate) builtin_protos_no_tag_realm: std::cell::Cell<usize>,
+    pub(crate) builtin_protos_no_tag_val: std::cell::Cell<bool>,
+
+    /// Epoch-keyed cache for `Object.prototype.toString.call(x).slice(...)` intrinsic chain.
+    pub(crate) obj_to_string_slice_epoch: std::cell::Cell<u64>,
+    pub(crate) obj_to_string_slice_realm: std::cell::Cell<usize>,
+    pub(crate) obj_to_string_slice_gshape: std::cell::Cell<usize>,
+    pub(crate) obj_to_string_slice_glex: std::cell::Cell<usize>,
+    pub(crate) obj_to_string_slice_val: std::cell::Cell<bool>,
+
+    /// Epoch-keyed cache for `%Array.prototype%[@@iterator]` and `%ArrayIteratorPrototype%.next`.
+    pub(crate) arr_iter_next_epoch: std::cell::Cell<u64>,
+    pub(crate) arr_iter_next_realm: std::cell::Cell<usize>,
+    pub(crate) arr_iter_next_val: std::cell::RefCell<Option<JsValue>>,
+
+    /// Epoch-keyed cache for `%Object.prototype%.hasOwnProperty` being intrinsic and unshadowed on `%Array.prototype%`.
+    pub(crate) obj_proto_hop_epoch: std::cell::Cell<u64>,
+    pub(crate) obj_proto_hop_realm: std::cell::Cell<usize>,
+    pub(crate) obj_proto_hop_val: std::cell::Cell<bool>,
+
+    /// Epoch-keyed cache for `%Function.prototype%.call` being the intrinsic `BuiltInFunctionObject::call`.
+    pub(crate) fn_proto_call_epoch: std::cell::Cell<u64>,
+    pub(crate) fn_proto_call_realm: std::cell::Cell<usize>,
+    pub(crate) fn_proto_call_addr: std::cell::Cell<usize>,
+    pub(crate) fn_proto_call_val: std::cell::RefCell<Option<JsValue>>,
+
+    /// Free-list pool of `Box<FastForIn>` allocations recycled across `for..in` loops.
+    pub(crate) fast_for_in_pool:
+        std::cell::RefCell<Vec<Box<crate::builtins::object::for_in_iterator::FastForIn>>>,
+
+    /// 64-entry epoch-keyed cache of `(epoch, ctor_obj_addr, proto_obj_addr)` for native
+    /// constructors (`RegExp`, `Array`, `Error`, host classes) in `Opcode::InstanceOf`.
+    pub(crate) native_ctor_proto_cache: std::cell::Cell<[(u64, usize, usize); 64]>,
+
+    /// Direct-mapped cache of compiled `new RegExp(pattern, flags)` inner state.
+    pub(crate) regexp_cache: std::cell::RefCell<
+        Option<Box<[Option<std::rc::Rc<crate::builtins::regexp::RegExpInner>>]>>,
+    >,
+
+    /// Direct-mapped cache of `(epoch, shape_addr) -> enumerable own keys` for `FastForIn`.
+    pub(crate) for_in_keys_cache: std::cell::RefCell<
+        Option<Box<[(u64, usize, crate::builtins::object::for_in_iterator::CachedShapeKeys)]>>,
+    >,
+
+    /// Epoch-keyed cache for `%Object.prototype%` having no descriptor keys
+    /// (`enumerable`, `configurable`, `value`, `writable`, `get`, `set`).
+    pub(crate) obj_proto_no_desc_epoch: std::cell::Cell<u64>,
+    pub(crate) obj_proto_no_desc_realm: std::cell::Cell<usize>,
+    pub(crate) obj_proto_no_desc_val: std::cell::Cell<bool>,
+
+    /// Direct-mapped cache of `(epoch, shape_addr, key_hash, slot_idx)` for `ForInGraphWalk::read_fast_id`.
+    pub(crate) graph_walk_id_cache: std::cell::RefCell<Option<Box<[(u64, usize, u64, u32)]>>>,
+
+    /// One-shot bypass flag set by `CloneRuntime::fallback_clone` so calling back into the
+    /// clone function runs JS bytecode instead of re-entering `try_exec_for_in_graph_clone`.
+    pub(crate) skip_graph_clone_once: bool,
+
+    /// 1-entry cache for dynamic `(shape, string_key)` own-property lookups (`for..in` + `hasOwnProperty` + `obj[k]`).
+    pub(crate) prop_key_cache: std::cell::Cell<PropKeyCacheEntry>,
 
     #[cfg(feature = "trace")]
     pub(crate) trace: bool,
@@ -473,6 +582,40 @@ impl Vm {
             array_proto_no_indices_epoch: std::cell::Cell::new(u64::MAX),
             array_proto_no_indices_realm: std::cell::Cell::new(0),
             array_proto_no_indices_val: std::cell::Cell::new(false),
+            obj_proto_no_enum_epoch: std::cell::Cell::new(u64::MAX),
+            obj_proto_no_enum_realm: std::cell::Cell::new(0),
+            obj_proto_no_enum_val: std::cell::Cell::new(false),
+            str_proto_slice_epoch: std::cell::Cell::new(u64::MAX),
+            str_proto_slice_realm: std::cell::Cell::new(0),
+            str_proto_slice_val: std::cell::Cell::new(false),
+            builtin_protos_no_tag_epoch: std::cell::Cell::new(u64::MAX),
+            builtin_protos_no_tag_realm: std::cell::Cell::new(0),
+            builtin_protos_no_tag_val: std::cell::Cell::new(false),
+            obj_to_string_slice_epoch: std::cell::Cell::new(u64::MAX),
+            obj_to_string_slice_realm: std::cell::Cell::new(0),
+            obj_to_string_slice_gshape: std::cell::Cell::new(0),
+            obj_to_string_slice_glex: std::cell::Cell::new(0),
+            obj_to_string_slice_val: std::cell::Cell::new(false),
+            arr_iter_next_epoch: std::cell::Cell::new(u64::MAX),
+            arr_iter_next_realm: std::cell::Cell::new(0),
+            arr_iter_next_val: std::cell::RefCell::new(None),
+            obj_proto_hop_epoch: std::cell::Cell::new(u64::MAX),
+            obj_proto_hop_realm: std::cell::Cell::new(0),
+            obj_proto_hop_val: std::cell::Cell::new(false),
+            fn_proto_call_epoch: std::cell::Cell::new(u64::MAX),
+            fn_proto_call_realm: std::cell::Cell::new(0),
+            fn_proto_call_addr: std::cell::Cell::new(0),
+            fn_proto_call_val: std::cell::RefCell::new(None),
+            fast_for_in_pool: std::cell::RefCell::new(Vec::new()),
+            native_ctor_proto_cache: std::cell::Cell::new([(u64::MAX, 0, 0); 64]),
+            regexp_cache: std::cell::RefCell::new(None),
+            for_in_keys_cache: std::cell::RefCell::new(None),
+            obj_proto_no_desc_epoch: std::cell::Cell::new(u64::MAX),
+            obj_proto_no_desc_realm: std::cell::Cell::new(0),
+            obj_proto_no_desc_val: std::cell::Cell::new(false),
+            graph_walk_id_cache: std::cell::RefCell::new(None),
+            skip_graph_clone_once: false,
+            prop_key_cache: std::cell::Cell::new(PropKeyCacheEntry::EMPTY),
             #[cfg(feature = "trace")]
             trace: false,
             #[cfg(feature = "trace")]
@@ -1183,6 +1326,66 @@ impl Context {
             }
 
             #[inline]
+            fn extract_fast_ordinary_or_closure(
+                func_val: &JsValue,
+                caller_realm_addr: usize,
+            ) -> Option<(*const CodeBlock, *const EnvironmentStack)> {
+                let func_obj = func_val.as_object_borrowed()?;
+                let ordinary_call: fn(
+                    &JsObject,
+                    usize,
+                    &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+                )
+                    -> JsResult<crate::object::internal_methods::CallValue> =
+                    crate::builtins::function::function_call;
+                if !std::ptr::fn_addr_eq(func_obj.vtable().__call__, ordinary_call) {
+                    return None;
+                }
+                // SAFETY: `function_call` is exclusively installed on `OrdinaryFunction` objects,
+                // and `function.environments` lives at a fixed GC-pinned address inside the
+                // `GcBox<VTableObject<OrdinaryFunction>>` while `func_obj` stays rooted on the stack.
+                unsafe {
+                    func_obj.with_ref_fast(|erased| {
+                        let typed: &crate::object::Object<
+                            crate::builtins::function::OrdinaryFunction,
+                        > = &*std::ptr::from_ref(erased).cast();
+                        let function = typed.data();
+                        let code_flags = function.code.flags.get();
+                        if code_flags.intersects(
+                            CodeBlockFlags::IS_LAZY
+                                | CodeBlockFlags::IS_CLASS_CONSTRUCTOR
+                                | CodeBlockFlags::HAS_FUNCTION_SCOPE,
+                        ) || function.realm().addr() as usize != caller_realm_addr
+                        {
+                            return None;
+                        }
+                        let env_ptr = if code_flags.contains(CodeBlockFlags::HAS_BINDING_IDENTIFIER)
+                        {
+                            let cached = function.cached_binding_env.get()?;
+                            let global_env = function.realm().environment();
+                            if global_env.poisoned()
+                                || global_env.with()
+                                || cached.has_object_environment()
+                                || cached
+                                    .current_declarative_ref(global_env)
+                                    .is_none_or(|e| e.poisoned() || e.with())
+                            {
+                                return None;
+                            }
+                            std::ptr::from_ref(cached)
+                        } else if function.environments.is_empty() {
+                            std::ptr::null()
+                        } else if function.environments.has_object_environment() {
+                            return None;
+                        } else {
+                            std::ptr::from_ref(&function.environments)
+                        };
+                        Some((std::ptr::from_ref(&*function.code), env_ptr))
+                    })
+                }
+            }
+
+            #[inline]
             fn extract_fast_ordinary(
                 func_val: &JsValue,
                 caller_realm_addr: usize,
@@ -1377,6 +1580,137 @@ impl Context {
                     ic_epoch,
                     ctx,
                 )
+            }
+
+            #[inline(always)]
+            fn try_exec_leaf_free_or_closure(
+                cb_ptr: *const CodeBlock,
+                callee_env_ptr: *const EnvironmentStack,
+                arg0_idx: Option<usize>,
+                arg1_idx: Option<usize>,
+                caller_realm_addr: usize,
+                ic_epoch: u64,
+                ctx: &Context,
+            ) -> Option<JsValue> {
+                match unsafe { (*cb_ptr).leaf_fast_path } {
+                    LeafFastPath::ObjectToStringSlice {
+                        bind_idx,
+                        global_ic,
+                        start,
+                        end,
+                    } => {
+                        let frame = ctx.vm.frame();
+                        let global_env = frame.realm.environment();
+                        if global_env.with() || global_env.poisoned() {
+                            return None;
+                        }
+                        if !callee_env_ptr.is_null()
+                            && unsafe { &*callee_env_ptr }
+                                .current_declarative_ref(global_env)
+                                .is_none_or(|env| env.with() || env.poisoned())
+                        {
+                            return None;
+                        }
+                        let g_ic = unsafe { (&(*cb_ptr).ic).get_unchecked(global_ic as usize) };
+                        let _ = bind_idx;
+                        if !crate::builtins::OrdinaryObject::obj_to_string_slice_fast_check(
+                            ctx,
+                            ic_epoch,
+                            caller_realm_addr,
+                            g_ic,
+                        ) {
+                            return None;
+                        }
+                        let arg_val = match arg0_idx {
+                            Some(idx) => unsafe { ctx.vm.stack.stack.get_unchecked(idx) },
+                            None => &JsValue::undefined(),
+                        };
+                        if start == 8 && end == -1 {
+                            return crate::builtins::OrdinaryObject::fast_to_string_tag_unchecked(
+                                arg_val, ctx,
+                            );
+                        }
+                        let full =
+                            crate::builtins::OrdinaryObject::fast_to_string(arg_val, ctx)?;
+                        let s = full.as_string()?;
+                        let len = s.len() as i64;
+                        let i0 = i64::from(start);
+                        let i1 = i64::from(end);
+                        let from = if i0 < 0 {
+                            (len + i0).max(0)
+                        } else {
+                            i0.min(len)
+                        } as usize;
+                        let to = if i1 < 0 {
+                            (len + i1).max(0)
+                        } else {
+                            i1.min(len)
+                        } as usize;
+                        Some(if from >= to {
+                            crate::js_string!().into()
+                        } else {
+                            unsafe { JsString::slice_unchecked(&s, from, to).into() }
+                        })
+                    }
+                    LeafFastPath::ReturnArgPropIfTruthy { prop_ic } => {
+                        let a0_idx = arg0_idx?;
+                        let obj_ref = unsafe { ctx.vm.stack.stack.get_unchecked(a0_idx) }
+                            .as_object_borrowed()?;
+                        if !std::ptr::fn_addr_eq(
+                            obj_ref.vtable().__get__,
+                            crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get__,
+                        ) {
+                            return None;
+                        }
+                        let ic = unsafe { (&(*cb_ptr).ic).get_unchecked(prop_ic as usize) };
+                        let obj = unsafe { obj_ref.as_ref_fast() };
+                        if let Some(slot_idx) =
+                            ic.lookup_own_data_slot(obj.shape().to_addr_usize(), ic_epoch)
+                        {
+                            let v = unsafe { obj.properties().storage.get_unchecked(slot_idx) };
+                            return v.to_boolean().then(|| v.clone());
+                        }
+                        let (slot, val) =
+                            ic.get_value_fast(obj, ic_epoch, &ctx.vm.megamorphic_cache)?;
+                        if slot.attributes.has_get() && val.is_object() {
+                            return None;
+                        }
+                        val.to_boolean().then_some(val)
+                    }
+                    LeafFastPath::GuardArgStrictEqEnv { arg_idx, bind_idx } => {
+                        if callee_env_ptr.is_null() {
+                            return None;
+                        }
+                        let frame = ctx.vm.frame();
+                        let global_env = frame.realm.environment();
+                        if global_env.with() || global_env.poisoned() {
+                            return None;
+                        }
+                        let env_stack = unsafe { &*callee_env_ptr };
+                        if env_stack
+                            .current_declarative_ref(global_env)
+                            .is_none_or(|env| env.with() || env.poisoned())
+                        {
+                            return None;
+                        }
+                        let locator =
+                            unsafe { (&(*cb_ptr).bindings).get_unchecked(bind_idx as usize) };
+                        let bound_val = env_stack.get_static_binding_direct(global_env, locator)?;
+                        let arg_val = match arg_idx {
+                            0 => match arg0_idx {
+                                Some(idx) => unsafe { ctx.vm.stack.stack.get_unchecked(idx) },
+                                None => &JsValue::undefined(),
+                            },
+                            1 => match arg1_idx {
+                                Some(idx) => unsafe { ctx.vm.stack.stack.get_unchecked(idx) },
+                                None => &JsValue::undefined(),
+                            },
+                            _ => return None,
+                        };
+                        (!arg_val.strict_equals(&bound_val)).then(JsValue::undefined)
+                    }
+                    _ => None,
+                }
             }
 
             #[inline(never)]
@@ -3873,7 +4207,31 @@ impl Context {
                 loop_iteration_count: u64,
                 code_block: *const CodeBlock,
                 func_bits: crate::value::RawJsValueBits,
+                env_ptr: *const EnvironmentStack,
                 flags: CallFrameFlags,
+            }
+
+            #[inline(always)]
+            fn fast_env_is_clean(
+                cur_is_fast: bool,
+                cur_env_ptr: *const EnvironmentStack,
+                frame: &CallFrame,
+                global_env: &Gc<crate::environments::DeclarativeEnvironment>,
+            ) -> bool {
+                if cur_is_fast {
+                    if cur_env_ptr.is_null() {
+                        !global_env.with() && !global_env.poisoned()
+                    } else {
+                        unsafe { &*cur_env_ptr }
+                            .current_declarative_ref(global_env)
+                            .is_some_and(|env| !env.with() && !env.poisoned())
+                    }
+                } else {
+                    frame
+                        .environments
+                        .current_declarative_ref(global_env)
+                        .is_some_and(|env| !env.with() && !env.poisoned())
+                }
             }
 
             #[derive(Clone, Copy)]
@@ -3918,9 +4276,11 @@ impl Context {
                 fast_frames: &mut arrayvec::ArrayVec<FastFrame, 128>,
                 cur: FastFrame,
                 fast_locators: &mut arrayvec::ArrayVec<FastGlobalLocator, 16>,
+                fast_iterators: &mut Vec<(u16, crate::builtins::iterable::IteratorRecord)>,
             ) {
                 let base_realm = vm.frame().realm.clone();
                 let mut active_runnable = vm.frame().active_runnable.clone();
+                let first_pushed_idx = vm.frames.len();
                 for ff in fast_frames.drain(..).chain(std::iter::once(cur)) {
                     if ff.this_slot != ff.fp {
                         vm.stack.stack[ff.fp as usize] =
@@ -3931,14 +4291,19 @@ impl Context {
                         vm.stack.stack[ff.fp as usize + 1] =
                             unsafe { (*JsValue::from_raw_bits_borrowed(ff.func_bits)).clone() };
                     }
-                    let (code, script_or_module) = {
+                    let (code, environments, script_or_module) = {
                         let func_obj = vm.stack.stack[ff.fp as usize + 1]
                             .as_object_borrowed()
                             .expect("fast frame function slot must hold OrdinaryFunction");
                         let func = func_obj
                             .downcast_ref::<crate::builtins::function::OrdinaryFunction>()
                             .expect("fast frame function must be OrdinaryFunction");
-                        (func.code.clone(), func.script_or_module.clone())
+                        let envs = if func.code.has_binding_identifier() && !ff.env_ptr.is_null() {
+                            unsafe { (&*ff.env_ptr).clone() }
+                        } else {
+                            func.environments.clone()
+                        };
+                        (func.code.clone(), envs, func.script_or_module.clone())
                     };
                     let mut frame_flags = ff.flags | CallFrameFlags::REGISTERS_ALREADY_PUSHED;
                     if !frame_flags.contains(CallFrameFlags::THIS_VALUE_CACHED)
@@ -3955,10 +4320,11 @@ impl Context {
                     } else {
                         active_runnable.clone()
                     };
+                    let env_fp = environments.len() as u32;
                     let mut frame =
-                        CallFrame::new(code, runnable, EnvironmentStack::new(), base_realm.clone())
+                        CallFrame::new(code, runnable, environments, base_realm.clone())
                             .with_argument_count(ff.arg_count)
-                            .with_env_fp(0)
+                            .with_env_fp(env_fp)
                             .with_flags(frame_flags);
                     frame.fp = ff.fp;
                     frame.rp = ff.rp;
@@ -3971,6 +4337,12 @@ impl Context {
                     }
                     vm.frames.push(frame);
                 }
+                if !fast_iterators.is_empty() {
+                    for (depth, it) in fast_iterators.drain(..) {
+                        let target_idx = first_pushed_idx + (depth as usize) - 1;
+                        vm.frames[target_idx].iterators.push(it);
+                    }
+                }
                 if !fast_locators.is_empty() {
                     flush_fast_locators(vm, fast_locators);
                 }
@@ -3982,20 +4354,13 @@ impl Context {
                 code_block_ptr: *const CodeBlock,
                 bind_idx: usize,
                 cur_is_fast: bool,
+                cur_env_ptr: *const EnvironmentStack,
                 ic_epoch: u64,
                 cache: &mut [GlobalBindingCacheEntry; 64],
             ) -> Option<(u32, usize, usize, usize)> {
                 let frame = ctx.vm.frame();
                 let global_env = frame.realm.environment();
-                let clean_env = if cur_is_fast {
-                    !global_env.with() && !global_env.poisoned()
-                } else {
-                    frame
-                        .environments
-                        .current_declarative_ref(global_env)
-                        .is_some_and(|env| !env.with() && !env.poisoned())
-                };
-                if !clean_env {
+                if !fast_env_is_clean(cur_is_fast, cur_env_ptr, frame, global_env) {
                     return None;
                 }
                 let realm = &frame.realm;
@@ -4116,6 +4481,8 @@ impl Context {
             let mut fast_frames: arrayvec::ArrayVec<FastFrame, 128> = arrayvec::ArrayVec::new();
             let mut fast_locators: arrayvec::ArrayVec<FastGlobalLocator, 16> =
                 arrayvec::ArrayVec::new();
+            let mut fast_iterators: Vec<(u16, crate::builtins::iterable::IteratorRecord)> =
+                Vec::new();
             let mut global_var_cache = [GlobalBindingCacheEntry::default(); 64];
 
             'reload_frame: loop {
@@ -4154,6 +4521,7 @@ impl Context {
                 let mut cur_is_fast = false;
                 let mut ret_dst: u32 = RET_TO_STACK;
                 let mut cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                let mut cur_env_ptr: *const EnvironmentStack = std::ptr::null();
 
                 struct AccessorReq {
                     is_setter: bool,
@@ -4185,6 +4553,7 @@ impl Context {
                     ic_idx: usize,
                     obj_idx: usize,
                     arg_idx: usize,
+                    ic_epoch: u64,
                 ) -> Option<JsValue> {
                     let default_array_shape = ctx
                         .vm
@@ -4208,22 +4577,27 @@ impl Context {
                     if obj_ref.is_array() {
                         let mut borrowed = obj_ref.borrow_mut();
                         let fn_ptr = ic
-                            .with_value_ref(&borrowed, |slot, mv| {
-                                if slot.attributes.has_get() {
-                                    return None;
-                                }
-                                let fo = mv.as_object_borrowed()?;
-                                if !std::ptr::fn_addr_eq(fo.vtable().__call__, native_call) {
-                                    return None;
-                                }
-                                let nf = fo
-                                    .downcast_ref::<crate::native_function::NativeFunctionObject>(
-                                    )?;
-                                if nf.constructor.is_some() {
-                                    return None;
-                                }
-                                nf.f.as_fn_ptr()
-                            })
+                            .with_value_ref_with_mega(
+                                &borrowed,
+                                ic_epoch,
+                                &ctx.vm.megamorphic_cache,
+                                |slot, mv| {
+                                    if slot.attributes.has_get() {
+                                        return None;
+                                    }
+                                    let fo = mv.as_object_borrowed()?;
+                                    if !std::ptr::fn_addr_eq(fo.vtable().__call__, native_call) {
+                                        return None;
+                                    }
+                                    let nf = fo.downcast_ref::<
+                                        crate::native_function::NativeFunctionObject,
+                                    >()?;
+                                    if nf.constructor.is_some() {
+                                        return None;
+                                    }
+                                    nf.f.as_fn_ptr()
+                                },
+                            )
                             .flatten()?;
                         let array_push: crate::native_function::NativeFunctionPointer =
                             crate::builtins::Array::push;
@@ -4246,28 +4620,73 @@ impl Context {
                                 return Some(JsValue::from(new_len));
                             }
                         }
+                        let has_own_prop: crate::native_function::NativeFunctionPointer =
+                            crate::builtins::OrdinaryObject::has_own_property;
+                        if std::ptr::fn_addr_eq(fn_ptr, has_own_prop) {
+                            drop(borrowed);
+                            return crate::builtins::OrdinaryObject::fast_has_own_property(
+                                &obj_ref,
+                                unsafe { stack.get_unchecked(arg_idx) },
+                                &ctx.vm,
+                            )
+                            .map(JsValue::from);
+                        }
                         None
                     } else {
                         let borrowed = obj_ref.borrow();
                         let fn_ptr = ic
-                            .with_value_ref(&borrowed, |slot, mv| {
-                                if slot.attributes.has_get() {
-                                    return None;
-                                }
-                                let fo = mv.as_object_borrowed()?;
-                                if !std::ptr::fn_addr_eq(fo.vtable().__call__, native_call) {
-                                    return None;
-                                }
-                                let nf = fo
-                                    .downcast_ref::<crate::native_function::NativeFunctionObject>(
-                                    )?;
-                                if nf.constructor.is_some() {
-                                    return None;
-                                }
-                                nf.f.as_fn_ptr()
-                            })
+                            .with_value_ref_with_mega(
+                                &borrowed,
+                                ic_epoch,
+                                &ctx.vm.megamorphic_cache,
+                                |slot, mv| {
+                                    if slot.attributes.has_get() {
+                                        return None;
+                                    }
+                                    let fo = mv.as_object_borrowed()?;
+                                    if !std::ptr::fn_addr_eq(fo.vtable().__call__, native_call) {
+                                        return None;
+                                    }
+                                    let nf = fo.downcast_ref::<
+                                        crate::native_function::NativeFunctionObject,
+                                    >()?;
+                                    if nf.constructor.is_some() {
+                                        return None;
+                                    }
+                                    nf.f.as_fn_ptr()
+                                },
+                            )
                             .flatten()?;
                         drop(borrowed);
+                        let has_own_prop: crate::native_function::NativeFunctionPointer =
+                            crate::builtins::OrdinaryObject::has_own_property;
+                        if std::ptr::fn_addr_eq(fn_ptr, has_own_prop) {
+                            return crate::builtins::OrdinaryObject::fast_has_own_property(
+                                &obj_ref,
+                                unsafe { stack.get_unchecked(arg_idx) },
+                                &ctx.vm,
+                            )
+                            .map(JsValue::from);
+                        }
+                        let fn_proto_call: crate::native_function::NativeFunctionPointer =
+                            crate::builtins::function::BuiltInFunctionObject::call;
+                        if std::ptr::fn_addr_eq(fn_ptr, fn_proto_call) {
+                            if std::ptr::fn_addr_eq(obj_ref.vtable().__call__, native_call)
+                                && let Some(nf) = obj_ref
+                                    .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                                && nf.constructor.is_none()
+                                && let Some(target_ptr) = nf.f.as_fn_ptr()
+                            {
+                                let obj_to_string: crate::native_function::NativeFunctionPointer =
+                                    crate::builtins::OrdinaryObject::to_string;
+                                if std::ptr::fn_addr_eq(target_ptr, obj_to_string) {
+                                    return crate::builtins::OrdinaryObject::fast_to_string(
+                                        unsafe { stack.get_unchecked(arg_idx) },
+                                        ctx,
+                                    );
+                                }
+                            }
+                        }
                         let map_get: crate::native_function::NativeFunctionPointer =
                             crate::builtins::Map::get;
                         let map_has: crate::native_function::NativeFunctionPointer =
@@ -4401,6 +4820,7 @@ impl Context {
                     caller_realm_addr: usize,
                     flags: CallFrameFlags,
                     cur_is_fast: bool,
+                    cur_env_ptr: *const EnvironmentStack,
                     can_push_frame: bool,
                     stack_size_limit: usize,
                     ic_epoch: &mut u64,
@@ -4423,6 +4843,19 @@ impl Context {
                                 })
                             } && (!slot.attributes.has_get() || !result.is_object())
                             {
+                                let this_val =
+                                    unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot).clone() };
+                                ctx.vm.stack.stack.push(this_val);
+                                ctx.vm.stack.stack.push(result);
+                                return PushMethodResult::Done(op_end_pc);
+                            }
+                            if let Some(desc) = str_proto
+                                .borrow()
+                                .properties()
+                                .get(&crate::property::PropertyKey::String(ic.name.clone()))
+                                && let Some(val) = desc.value()
+                            {
+                                let result = val.clone();
                                 let this_val =
                                     unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot).clone() };
                                 ctx.vm.stack.stack.push(this_val);
@@ -4520,14 +4953,12 @@ impl Context {
                                         unsafe { &(*code_block_ptr).bindings[a0_bind_idx] };
                                     let frame = ctx.vm.frame();
                                     let global_env = frame.realm.environment();
-                                    let clean_env = if cur_is_fast {
-                                        !global_env.with() && !global_env.poisoned()
-                                    } else {
-                                        frame
-                                            .environments
-                                            .current_declarative_ref(global_env)
-                                            .is_some_and(|e| !e.with() && !e.poisoned())
-                                    };
+                                    let clean_env = fast_env_is_clean(
+                                        cur_is_fast,
+                                        cur_env_ptr,
+                                        frame,
+                                        global_env,
+                                    );
                                     if locator.is_global() && clean_env {
                                         let g_ic = unsafe {
                                             (&(*code_block_ptr).ic).get_unchecked(a0_ic_idx)
@@ -5341,9 +5772,11 @@ impl Context {
                                     loop_iteration_count: loop_iter,
                                     code_block: code_block_ptr,
                                     func_bits: cur_func_bits,
+                                    env_ptr: cur_env_ptr,
                                     flags,
                                 },
                                 &mut fast_locators,
+                                &mut fast_iterators,
                             );
                         } else if !fast_locators.is_empty() {
                             flush_fast_locators(&mut self.vm, &mut fast_locators);
@@ -5658,6 +6091,87 @@ impl Context {
                         }
                         Opcode::PushFromRegister => {
                             let src = read_u32!(bytes_ptr, pc + 1) as usize;
+                            // Fused zero-stack-traffic 1-arg free call (`f(x)`):
+                            // `PushFromRegister 0 (undefined); PushFromRegister[Take] fn; PushFromRegister[Take] a0; Call 1; [PopIntoRegister|Pop]`
+                            if src == CallFrame::UNDEFINED_REGISTER_INDEX && pc + 20 <= bytes_len {
+                                let b1 = unsafe { *bytes_ptr.add(pc + 5) };
+                                let b2 = unsafe { *bytes_ptr.add(pc + 10) };
+                                if (b1 == Opcode::PushFromRegister as u8
+                                    || b1 == Opcode::PushFromRegisterTake as u8)
+                                    && (b2 == Opcode::PushFromRegister as u8
+                                        || b2 == Opcode::PushFromRegisterTake as u8)
+                                    && unsafe { *bytes_ptr.add(pc + 15) } == Opcode::Call as u8
+                                    && read_u32!(bytes_ptr, pc + 16) == 1
+                                {
+                                    let fn_r = read_u32!(bytes_ptr, pc + 6) as usize;
+                                    let a0_r = read_u32!(bytes_ptr, pc + 11) as usize;
+                                    if let Some((cb_ptr, callee_env_ptr)) =
+                                        extract_fast_ordinary_or_closure(
+                                            unsafe { self.vm.stack.stack.get_unchecked(rp + fn_r) },
+                                            caller_realm_addr,
+                                        )
+                                        && unsafe { (*cb_ptr).leaf_fast_path } != LeafFastPath::None
+                                        && let Some(leaf_res) = try_exec_leaf_free_or_closure(
+                                            cb_ptr,
+                                            callee_env_ptr,
+                                            Some(rp + a0_r),
+                                            None,
+                                            caller_realm_addr,
+                                            ic_epoch,
+                                            self,
+                                        )
+                                    {
+                                        if b1 == Opcode::PushFromRegisterTake as u8 {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    self.vm.stack.stack.as_mut_ptr().add(rp + fn_r),
+                                                    JsValue::undefined(),
+                                                );
+                                            }
+                                        }
+                                        if b2 == Opcode::PushFromRegisterTake as u8 {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    self.vm.stack.stack.as_mut_ptr().add(rp + a0_r),
+                                                    JsValue::undefined(),
+                                                );
+                                            }
+                                        }
+                                        let call_end = pc + 20;
+                                        let rd = peek_ret_dst!(bytes_ptr, bytes_len, call_end);
+                                        if rd < RET_DISCARD {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    self.vm
+                                                        .stack
+                                                        .stack
+                                                        .as_mut_ptr()
+                                                        .add(rp + rd as usize),
+                                                    leaf_res,
+                                                );
+                                            }
+                                            pc = call_end + 5;
+                                        } else if rd == RET_DISCARD {
+                                            if leaf_res.is_pointer() {
+                                                if boa_gc::finalizer_safe() {
+                                                    unsafe {
+                                                        leaf_res.drop_pointer_when_finalizer_safe();
+                                                    }
+                                                } else {
+                                                    drop_js_value_cold(leaf_res);
+                                                }
+                                            } else {
+                                                std::mem::forget(leaf_res);
+                                            }
+                                            pc = call_end + 1;
+                                        } else {
+                                            self.vm.stack.stack.push(leaf_res);
+                                            pc = call_end;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
                             let val =
                                 unsafe { self.vm.stack.stack.get_unchecked(rp + src).clone() };
                             self.vm.stack.stack.push(val);
@@ -6230,7 +6744,27 @@ impl Context {
                                     .strict_equals(stack.get_unchecked(rp + rhs_r))
                             };
                             unsafe { *stack.get_unchecked_mut(rp + dst) = JsValue::new(eq) };
-                            pc += 13;
+                            let next_pc = pc + 13;
+                            if next_pc + 9 <= bytes_len {
+                                let next_op = unsafe { *bytes_ptr.add(next_pc) };
+                                if (next_op == Opcode::JumpIfFalse as u8
+                                    || next_op == Opcode::JumpIfTrue as u8)
+                                    && read_u32!(bytes_ptr, next_pc + 5) as usize == dst
+                                {
+                                    let take = if next_op == Opcode::JumpIfFalse as u8 {
+                                        !eq
+                                    } else {
+                                        eq
+                                    };
+                                    pc = if take {
+                                        read_u32!(bytes_ptr, next_pc + 1) as usize
+                                    } else {
+                                        next_pc + 9
+                                    };
+                                    continue;
+                                }
+                            }
+                            pc = next_pc;
                             continue;
                         }
                         Opcode::StrictNotEq => {
@@ -6244,7 +6778,27 @@ impl Context {
                                     .strict_equals(stack.get_unchecked(rp + rhs_r))
                             };
                             unsafe { *stack.get_unchecked_mut(rp + dst) = JsValue::new(ne) };
-                            pc += 13;
+                            let next_pc = pc + 13;
+                            if next_pc + 9 <= bytes_len {
+                                let next_op = unsafe { *bytes_ptr.add(next_pc) };
+                                if (next_op == Opcode::JumpIfFalse as u8
+                                    || next_op == Opcode::JumpIfTrue as u8)
+                                    && read_u32!(bytes_ptr, next_pc + 5) as usize == dst
+                                {
+                                    let take = if next_op == Opcode::JumpIfFalse as u8 {
+                                        !ne
+                                    } else {
+                                        ne
+                                    };
+                                    pc = if take {
+                                        read_u32!(bytes_ptr, next_pc + 1) as usize
+                                    } else {
+                                        next_pc + 9
+                                    };
+                                    continue;
+                                }
+                            }
+                            pc = next_pc;
                             continue;
                         }
                         Opcode::LogicalAnd => {
@@ -6257,6 +6811,19 @@ impl Context {
                             } else {
                                 pc += 9;
                             }
+                            continue;
+                        }
+                        Opcode::Case => {
+                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let cond_r = read_u32!(bytes_ptr, pc + 9) as usize;
+                            let stack = &self.vm.stack.stack;
+                            let matched = unsafe {
+                                stack
+                                    .get_unchecked(rp + val_r)
+                                    .strict_equals(stack.get_unchecked(rp + cond_r))
+                            };
+                            pc = if matched { target } else { pc + 13 };
                             continue;
                         }
                         Opcode::InstanceOf => {
@@ -6275,12 +6842,23 @@ impl Context {
                                     -> JsResult<
                                     crate::object::internal_methods::CallValue,
                                 > = crate::builtins::function::function_call;
-                                if std::ptr::fn_addr_eq(rhs_obj.vtable().__call__, ordinary_call)
-                                    && crate::builtins::function::OrdinaryFunction::has_ordinary_ctor_get(
-                                        &rhs_obj,
-                                    )
-                                {
-                                    let proto_addr = unsafe {
+                                let native_call: fn(
+                                    &JsObject,
+                                    usize,
+                                    &mut crate::object::internal_methods::InternalMethodCallContext<
+                                        '_,
+                                    >,
+                                )
+                                    -> JsResult<
+                                    crate::object::internal_methods::CallValue,
+                                > = crate::native_function::native_function_call;
+                                let proto_addr = if std::ptr::fn_addr_eq(
+                                    rhs_obj.vtable().__call__,
+                                    ordinary_call,
+                                ) && crate::builtins::function::OrdinaryFunction::has_ordinary_ctor_get(
+                                    &rhs_obj,
+                                ) {
+                                    unsafe {
                                         rhs_obj.with_ref_fast(|erased| {
                                             let typed: &crate::object::Object<
                                                 crate::builtins::function::OrdinaryFunction,
@@ -6291,16 +6869,177 @@ impl Context {
                                         })
                                     }
                                     .or_else(|| {
+                                        let ctor_addr =
+                                            std::ptr::from_ref(&**rhs_obj.inner()) as usize;
+                                        let slot = (ctor_addr >> 6) & 63;
+                                        let cache = self.vm.native_ctor_proto_cache.get();
+                                        let entry = cache[slot];
+                                        if entry.0 == ic_epoch && entry.1 == ctor_addr {
+                                            return Some(entry.2);
+                                        }
                                         let func = rhs_obj.downcast_ref::<
                                             crate::builtins::function::OrdinaryFunction,
                                         >()?;
-                                        let (_, _, addr) = func.refresh_cached_instance_shape(
-                                            &rhs_obj,
-                                            self.root_shape(),
-                                        )?;
-                                        ic_epoch = boa_gc::collection_epoch();
-                                        addr
-                                    });
+                                        if let Some(addr) = func.refresh_has_instance_proto(&rhs_obj) {
+                                            ic_epoch = boa_gc::collection_epoch();
+                                            return Some(addr);
+                                        }
+                                        // Fallback cache for UniqueShape ordinary constructors:
+                                        // mark ctor + prototype chain as prototypes so any
+                                        // mutation bumps `collection_epoch()`.
+                                        let b = rhs_obj.borrow();
+                                        if !b.shape().is_unique() {
+                                            return None;
+                                        }
+                                        b.mark_as_prototype();
+                                        let sh = b.shape();
+                                        let fn_proto = self
+                                            .vm
+                                            .frame()
+                                            .realm
+                                            .intrinsics()
+                                            .constructors()
+                                            .function()
+                                            .prototype_ref();
+                                        let hi_key = crate::property::PropertyKey::Symbol(
+                                            crate::JsSymbol::has_instance(),
+                                        );
+                                        let mut default_hi = false;
+                                        if sh.lookup(&hi_key).is_none() {
+                                            let mut cur_p = sh.prototype();
+                                            let mut hops = 0u8;
+                                            while let Some(p) = cur_p {
+                                                if JsObject::equals(&p, fn_proto) {
+                                                    default_hi = true;
+                                                    break;
+                                                }
+                                                hops += 1;
+                                                if hops > 8
+                                                    || !std::ptr::fn_addr_eq(
+                                                        p.vtable().__get__,
+                                                        crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                                            .__get__,
+                                                    )
+                                                {
+                                                    break;
+                                                }
+                                                let pb = p.borrow();
+                                                pb.mark_as_prototype();
+                                                if pb.shape().lookup(&hi_key).is_some() {
+                                                    break;
+                                                }
+                                                cur_p = pb.shape().prototype();
+                                            }
+                                        }
+                                        if !default_hi {
+                                            return None;
+                                        }
+                                        let po_addr = sh
+                                            .lookup(&crate::property::PropertyKey::from(
+                                                crate::object::PROTOTYPE,
+                                            ))
+                                            .filter(|s| !s.attributes.is_accessor_descriptor())
+                                            .and_then(|s| {
+                                                b.properties()
+                                                    .storage
+                                                    .get(s.index as usize)
+                                                    .and_then(JsValue::as_object_borrowed)
+                                                    .map(|po| {
+                                                        std::ptr::from_ref(&**po.inner()) as usize
+                                                    })
+                                            })?;
+                                        drop(b);
+                                        let mut cache = self.vm.native_ctor_proto_cache.get();
+                                        cache[slot] = (ic_epoch, ctor_addr, po_addr);
+                                        self.vm.native_ctor_proto_cache.set(cache);
+                                        Some(po_addr)
+                                    })
+                                } else if std::ptr::fn_addr_eq(
+                                    rhs_obj.vtable().__call__,
+                                    native_call,
+                                ) && std::ptr::fn_addr_eq(
+                                    rhs_obj.vtable().__get__,
+                                    crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                        .__get__,
+                                ) {
+                                    let ctor_addr = std::ptr::from_ref(&**rhs_obj.inner()) as usize;
+                                    let slot = (ctor_addr >> 6) & 63;
+                                    let mut cache = self.vm.native_ctor_proto_cache.get();
+                                    let entry = cache[slot];
+                                    if entry.0 == ic_epoch && entry.1 == ctor_addr {
+                                        Some(entry.2)
+                                    } else {
+                                        let fn_proto = self
+                                            .vm
+                                            .frame()
+                                            .realm
+                                            .intrinsics()
+                                            .constructors()
+                                            .function()
+                                            .prototype_ref();
+                                        let hi_key = crate::property::PropertyKey::Symbol(
+                                            crate::JsSymbol::has_instance(),
+                                        );
+                                        let proto_opt = {
+                                            let b = rhs_obj.borrow();
+                                            b.mark_as_prototype();
+                                            let sh = b.shape();
+                                            let mut default_hi = false;
+                                            if sh.lookup(&hi_key).is_none() {
+                                                let mut cur_p = sh.prototype();
+                                                let mut hops = 0u8;
+                                                while let Some(p) = cur_p {
+                                                    if JsObject::equals(&p, fn_proto) {
+                                                        default_hi = true;
+                                                        break;
+                                                    }
+                                                    hops += 1;
+                                                    if hops > 8
+                                                        || !std::ptr::fn_addr_eq(
+                                                            p.vtable().__get__,
+                                                            crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                                                .__get__,
+                                                        )
+                                                    {
+                                                        break;
+                                                    }
+                                                    let pb = p.borrow();
+                                                    pb.mark_as_prototype();
+                                                    if pb.shape().lookup(&hi_key).is_some() {
+                                                        break;
+                                                    }
+                                                    cur_p = pb.shape().prototype();
+                                                }
+                                            }
+                                            if default_hi {
+                                                sh.lookup(&crate::property::PropertyKey::from(
+                                                    crate::object::PROTOTYPE,
+                                                ))
+                                                .filter(|s| !s.attributes.is_accessor_descriptor())
+                                                .and_then(|s| {
+                                                    b.properties()
+                                                        .storage
+                                                        .get(s.index as usize)
+                                                        .and_then(JsValue::as_object_borrowed)
+                                                        .map(|po| {
+                                                            std::ptr::from_ref(&**po.inner())
+                                                                as usize
+                                                        })
+                                                })
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(paddr) = proto_opt {
+                                            cache[slot] = (ic_epoch, ctor_addr, paddr);
+                                            self.vm.native_ctor_proto_cache.set(cache);
+                                        }
+                                        proto_opt
+                                    }
+                                } else {
+                                    None
+                                };
+                                {
                                     if let Some(proto_obj_addr) = proto_addr {
                                         let lhs_val = unsafe {
                                             self.vm.stack.stack.get_unchecked(rp + lhs_r)
@@ -6572,14 +7311,12 @@ impl Context {
                                 {
                                     let frame = self.vm.frame();
                                     let global_env = frame.realm.environment();
-                                    let clean_env = if cur_is_fast {
-                                        !global_env.with() && !global_env.poisoned()
-                                    } else {
-                                        frame
-                                            .environments
-                                            .current_declarative_ref(global_env)
-                                            .is_some_and(|env| !env.with() && !env.poisoned())
-                                    };
+                                    let clean_env = fast_env_is_clean(
+                                        cur_is_fast,
+                                        cur_env_ptr,
+                                        frame,
+                                        global_env,
+                                    );
                                     if clean_env {
                                         let t_ic = unsafe {
                                             (&(*code_block_ptr).ic).get_unchecked(this_ic_idx)
@@ -6768,6 +7505,86 @@ impl Context {
                             let max = self.vm.runtime_limits.loop_iteration_limit();
                             if loop_iter <= max {
                                 loop_iter = loop_iter.wrapping_add(1);
+                                // Fused `for..in` / `for..of` loop header:
+                                // `IncrementLoopIteration; IteratorNext; IteratorDone r_d; JumpIfTrue exit, r_d; IteratorValue dst`
+                                if pc + 21 <= bytes_len
+                                    && unsafe { *bytes_ptr.add(pc + 1) }
+                                        == Opcode::IteratorNext as u8
+                                    && unsafe { *bytes_ptr.add(pc + 2) }
+                                        == Opcode::IteratorDone as u8
+                                    && unsafe { *bytes_ptr.add(pc + 7) }
+                                        == Opcode::JumpIfTrue as u8
+                                    && unsafe { *bytes_ptr.add(pc + 16) }
+                                        == Opcode::IteratorValue as u8
+                                    && read_u32!(bytes_ptr, pc + 3) == read_u32!(bytes_ptr, pc + 12)
+                                {
+                                    let step_opt = if cur_is_fast {
+                                        let fast_depth = (fast_frames.len() + 1) as u16;
+                                        if let Some((d, it)) = fast_iterators.last_mut()
+                                            && *d == fast_depth
+                                        {
+                                            if it.is_fast_for_in() {
+                                                it.try_step_fast_for_in_inline_value(
+                                                    ic_epoch,
+                                                    &self.vm.prop_key_cache,
+                                                )
+                                            } else if it.is_fast_array() {
+                                                it.try_step_fast_array_direct_value(self)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        let mut it_opt = self
+                                            .vm
+                                            .frames
+                                            .last_mut()
+                                            .and_then(|f| f.iterators.pop());
+                                        if let Some(mut it) = it_opt.take() {
+                                            let res = if it.is_fast_for_in() {
+                                                it.try_step_fast_for_in_inline_value(
+                                                    ic_epoch,
+                                                    &self.vm.prop_key_cache,
+                                                )
+                                            } else if it.is_fast_array() {
+                                                it.try_step_fast_array_direct_value(self)
+                                            } else {
+                                                None
+                                            };
+                                            unsafe {
+                                                self.vm
+                                                    .frames
+                                                    .last_mut()
+                                                    .unwrap_unchecked()
+                                                    .iterators
+                                                    .push(it);
+                                            }
+                                            res
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(yielded) = step_opt {
+                                        match yielded {
+                                            Some(val) => {
+                                                let dst = read_u32!(bytes_ptr, pc + 17) as usize;
+                                                unsafe {
+                                                    write_reg_cold(
+                                                        self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                                        val,
+                                                    );
+                                                }
+                                                pc += 21;
+                                            }
+                                            None => {
+                                                pc = read_u32!(bytes_ptr, pc + 8) as usize;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
                                 pc += 1;
                                 continue;
                             }
@@ -7173,6 +7990,75 @@ impl Context {
                                         pc + 9,
                                     )
                                 };
+                                // Ultra-fast shortcut for `fn.call(...)`: skips `exec_push_method_fast`
+                                // and `%Function.prototype%` `UniqueShape::lookup` when `fn` is an
+                                // `OrdinaryFunction` inheriting directly from `%Function.prototype%`.
+                                if !is_this
+                                    && unsafe { (&(*code_block_ptr).ic).get_unchecked(ic_idx) }
+                                        .name
+                                        == crate::js_str!("call")
+                                {
+                                    let fast_call_opt = {
+                                        let obj_val = unsafe {
+                                            self.vm.stack.stack.get_unchecked(obj_slot)
+                                        };
+                                        obj_val.as_object_borrowed().and_then(|obj_ref| {
+                                            let ordinary_call: fn(
+                                                &JsObject,
+                                                usize,
+                                                &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+                                            ) -> JsResult<crate::object::internal_methods::CallValue> =
+                                                crate::builtins::function::function_call;
+                                            if !std::ptr::fn_addr_eq(
+                                                obj_ref.vtable().__call__,
+                                                ordinary_call,
+                                            ) {
+                                                return None;
+                                            }
+                                            let templates =
+                                                self.vm.frame().realm.intrinsics().templates();
+                                            let sh = unsafe { obj_ref.as_ref_fast().shape() };
+                                            let sh_addr = sh.to_addr_usize();
+                                            let default_fn = sh_addr
+                                                == templates.function().shape().to_addr_usize()
+                                                || sh_addr
+                                                    == templates
+                                                        .function_with_prototype()
+                                                        .shape()
+                                                        .to_addr_usize()
+                                                || {
+                                                    let fn_proto = self
+                                                        .vm
+                                                        .frame()
+                                                        .realm
+                                                        .intrinsics()
+                                                        .constructors()
+                                                        .function()
+                                                        .prototype_ref();
+                                                    sh.with_prototype(|p| {
+                                                        p.is_some_and(|p| {
+                                                            JsObject::equals(p, fn_proto)
+                                                        })
+                                                    }) && sh
+                                                        .lookup(
+                                                            &crate::property::PropertyKey::String(
+                                                                crate::js_string!("call"),
+                                                            ),
+                                                        )
+                                                        .is_none()
+                                                };
+                                            default_fn.then(|| obj_val.clone())
+                                        })
+                                    };
+                                    if let Some(this_fn) = fast_call_opt
+                                        && let Some(call_fn) = crate::builtins::OrdinaryObject::fn_proto_call_if_intrinsic(self)
+                                    {
+                                        self.vm.stack.stack.push(this_fn);
+                                        self.vm.stack.stack.push(call_fn);
+                                        pc = op_end_pc;
+                                        continue;
+                                    }
+                                }
                                 let depth =
                                     base_frame_depth + fast_frames.len() + usize::from(cur_is_fast);
                                 let can_push = depth < recursion_limit
@@ -7191,6 +8077,7 @@ impl Context {
                                     caller_realm_addr,
                                     flags,
                                     cur_is_fast,
+                                    cur_env_ptr,
                                     can_push,
                                     stack_size_limit,
                                     &mut ep,
@@ -7226,6 +8113,7 @@ impl Context {
                                                     loop_iteration_count: loop_iter,
                                                     code_block: code_block_ptr,
                                                     func_bits: cur_func_bits,
+                                                    env_ptr: cur_env_ptr,
                                                     flags,
                                                 });
                                             }
@@ -7255,6 +8143,7 @@ impl Context {
                                         flags = new_flags;
                                         code_block_ptr = cb_ptr;
                                         cur_func_bits = func_bits;
+                                        cur_env_ptr = std::ptr::null();
                                         let bytes = unsafe { &(*cb_ptr).bytecode.bytes };
                                         bytes_ptr = bytes.as_ptr();
                                         bytes_len = bytes.len();
@@ -7275,9 +8164,11 @@ impl Context {
                                                     loop_iteration_count: loop_iter,
                                                     code_block: code_block_ptr,
                                                     func_bits: cur_func_bits,
+                                                    env_ptr: cur_env_ptr,
                                                     flags,
                                                 },
                                                 &mut fast_locators,
+                                                &mut fast_iterators,
                                             );
                                         } else {
                                             if !fast_locators.is_empty() {
@@ -7793,6 +8684,7 @@ impl Context {
                                 bind_idx: usize,
                                 ic_idx: usize,
                                 cur_is_fast: bool,
+                                cur_env_ptr: *const EnvironmentStack,
                                 fast_frames_len: usize,
                                 fast_frames_full: bool,
                                 bytes_ptr: *const u8,
@@ -7819,14 +8711,12 @@ impl Context {
                                 }
                                 let frame = ctx.vm.frame();
                                 let global_env = frame.realm.environment();
-                                let clean_env = if cur_is_fast {
-                                    !global_env.with() && !global_env.poisoned()
-                                } else {
-                                    frame
-                                        .environments
-                                        .current_declarative_ref(global_env)
-                                        .is_some_and(|env| !env.with() && !env.poisoned())
-                                };
+                                let clean_env = fast_env_is_clean(
+                                    cur_is_fast,
+                                    cur_env_ptr,
+                                    frame,
+                                    global_env,
+                                );
                                 if !clean_env {
                                     return None;
                                 }
@@ -8192,6 +9082,7 @@ impl Context {
                                 bind_idx,
                                 ic_idx,
                                 cur_is_fast,
+                                cur_env_ptr,
                                 fast_frames.len(),
                                 fast_frames.is_full(),
                                 bytes_ptr,
@@ -8228,6 +9119,7 @@ impl Context {
                                                 loop_iteration_count: loop_iter,
                                                 code_block: code_block_ptr,
                                                 func_bits: cur_func_bits,
+                                                env_ptr: cur_env_ptr,
                                                 flags,
                                             });
                                         }
@@ -8256,6 +9148,7 @@ impl Context {
                                     flags = new_flags;
                                     code_block_ptr = cb_ptr;
                                     cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                                    cur_env_ptr = std::ptr::null();
                                     let bytes = unsafe { &(*cb_ptr).bytecode.bytes };
                                     bytes_ptr = bytes.as_ptr();
                                     bytes_len = bytes.len();
@@ -8588,6 +9481,32 @@ impl Context {
                                                 >(obj_ref.borrow())
                                                 };
                                             Some(ta_obj.data().get_element_fast_u32(idx))
+                                        } else if std::ptr::fn_addr_eq(
+                                            obj_ref.vtable().__get__,
+                                            crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                                .__get__,
+                                        ) {
+                                            let borrowed = unsafe { obj_ref.as_ref_fast() };
+                                            let obj_proto = self
+                                                .vm
+                                                .frame()
+                                                .realm
+                                                .intrinsics()
+                                                .constructors()
+                                                .object()
+                                                .prototype_ref();
+                                            let proto_no_indices = borrowed
+                                                .shape()
+                                                .with_prototype(|p| match p {
+                                                    None => true,
+                                                    Some(p) => {
+                                                        JsObject::equals(p, obj_proto)
+                                                            && crate::builtins::Array::array_proto_chain_has_no_indices(self)
+                                                    }
+                                                });
+                                            borrowed
+                                                .properties()
+                                                .get_fast_indexed_property(idx, proto_no_indices)
                                         } else {
                                             None
                                         }
@@ -8600,6 +9519,97 @@ impl Context {
                                         write_reg_cold(
                                             self.vm.stack.stack.as_mut_ptr().add(rp + dst),
                                             element,
+                                        );
+                                    }
+                                    pc += 17;
+                                    continue;
+                                }
+                            } else if let Some(s) =
+                                unsafe { self.vm.stack.stack.get_unchecked(rp + key_r).as_string() }
+                                && let Some(obj_ref) = unsafe {
+                                    self.vm.stack.stack.get_unchecked(rp + obj_r).as_object_borrowed()
+                                }
+                                && std::ptr::fn_addr_eq(
+                                    obj_ref.vtable().__get__,
+                                    crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                        .__get__,
+                                )
+                            {
+                                let fast_val = {
+                                    let borrowed = obj_ref.borrow();
+                                    let shape = borrowed.shape();
+                                    let shape_addr = shape.to_addr_usize();
+                                    #[cfg(not(feature = "jsvalue-enum"))]
+                                    let cache_hit = {
+                                        let key_bits = unsafe {
+                                            self.vm
+                                                .stack
+                                                .stack
+                                                .get_unchecked(rp + key_r)
+                                                .to_raw_bits()
+                                        };
+                                        let c = self.vm.prop_key_cache.get();
+                                        if c.shape_addr == shape_addr
+                                            && c.key_bits == key_bits
+                                            && c.epoch == ic_epoch
+                                            && c.slot_index != u32::MAX
+                                            && !c.attrs.is_accessor_descriptor()
+                                        {
+                                            Some(unsafe {
+                                                borrowed
+                                                    .properties()
+                                                    .storage
+                                                    .get_unchecked(c.slot_index as usize)
+                                                    .clone()
+                                            })
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    #[cfg(feature = "jsvalue-enum")]
+                                    let cache_hit: Option<JsValue> = None;
+                                    if cache_hit.is_some() {
+                                        cache_hit
+                                    } else if let Some(idx) =
+                                        crate::builtins::OrdinaryObject::parse_array_index_str(&s)
+                                    {
+                                        borrowed.properties().get_fast_indexed_property(idx, false)
+                                    } else {
+                                        shape
+                                            .lookup(&crate::property::PropertyKey::String(
+                                                s.clone(),
+                                            ))
+                                            .and_then(|slot| {
+                                                #[cfg(not(feature = "jsvalue-enum"))]
+                                                self.vm.prop_key_cache.set(PropKeyCacheEntry {
+                                                    epoch: ic_epoch,
+                                                    shape_addr,
+                                                    key_bits: unsafe {
+                                                        self.vm
+                                                            .stack
+                                                            .stack
+                                                            .get_unchecked(rp + key_r)
+                                                            .to_raw_bits()
+                                                    },
+                                                    slot_index: slot.index,
+                                                    attrs: slot.attributes,
+                                                    clean_for_hop: false,
+                                                });
+                                                (!slot.attributes.is_accessor_descriptor()).then(
+                                                    || {
+                                                        borrowed.properties().storage
+                                                            [slot.index as usize]
+                                                            .clone()
+                                                    },
+                                                )
+                                            })
+                                    }
+                                };
+                                if let Some(val) = fast_val {
+                                    unsafe {
+                                        write_reg_cold(
+                                            self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                            val,
                                         );
                                     }
                                     pc += 17;
@@ -8825,6 +9835,40 @@ impl Context {
                                                 pc += 17;
                                                 continue;
                                             }
+                                        } else if std::ptr::fn_addr_eq(
+                                            obj_ref.vtable().__set__,
+                                            crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                                .__set__,
+                                        ) {
+                                            let mut borrowed = obj_ref.borrow_mut();
+                                            let obj_proto = self
+                                                .vm
+                                                .frame()
+                                                .realm
+                                                .intrinsics()
+                                                .constructors()
+                                                .object()
+                                                .prototype_ref();
+                                            let proto_no_indices = !borrowed.is_prototype.get()
+                                                && borrowed.extensible
+                                                && borrowed.shape().with_prototype(|p| match p {
+                                                    None => true,
+                                                    Some(p) => {
+                                                        JsObject::equals(p, obj_proto)
+                                                            && p.borrow()
+                                                                .properties()
+                                                                .indexed_properties
+                                                                .is_empty()
+                                                    }
+                                                });
+                                            if proto_no_indices
+                                                && borrowed
+                                                    .properties_mut()
+                                                    .set_ordinary_indexed_value(idx, val_ref)
+                                            {
+                                                pc += 17;
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -8847,6 +9891,17 @@ impl Context {
                                     pc += 9;
                                     continue;
                                 }
+                            } else if !cur_env_ptr.is_null() {
+                                let global_env = self.vm.frame().realm.environment();
+                                if let Some(res) = unsafe { &*cur_env_ptr }
+                                    .get_static_binding_direct(global_env, locator)
+                                {
+                                    unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + dst) = res;
+                                    }
+                                    pc += 9;
+                                    continue;
+                                }
                             }
                         }
                         Opcode::SetName => {
@@ -8863,6 +9918,18 @@ impl Context {
                                     self.vm.stack.stack.get_unchecked(rp + val_r).clone()
                                 };
                                 if self.set_static_binding(locator, val).is_ok() {
+                                    pc += 9;
+                                    continue;
+                                }
+                            } else if !cur_env_ptr.is_null() {
+                                let val = unsafe {
+                                    self.vm.stack.stack.get_unchecked(rp + val_r).clone()
+                                };
+                                let global_env = self.vm.frame().realm.environment();
+                                if unsafe { &*cur_env_ptr }
+                                    .set_static_binding_direct(global_env, locator, val)
+                                    .is_ok()
+                                {
                                     pc += 9;
                                     continue;
                                 }
@@ -8893,6 +9960,25 @@ impl Context {
                                         *self.vm.stack.stack.get_unchecked_mut(rp + val_r) = val;
                                     },
                                 }
+                            } else if !cur_env_ptr.is_null() {
+                                let val = unsafe {
+                                    std::ptr::replace(
+                                        self.vm.stack.stack.as_mut_ptr().add(rp + val_r),
+                                        JsValue::undefined(),
+                                    )
+                                };
+                                let global_env = self.vm.frame().realm.environment();
+                                match unsafe { &*cur_env_ptr }
+                                    .set_static_binding_direct(global_env, locator, val)
+                                {
+                                    Ok(()) => {
+                                        pc += 9;
+                                        continue;
+                                    }
+                                    Err(val) => unsafe {
+                                        *self.vm.stack.stack.get_unchecked_mut(rp + val_r) = val;
+                                    },
+                                }
                             }
                         }
                         Opcode::GetLocator => {
@@ -8904,6 +9990,7 @@ impl Context {
                                         code_block_ptr,
                                         bind_idx,
                                         cur_is_fast,
+                                        cur_env_ptr,
                                         ic_epoch,
                                         &mut global_var_cache,
                                     )
@@ -8937,6 +10024,7 @@ impl Context {
                                         code_block_ptr,
                                         bind_idx,
                                         cur_is_fast,
+                                        cur_env_ptr,
                                         ic_epoch,
                                         &mut global_var_cache,
                                     )
@@ -9088,27 +10176,43 @@ impl Context {
                             let next_pc = pc + 5;
                             let stack_len = self.vm.stack.stack.len();
                             let base = stack_len - call_args - 2;
-                            let fast_callee = extract_fast_ordinary(
+                            let fast_callee = extract_fast_ordinary_or_closure(
                                 unsafe { self.vm.stack.stack.get_unchecked(base + 1) },
                                 caller_realm_addr,
                             );
 
-                            if let Some(cb_ptr) = fast_callee {
+                            if let Some((cb_ptr, callee_env_ptr)) = fast_callee {
                                 let cb = unsafe { &*cb_ptr };
                                 if cb.leaf_fast_path != LeafFastPath::None {
                                     let a0_opt = (call_args >= 1).then_some(base + 2);
                                     let a1_opt = (call_args >= 2).then_some(base + 3);
-                                    let mut ep = ic_epoch;
-                                    let leaf_opt = try_exec_leaf_method(
-                                        cb_ptr,
-                                        base,
-                                        a0_opt,
-                                        a1_opt,
-                                        caller_realm_addr,
-                                        &mut ep,
-                                        self,
-                                    );
-                                    ic_epoch = ep;
+                                    let leaf_opt = if let Some(res) =
+                                        try_exec_leaf_free_or_closure(
+                                            cb_ptr,
+                                            callee_env_ptr,
+                                            a0_opt,
+                                            a1_opt,
+                                            caller_realm_addr,
+                                            ic_epoch,
+                                            self,
+                                        ) {
+                                        Some(res)
+                                    } else if callee_env_ptr.is_null() {
+                                        let mut ep = ic_epoch;
+                                        let r = try_exec_leaf_method(
+                                            cb_ptr,
+                                            base,
+                                            a0_opt,
+                                            a1_opt,
+                                            caller_realm_addr,
+                                            &mut ep,
+                                            self,
+                                        );
+                                        ic_epoch = ep;
+                                        r
+                                    } else {
+                                        None
+                                    };
                                     if let Some(leaf_res) = leaf_opt {
                                         let rd = peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
                                         if rd < RET_DISCARD {
@@ -9156,7 +10260,127 @@ impl Context {
                                         continue;
                                     }
                                 }
-                                if cb.int_expr.is_some()
+                                if cb
+                                    .graph_walk
+                                    .as_deref()
+                                    .is_some_and(graph_walk::GraphWalkMeta::is_walk)
+                                {
+                                    if cur_is_fast {
+                                        materialize_fast_frames(
+                                            &mut self.vm,
+                                            &mut fast_frames,
+                                            FastFrame {
+                                                fp: fp as u32,
+                                                this_slot: this_slot as u32,
+                                                rp: rp as u32,
+                                                arg_count: arg_count as u32,
+                                                pc: pc as u32,
+                                                ret_dst,
+                                                loop_iteration_count: loop_iter,
+                                                flags,
+                                                code_block: code_block_ptr,
+                                                #[cfg(not(feature = "jsvalue-enum"))]
+                                                func_bits: cur_func_bits,
+                                                env_ptr: cur_env_ptr,
+                                            },
+                                            &mut fast_locators,
+                                            &mut fast_iterators,
+                                        );
+                                        cur_is_fast = false;
+                                        cur_env_ptr = std::ptr::null();
+                                    } else if !fast_locators.is_empty() {
+                                        flush_fast_locators(&mut self.vm, &mut fast_locators);
+                                    }
+                                    let walk_fn_val = unsafe {
+                                        self.vm.stack.stack.get_unchecked(base + 1).clone()
+                                    };
+                                    let call_args_vec: Vec<JsValue> = unsafe {
+                                        self.vm
+                                            .stack
+                                            .stack
+                                            .get_unchecked(base + 2..stack_len)
+                                            .to_vec()
+                                    };
+                                    if let Some(res) = graph_walk::try_exec_for_in_graph_walk(
+                                        cb_ptr,
+                                        callee_env_ptr,
+                                        &walk_fn_val,
+                                        &call_args_vec,
+                                        caller_realm_addr,
+                                        ic_epoch,
+                                        self,
+                                    ) {
+                                        ic_epoch = boa_gc::collection_epoch();
+                                        match res {
+                                            Ok(val) => {
+                                                let rd = peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                                if rd < RET_DISCARD {
+                                                    unsafe {
+                                                        write_reg_cold(
+                                                            self.vm
+                                                                .stack
+                                                                .stack
+                                                                .as_mut_ptr()
+                                                                .add(rp + rd as usize),
+                                                            val,
+                                                        );
+                                                        fast_truncate_stack(
+                                                            &mut self.vm.stack.stack,
+                                                            base,
+                                                        );
+                                                    }
+                                                    pc = next_pc + 5;
+                                                } else if rd == RET_DISCARD {
+                                                    unsafe {
+                                                        fast_truncate_stack(
+                                                            &mut self.vm.stack.stack,
+                                                            base,
+                                                        );
+                                                    }
+                                                    pc = next_pc + 1;
+                                                } else {
+                                                    unsafe {
+                                                        write_reg_cold(
+                                                            self.vm
+                                                                .stack
+                                                                .stack
+                                                                .as_mut_ptr()
+                                                                .add(base),
+                                                            val,
+                                                        );
+                                                        fast_truncate_stack(
+                                                            &mut self.vm.stack.stack,
+                                                            base + 1,
+                                                        );
+                                                    }
+                                                    pc = next_pc;
+                                                }
+                                                continue;
+                                            }
+                                            Err(err) => {
+                                                unsafe {
+                                                    fast_truncate_stack(
+                                                        &mut self.vm.stack.stack,
+                                                        base,
+                                                    );
+                                                }
+                                                let caller = unsafe {
+                                                    self.vm.frames.last_mut().unwrap_unchecked()
+                                                };
+                                                caller.pc = next_pc as u32;
+                                                caller.loop_iteration_count = loop_iter;
+                                                let err = err.inject_realm(self.realm().clone());
+                                                if let ControlFlow::Break(val) =
+                                                    self.handle_error(err)
+                                                {
+                                                    return val;
+                                                }
+                                                continue 'reload_frame;
+                                            }
+                                        }
+                                    }
+                                }
+                                if callee_env_ptr.is_null() && cb.int_expr.is_some()
                                     && let Some(res) = int_expr::eval_int_expr_js(
                                         cb,
                                         unsafe {
@@ -9242,6 +10466,7 @@ impl Context {
                                                     loop_iteration_count: loop_iter,
                                                     code_block: code_block_ptr,
                                                     func_bits: cur_func_bits,
+                                                    env_ptr: cur_env_ptr,
                                                     flags,
                                                 });
                                             }
@@ -9294,6 +10519,7 @@ impl Context {
                                         flags = new_flags;
                                         code_block_ptr = cb_ptr;
                                         cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                                        cur_env_ptr = callee_env_ptr;
                                         let bytes = &cb.bytecode.bytes;
                                         bytes_ptr = bytes.as_ptr();
                                         bytes_len = bytes.len();
@@ -9301,17 +10527,112 @@ impl Context {
                                     }
                                 }
                             } else {
+                                // Ultra-fast inline check for `fn.call(...)` targeting a leaf
+                                // closure (e.g. `GuardArgStrictEqEnv`, `ObjectToStringSlice`,
+                                // `ReturnArgPropIfTruthy`) without calling `try_prepare_fn_proto_call`.
+                                let cached_call_addr = if self.vm.fn_proto_call_epoch.get()
+                                    == ic_epoch
+                                    && self.vm.fn_proto_call_realm.get() == caller_realm_addr
+                                {
+                                    self.vm.fn_proto_call_addr.get()
+                                } else {
+                                    0
+                                };
+                                if cached_call_addr != 0
+                                    && unsafe { self.vm.stack.stack.get_unchecked(base + 1) }
+                                        .as_object_borrowed()
+                                        .is_some_and(|o| {
+                                            std::ptr::from_ref(&**o.inner()) as usize
+                                                == cached_call_addr
+                                        })
+                                    && let Some((cb_ptr, callee_env_ptr)) =
+                                        extract_fast_ordinary_or_closure(
+                                            unsafe { self.vm.stack.stack.get_unchecked(base) },
+                                            caller_realm_addr,
+                                        )
+                                    && unsafe { (*cb_ptr).leaf_fast_path } != LeafFastPath::None
+                                {
+                                    let fwd_args = call_args.saturating_sub(1);
+                                    let a0_opt = (fwd_args >= 1).then_some(base + 3);
+                                    let a1_opt = (fwd_args >= 2).then_some(base + 4);
+                                    if let Some(leaf_res) = try_exec_leaf_free_or_closure(
+                                        cb_ptr,
+                                        callee_env_ptr,
+                                        a0_opt,
+                                        a1_opt,
+                                        caller_realm_addr,
+                                        ic_epoch,
+                                        self,
+                                    ) {
+                                        let rd = peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                        if rd < RET_DISCARD {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    self.vm
+                                                        .stack
+                                                        .stack
+                                                        .as_mut_ptr()
+                                                        .add(rp + rd as usize),
+                                                    leaf_res,
+                                                );
+                                                fast_truncate_stack(&mut self.vm.stack.stack, base);
+                                            }
+                                            pc = next_pc + 5;
+                                        } else if rd == RET_DISCARD {
+                                            if leaf_res.is_pointer() {
+                                                if boa_gc::finalizer_safe() {
+                                                    unsafe {
+                                                        leaf_res.drop_pointer_when_finalizer_safe();
+                                                    }
+                                                } else {
+                                                    drop_js_value_cold(leaf_res);
+                                                }
+                                            } else {
+                                                std::mem::forget(leaf_res);
+                                            }
+                                            unsafe {
+                                                fast_truncate_stack(&mut self.vm.stack.stack, base);
+                                            }
+                                            pc = next_pc + 1;
+                                        } else {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    self.vm.stack.stack.as_mut_ptr().add(base),
+                                                    leaf_res,
+                                                );
+                                                fast_truncate_stack(
+                                                    &mut self.vm.stack.stack,
+                                                    base + 1,
+                                                );
+                                            }
+                                            pc = next_pc;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                #[allow(variant_size_differences)]
+                                enum FnProtoCallPrep {
+                                    ShortCircuit(JsValue),
+                                    EnterFrame(
+                                        usize,
+                                        usize,
+                                        usize,
+                                        CallFrameFlags,
+                                        *const CodeBlock,
+                                        *const EnvironmentStack,
+                                    ),
+                                }
                                 #[inline(never)]
                                 fn try_prepare_fn_proto_call(
                                     ctx: &mut Context,
                                     base: usize,
                                     call_args: usize,
                                     caller_realm_addr: usize,
+                                    ic_epoch: u64,
                                     cur_is_fast: bool,
                                     fast_frames_len: usize,
                                     fast_frames_full: bool,
-                                ) -> Option<(usize, usize, usize, CallFrameFlags, *const CodeBlock)>
-                                {
+                                ) -> Option<FnProtoCallPrep> {
                                     let is_fn_proto_call = unsafe {
                                         ctx.vm.stack.stack.get_unchecked(base + 1)
                                     }
@@ -9339,12 +10660,27 @@ impl Context {
                                     if !is_fn_proto_call {
                                         return None;
                                     }
-                                    let cb_ptr = extract_fast_ordinary(
+                                    let (cb_ptr, callee_env_ptr) = extract_fast_ordinary_or_closure(
                                         unsafe { ctx.vm.stack.stack.get_unchecked(base) },
                                         caller_realm_addr,
                                     )?;
                                     let cb = unsafe { &*cb_ptr };
                                     let fwd_args = call_args.saturating_sub(1);
+                                    if cb.leaf_fast_path != LeafFastPath::None {
+                                        let a0_opt = (fwd_args >= 1).then_some(base + 3);
+                                        let a1_opt = (fwd_args >= 2).then_some(base + 4);
+                                        if let Some(leaf_res) = try_exec_leaf_free_or_closure(
+                                            cb_ptr,
+                                            callee_env_ptr,
+                                            a0_opt,
+                                            a1_opt,
+                                            caller_realm_addr,
+                                            ic_epoch,
+                                            ctx,
+                                        ) {
+                                            return Some(FnProtoCallPrep::ShortCircuit(leaf_res));
+                                        }
+                                    }
                                     let depth = (ctx.vm.frames.len() - 1)
                                         + fast_frames_len
                                         + usize::from(cur_is_fast)
@@ -9418,68 +10754,132 @@ impl Context {
                                     } else {
                                         0
                                     };
-                                    Some((new_rp, fwd_args, entry_pc, new_flags, cb_ptr))
+                                    Some(FnProtoCallPrep::EnterFrame(
+                                        new_rp,
+                                        fwd_args,
+                                        entry_pc,
+                                        new_flags,
+                                        cb_ptr,
+                                        callee_env_ptr,
+                                    ))
                                 }
-                                if let Some((new_rp, fwd_args, entry_pc, new_flags, cb_ptr)) =
-                                    try_prepare_fn_proto_call(
-                                        self,
-                                        base,
-                                        call_args,
-                                        caller_realm_addr,
-                                        cur_is_fast,
-                                        fast_frames.len(),
-                                        fast_frames.is_full(),
-                                    )
-                                {
-                                    let allow_tail =
-                                        cur_is_fast && !flags.contains(CallFrameFlags::CONSTRUCT);
-                                    let callee_ret_dst = peek_ret_dst_tail!(
-                                        bytes_ptr, bytes_len, next_pc, allow_tail
-                                    );
-                                    if cur_is_fast {
-                                        unsafe {
-                                            fast_frames.push_unchecked(FastFrame {
-                                                fp: fp as u32,
-                                                this_slot: this_slot as u32,
-                                                rp: rp as u32,
-                                                arg_count: arg_count as u32,
-                                                pc: next_pc as u32,
-                                                ret_dst,
-                                                loop_iteration_count: loop_iter,
-                                                code_block: code_block_ptr,
-                                                func_bits: cur_func_bits,
-                                                flags,
-                                            });
+                                match try_prepare_fn_proto_call(
+                                    self,
+                                    base,
+                                    call_args,
+                                    caller_realm_addr,
+                                    ic_epoch,
+                                    cur_is_fast,
+                                    fast_frames.len(),
+                                    fast_frames.is_full(),
+                                ) {
+                                    Some(FnProtoCallPrep::ShortCircuit(leaf_res)) => {
+                                        let rd = peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                        if rd < RET_DISCARD {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    self.vm
+                                                        .stack
+                                                        .stack
+                                                        .as_mut_ptr()
+                                                        .add(rp + rd as usize),
+                                                    leaf_res,
+                                                );
+                                                fast_truncate_stack(&mut self.vm.stack.stack, base);
+                                            }
+                                            pc = next_pc + 5;
+                                        } else if rd == RET_DISCARD {
+                                            if leaf_res.is_pointer() {
+                                                if boa_gc::finalizer_safe() {
+                                                    unsafe {
+                                                        leaf_res.drop_pointer_when_finalizer_safe();
+                                                    }
+                                                } else {
+                                                    drop_js_value_cold(leaf_res);
+                                                }
+                                            } else {
+                                                std::mem::forget(leaf_res);
+                                            }
+                                            unsafe {
+                                                fast_truncate_stack(&mut self.vm.stack.stack, base);
+                                            }
+                                            pc = next_pc + 1;
+                                        } else {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    self.vm.stack.stack.as_mut_ptr().add(base),
+                                                    leaf_res,
+                                                );
+                                                fast_truncate_stack(
+                                                    &mut self.vm.stack.stack,
+                                                    base + 1,
+                                                );
+                                            }
+                                            pc = next_pc;
                                         }
-                                    } else {
-                                        let caller =
-                                            unsafe { self.vm.frames.last_mut().unwrap_unchecked() };
-                                        caller.pc = next_pc as u32;
-                                        caller.loop_iteration_count = loop_iter;
-                                        cur_is_fast = true;
+                                        continue;
                                     }
-                                    if !self.vm.return_value.is_undefined() {
-                                        unsafe {
-                                            write_reg_cold(
-                                                &raw mut self.vm.return_value,
-                                                JsValue::undefined(),
-                                            );
+                                    Some(FnProtoCallPrep::EnterFrame(
+                                        new_rp,
+                                        fwd_args,
+                                        entry_pc,
+                                        new_flags,
+                                        cb_ptr,
+                                        callee_env_ptr,
+                                    )) => {
+                                        let allow_tail =
+                                            cur_is_fast && !flags.contains(CallFrameFlags::CONSTRUCT);
+                                        let callee_ret_dst = peek_ret_dst_tail!(
+                                            bytes_ptr, bytes_len, next_pc, allow_tail
+                                        );
+                                        if cur_is_fast {
+                                            unsafe {
+                                                fast_frames.push_unchecked(FastFrame {
+                                                    fp: fp as u32,
+                                                    this_slot: this_slot as u32,
+                                                    rp: rp as u32,
+                                                    arg_count: arg_count as u32,
+                                                    pc: next_pc as u32,
+                                                    ret_dst,
+                                                    loop_iteration_count: loop_iter,
+                                                    code_block: code_block_ptr,
+                                                    func_bits: cur_func_bits,
+                                                    env_ptr: cur_env_ptr,
+                                                    flags,
+                                                });
+                                            }
+                                        } else {
+                                            let caller =
+                                                unsafe { self.vm.frames.last_mut().unwrap_unchecked() };
+                                            caller.pc = next_pc as u32;
+                                            caller.loop_iteration_count = loop_iter;
+                                            cur_is_fast = true;
                                         }
+                                        if !self.vm.return_value.is_undefined() {
+                                            unsafe {
+                                                write_reg_cold(
+                                                    &raw mut self.vm.return_value,
+                                                    JsValue::undefined(),
+                                                );
+                                            }
+                                        }
+                                        fp = base;
+                                        this_slot = base;
+                                        rp = new_rp;
+                                        arg_count = fwd_args;
+                                        pc = entry_pc;
+                                        ret_dst = callee_ret_dst;
+                                        loop_iter = 0;
+                                        flags = new_flags;
+                                        code_block_ptr = cb_ptr;
+                                        cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                                        cur_env_ptr = callee_env_ptr;
+                                        let bytes = unsafe { &(*cb_ptr).bytecode.bytes };
+                                        bytes_ptr = bytes.as_ptr();
+                                        bytes_len = bytes.len();
+                                        continue;
                                     }
-                                    fp = base;
-                                    this_slot = base;
-                                    rp = new_rp;
-                                    arg_count = fwd_args;
-                                    pc = entry_pc;
-                                    ret_dst = callee_ret_dst;
-                                    loop_iter = 0;
-                                    flags = new_flags;
-                                    code_block_ptr = cb_ptr;
-                                    cur_func_bits = crate::value::RawJsValueBits::EMPTY;
-                                    let bytes = unsafe { &(*cb_ptr).bytecode.bytes };
-                                    bytes_ptr = bytes.as_ptr();
-                                    bytes_len = bytes.len();
-                                    continue;
+                                    None => {}
                                 }
                             }
 
@@ -9582,9 +10982,11 @@ impl Context {
                                                         loop_iteration_count: loop_iter,
                                                         code_block: code_block_ptr,
                                                         func_bits: cur_func_bits,
+                                                        env_ptr: cur_env_ptr,
                                                         flags,
                                                     },
                                                     &mut fast_locators,
+                                                    &mut fast_iterators,
                                                 );
                                             } else {
                                                 if !fast_locators.is_empty() {
@@ -9648,9 +11050,11 @@ impl Context {
                                                     loop_iteration_count: loop_iter,
                                                     code_block: code_block_ptr,
                                                     func_bits: cur_func_bits,
+                                                    env_ptr: cur_env_ptr,
                                                     flags,
                                                 },
                                                 &mut fast_locators,
+                                                &mut fast_iterators,
                                             );
                                         } else {
                                             if !fast_locators.is_empty() {
@@ -9932,6 +11336,7 @@ impl Context {
                                                     loop_iteration_count: loop_iter,
                                                     code_block: code_block_ptr,
                                                     func_bits: cur_func_bits,
+                                                    env_ptr: cur_env_ptr,
                                                     flags,
                                                 });
                                             }
@@ -9986,6 +11391,7 @@ impl Context {
                                             | CallFrameFlags::THIS_VALUE_CACHED;
                                         code_block_ptr = callee_cb;
                                         cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                                        cur_env_ptr = std::ptr::null();
                                         let bytes = &cb.bytecode.bytes;
                                         bytes_ptr = bytes.as_ptr();
                                         bytes_len = bytes.len();
@@ -10108,6 +11514,354 @@ impl Context {
                                 continue;
                             }
                         }
+                        Opcode::DefineOwnPropertyByName => {
+                            #[inline(never)]
+                            fn try_define_own_prop_fast(
+                                ctx: &mut Context,
+                                obj_slot: usize,
+                                val_slot: usize,
+                                cb_ptr: *const CodeBlock,
+                                name_idx: usize,
+                                ic_epoch: &mut u64,
+                            ) -> bool {
+                                let obj_opt = unsafe {
+                                    ctx.vm
+                                        .stack
+                                        .stack
+                                        .get_unchecked(obj_slot)
+                                        .as_object_borrowed()
+                                };
+                                let Some(obj_ref) = obj_opt else {
+                                    return false;
+                                };
+                                if !std::ptr::fn_addr_eq(
+                                    obj_ref.vtable().__define_own_property__,
+                                    crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                        .__define_own_property__,
+                                ) || !obj_ref.is::<crate::builtins::OrdinaryObject>()
+                                {
+                                    return false;
+                                }
+                                let name_str = unsafe { (*cb_ptr).constant_string(name_idx) };
+                                if crate::builtins::OrdinaryObject::parse_array_index_str(&name_str)
+                                    .is_some()
+                                {
+                                    return false;
+                                }
+                                let val = unsafe {
+                                    ctx.vm.stack.stack.get_unchecked(val_slot).clone()
+                                };
+                                let mut obj_mut = obj_ref.borrow_mut();
+                                let key = crate::property::PropertyKey::String(name_str);
+                                let attrs = SlotAttributes::WRITABLE
+                                    | SlotAttributes::ENUMERABLE
+                                    | SlotAttributes::CONFIGURABLE;
+                                let props = obj_mut.properties_mut();
+                                if let Some(slot) = props.shape.lookup(&key) {
+                                    if slot.attributes == attrs {
+                                        props.storage[slot.index as usize] = val;
+                                        return true;
+                                    }
+                                    return false;
+                                }
+                                if !obj_mut.extensible {
+                                    return false;
+                                }
+                                let tkey = crate::object::shape::shared_shape::TransitionKey {
+                                    property_key: key,
+                                    attributes: attrs,
+                                };
+                                let is_proto = obj_mut.is_prototype.get();
+                                let props = obj_mut.properties_mut();
+                                props.shape = props.shape.insert_property_transition(tkey);
+                                props.storage.push(val);
+                                if is_proto {
+                                    boa_gc::bump_collection_epoch();
+                                    *ic_epoch = boa_gc::collection_epoch();
+                                }
+                                true
+                            }
+                            let obj_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let val_r = read_u32!(bytes_ptr, pc + 5) as usize;
+                            let name_idx = read_u32!(bytes_ptr, pc + 9) as usize;
+                            if try_define_own_prop_fast(
+                                self,
+                                rp + obj_r,
+                                rp + val_r,
+                                code_block_ptr,
+                                name_idx,
+                                &mut ic_epoch,
+                            ) {
+                                pc += 13;
+                                continue;
+                            }
+                        }
+                        Opcode::GetIterator => {
+                            let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            let arr_opt = unsafe {
+                                self.vm.stack.stack.get_unchecked(rp + val_r).as_object()
+                            }
+                            .filter(|o| {
+                                o.is_array()
+                                    && unsafe { o.as_ref_fast().shape().to_addr_usize() }
+                                        == self
+                                            .vm
+                                            .frame()
+                                            .realm
+                                            .intrinsics()
+                                            .templates()
+                                            .array()
+                                            .shape()
+                                            .to_addr_usize()
+                            });
+                            if let Some(arr_obj) = arr_opt
+                                && crate::builtins::OrdinaryObject::array_iter_next_if_intrinsic(
+                                    self,
+                                    ic_epoch,
+                                    caller_realm_addr,
+                                )
+                                .is_some()
+                            {
+                                let record =
+                                    crate::builtins::iterable::IteratorRecord::new_fast_array(
+                                        arr_obj,
+                                    );
+                                if cur_is_fast {
+                                    let fast_depth = (fast_frames.len() + 1) as u16;
+                                    fast_iterators.push((fast_depth, record));
+                                } else {
+                                    unsafe {
+                                        self.vm
+                                            .frames
+                                            .last_mut()
+                                            .unwrap_unchecked()
+                                            .iterators
+                                            .push(record);
+                                    }
+                                }
+                                pc += 5;
+                                continue;
+                            }
+                        }
+                        Opcode::CreateForInIterator => {
+                            let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
+                            if let Some(obj) = unsafe {
+                                self.vm.stack.stack.get_unchecked(rp + val_r).as_object()
+                            } {
+                                if cur_is_fast {
+                                    let fast_depth = (fast_frames.len() + 1) as u16;
+                                    let record = crate::builtins::object::for_in_iterator::ForInIterator::create_for_in_record(
+                                        obj, self,
+                                    );
+                                    if record.is_fast_for_in() {
+                                        fast_iterators.push((fast_depth, record));
+                                        pc += 5;
+                                        continue;
+                                    }
+                                } else {
+                                    let record = crate::builtins::object::for_in_iterator::ForInIterator::create_for_in_record(
+                                        obj, self,
+                                    );
+                                    unsafe {
+                                        self.vm
+                                            .frames
+                                            .last_mut()
+                                            .unwrap_unchecked()
+                                            .iterators
+                                            .push(record);
+                                    }
+                                    pc += 5;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::IteratorNext => {
+                            if cur_is_fast {
+                                let fast_depth = (fast_frames.len() + 1) as u16;
+                                let stepped = if let Some((d, it)) = fast_iterators.last_mut()
+                                    && *d == fast_depth
+                                {
+                                    if it.is_fast_for_in() {
+                                        it.try_step_fast_for_in_inline(
+                                            ic_epoch,
+                                            &self.vm.prop_key_cache,
+                                        )
+                                    } else if it.is_fast_array() {
+                                        it.try_step_fast_array_inline(self)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if stepped.is_some() {
+                                    pc += 1;
+                                    continue;
+                                }
+                            } else {
+                                let stepped = if let Some(it) = self
+                                    .vm
+                                    .frames
+                                    .last_mut()
+                                    .and_then(|f| f.iterators.last_mut())
+                                {
+                                    it.try_step_fast_for_in_inline(
+                                        ic_epoch,
+                                        &self.vm.prop_key_cache,
+                                    )
+                                } else {
+                                    None
+                                };
+                                if stepped.is_some() {
+                                    pc += 1;
+                                    continue;
+                                }
+                                let arr_stepped = {
+                                    let mut it_opt = self
+                                        .vm
+                                        .frames
+                                        .last_mut()
+                                        .and_then(|f| f.iterators.pop());
+                                    if let Some(mut it) = it_opt.take() {
+                                        let res = it.try_step_fast_array_inline(self);
+                                        unsafe {
+                                            self.vm
+                                                .frames
+                                                .last_mut()
+                                                .unwrap_unchecked()
+                                                .iterators
+                                                .push(it);
+                                        }
+                                        res
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if arr_stepped.is_some() {
+                                    pc += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        Opcode::IteratorDone => {
+                            let done_opt = if cur_is_fast {
+                                let fast_depth = (fast_frames.len() + 1) as u16;
+                                fast_iterators
+                                    .last()
+                                    .filter(|(d, _)| *d == fast_depth)
+                                    .map(|(_, it)| it.done())
+                            } else {
+                                self.vm
+                                    .frames
+                                    .last()
+                                    .and_then(|f| f.iterators.last())
+                                    .map(|it| it.done())
+                            };
+                            if let Some(done) = done_opt {
+                                let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                                unsafe {
+                                    write_reg_cold(
+                                        self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                        JsValue::new(done),
+                                    );
+                                }
+                                pc += 5;
+                                continue;
+                            }
+                        }
+                        Opcode::IteratorValue => {
+                            let val_opt = if cur_is_fast {
+                                let fast_depth = (fast_frames.len() + 1) as u16;
+                                fast_iterators
+                                    .last()
+                                    .filter(|(d, _)| *d == fast_depth)
+                                    .and_then(|(_, it)| it.fast_inline_value())
+                            } else {
+                                self.vm
+                                    .frames
+                                    .last()
+                                    .and_then(|f| f.iterators.last())
+                                    .and_then(|it| it.fast_inline_value())
+                            };
+                            if let Some(val) = val_opt {
+                                let dst = read_u32!(bytes_ptr, pc + 1) as usize;
+                                unsafe {
+                                    write_reg_cold(
+                                        self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                        val,
+                                    );
+                                }
+                                pc += 5;
+                                continue;
+                            }
+                        }
+                        Opcode::IteratorReturn => {
+                            if cur_is_fast {
+                                let fast_depth = (fast_frames.len() + 1) as u16;
+                                let can_fast_pop = fast_iterators.last().is_some_and(|(d, it)| {
+                                    *d == fast_depth
+                                        && (it.is_fast_for_in()
+                                            || it.done()
+                                            || (it.is_fast_array()
+                                                && crate::builtins::OrdinaryObject::array_iter_next_if_intrinsic(
+                                                    self,
+                                                    ic_epoch,
+                                                    caller_realm_addr,
+                                                )
+                                                .is_some()))
+                                });
+                                if can_fast_pop {
+                                    let called = read_u32!(bytes_ptr, pc + 5) as usize;
+                                    if let Some((_, mut it)) = fast_iterators.pop() {
+                                        it.recycle_fast_for_in(&self.vm);
+                                    }
+                                    unsafe {
+                                        write_reg_cold(
+                                            self.vm.stack.stack.as_mut_ptr().add(rp + called),
+                                            JsValue::new(false),
+                                        );
+                                    }
+                                    pc += 9;
+                                    continue;
+                                }
+                            } else {
+                                let can_fast_pop = self
+                                    .vm
+                                    .frames
+                                    .last()
+                                    .and_then(|f| f.iterators.last())
+                                    .is_none_or(|it| {
+                                        it.done()
+                                            || it.is_fast_for_in()
+                                            || (it.is_fast_array()
+                                                && crate::builtins::OrdinaryObject::array_iter_next_if_intrinsic(
+                                                    self,
+                                                    ic_epoch,
+                                                    caller_realm_addr,
+                                                )
+                                                .is_some())
+                                    });
+                                if can_fast_pop {
+                                    let called = read_u32!(bytes_ptr, pc + 5) as usize;
+                                    if let Some(mut it) = self
+                                        .vm
+                                        .frames
+                                        .last_mut()
+                                        .and_then(|f| f.iterators.pop())
+                                    {
+                                        it.recycle_fast_for_in(&self.vm);
+                                    }
+                                    unsafe {
+                                        write_reg_cold(
+                                            self.vm.stack.stack.as_mut_ptr().add(rp + called),
+                                            JsValue::new(false),
+                                        );
+                                    }
+                                    pc += 9;
+                                    continue;
+                                }
+                            }
+                        }
                         Opcode::Return => {
                             if cur_is_fast {
                                 {
@@ -10178,6 +11932,17 @@ impl Context {
                             cur_fp = prev.fp as usize;
                             cur_ret_dst = prev.ret_dst;
                         }
+                        if !fast_iterators.is_empty() {
+                            let remaining_depth = fast_frames.len() as u16;
+                            while fast_iterators
+                                .last()
+                                .is_some_and(|(d, _)| *d > remaining_depth)
+                            {
+                                if let Some((_, mut it)) = fast_iterators.pop() {
+                                    it.recycle_fast_for_in(&self.vm);
+                                }
+                            }
+                        }
                         if let Some(prev) = fast_frames.pop() {
                             fp = prev.fp as usize;
                             this_slot = prev.this_slot as usize;
@@ -10189,6 +11954,7 @@ impl Context {
                             flags = prev.flags;
                             code_block_ptr = prev.code_block;
                             cur_func_bits = prev.func_bits;
+                            cur_env_ptr = prev.env_ptr;
                             let bytes = unsafe { &(*code_block_ptr).bytecode.bytes };
                             bytes_ptr = bytes.as_ptr();
                             bytes_len = bytes.len();
@@ -10196,6 +11962,7 @@ impl Context {
                             cur_is_fast = false;
                             ret_dst = RET_TO_STACK;
                             cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                            cur_env_ptr = std::ptr::null();
                             let frame = self.vm.frame();
                             fp = frame.fp as usize;
                             this_slot = fp;
@@ -10237,27 +12004,209 @@ impl Context {
                             let ic = unsafe { (&(*code_block_ptr).ic).get_unchecked(req.ic_idx) };
                             let shape_addr =
                                 unsafe { obj_ref.as_ref_fast().shape().to_addr_usize() };
-                            if let Some((cb_ptr, proto_val_raw)) =
-                                ic.lookup_fast_method(shape_addr, ic_epoch, caller_realm_addr)
+                            // Ultra-fast shortcut for `t.hasOwnProperty(s)` inside `for (var s in t)`
+                            // when `FastForIn` already populated `prop_key_cache` with `clean_for_hop`.
+                            if req.is_call_method1
+                                && ic.name == crate::js_str!("hasOwnProperty")
                             {
+                                let c = self.vm.prop_key_cache.get();
+                                if c.clean_for_hop
+                                    && c.shape_addr == shape_addr
+                                    && c.epoch == ic_epoch
+                                    && c.key_bits
+                                        == unsafe {
+                                            self.vm
+                                                .stack
+                                                .stack
+                                                .get_unchecked(req.arg0_idx)
+                                                .to_raw_bits()
+                                        }
+                                    && crate::builtins::OrdinaryObject::obj_proto_has_own_prop_is_intrinsic(self)
+                                {
+                                    finish_direct_call_res!(
+                                        req.dst_raw,
+                                        JsValue::new(true),
+                                        req.next_pc
+                                    );
+                                }
+                            }
+                            if let Some((cb_ptr, proto_val_raw, callee_env_ptr, own_func_slot)) =
+                                ic.lookup_fast_method(shape_addr, ic_epoch, caller_realm_addr)
+                                    .map(|(cb, bits)| (cb, bits, std::ptr::null(), usize::MAX))
+                                    .or_else(|| {
+                                        let slot_idx =
+                                            ic.lookup_own_data_slot(shape_addr, ic_epoch)?;
+                                        let method_val = unsafe {
+                                            obj_ref
+                                                .as_ref_fast()
+                                                .properties()
+                                                .storage
+                                                .get_unchecked(slot_idx)
+                                        };
+                                        let (cb_ptr, env_ptr) = extract_fast_ordinary_or_closure(
+                                            method_val,
+                                            caller_realm_addr,
+                                        )?;
+                                        if env_ptr.is_null() {
+                                            Some((
+                                                cb_ptr,
+                                                method_val.to_raw_bits(),
+                                                std::ptr::null(),
+                                                usize::MAX,
+                                            ))
+                                        } else {
+                                            Some((
+                                                cb_ptr,
+                                                crate::value::RawJsValueBits::EMPTY,
+                                                env_ptr,
+                                                slot_idx,
+                                            ))
+                                        }
+                                    })
+                            {
+                                if unsafe {
+                                    (*cb_ptr)
+                                        .graph_walk
+                                        .as_deref()
+                                        .is_some_and(graph_walk::GraphWalkMeta::is_walk)
+                                } {
+                                    if cur_is_fast {
+                                        materialize_fast_frames(
+                                            &mut self.vm,
+                                            &mut fast_frames,
+                                            FastFrame {
+                                                fp: fp as u32,
+                                                this_slot: this_slot as u32,
+                                                rp: rp as u32,
+                                                arg_count: arg_count as u32,
+                                                pc: pc as u32,
+                                                ret_dst,
+                                                loop_iteration_count: loop_iter,
+                                                flags,
+                                                code_block: code_block_ptr,
+                                                #[cfg(not(feature = "jsvalue-enum"))]
+                                                func_bits: cur_func_bits,
+                                                env_ptr: cur_env_ptr,
+                                            },
+                                            &mut fast_locators,
+                                            &mut fast_iterators,
+                                        );
+                                        cur_is_fast = false;
+                                        cur_env_ptr = std::ptr::null();
+                                    } else if !fast_locators.is_empty() {
+                                        flush_fast_locators(&mut self.vm, &mut fast_locators);
+                                    }
+                                    let walk_fn_val = if own_func_slot != usize::MAX {
+                                        unsafe {
+                                            obj_ref
+                                                .as_ref_fast()
+                                                .properties()
+                                                .storage
+                                                .get_unchecked(own_func_slot)
+                                                .clone()
+                                        }
+                                    } else {
+                                        unsafe {
+                                            (*JsValue::from_raw_bits_borrowed(proto_val_raw))
+                                                .clone()
+                                        }
+                                    };
+                                    let mut call_args_vec = Vec::with_capacity(req.argc as usize);
+                                    if req.argc >= 1 {
+                                        call_args_vec.push(unsafe {
+                                            self.vm
+                                                .stack
+                                                .stack
+                                                .get_unchecked(req.arg0_idx)
+                                                .clone()
+                                        });
+                                    }
+                                    if req.argc >= 2 {
+                                        call_args_vec.push(unsafe {
+                                            self.vm
+                                                .stack
+                                                .stack
+                                                .get_unchecked(req.arg1_idx)
+                                                .clone()
+                                        });
+                                    }
+                                    if let Some(res) = graph_walk::try_exec_for_in_graph_walk(
+                                        cb_ptr,
+                                        callee_env_ptr,
+                                        &walk_fn_val,
+                                        &call_args_vec,
+                                        caller_realm_addr,
+                                        ic_epoch,
+                                        self,
+                                    ) {
+                                        ic_epoch = boa_gc::collection_epoch();
+                                        match res {
+                                            Ok(val) => {
+                                                finish_direct_call_res!(
+                                                    req.dst_raw,
+                                                    val,
+                                                    req.next_pc
+                                                );
+                                            }
+                                            Err(err) => {
+                                                let caller = unsafe {
+                                                    self.vm.frames.last_mut().unwrap_unchecked()
+                                                };
+                                                caller.pc = req.next_pc as u32;
+                                                caller.loop_iteration_count = loop_iter;
+                                                let err = err.inject_realm(self.realm().clone());
+                                                if let ControlFlow::Break(val) =
+                                                    self.handle_error(err)
+                                                {
+                                                    return val;
+                                                }
+                                                continue 'reload_frame;
+                                            }
+                                        }
+                                    }
+                                }
                                 if unsafe { (*cb_ptr).leaf_fast_path } != LeafFastPath::None {
                                     let a0_opt = (req.argc >= 1).then_some(req.arg0_idx);
                                     let a1_opt = (req.argc >= 2).then_some(req.arg1_idx);
-                                    let mut ep = ic_epoch;
-                                    let leaf_opt = try_exec_leaf_method_on_obj(
-                                        cb_ptr,
-                                        &obj_ref,
-                                        a0_opt,
-                                        a1_opt,
-                                        caller_realm_addr,
-                                        &mut ep,
-                                        self,
-                                    );
-                                    ic_epoch = ep;
+                                    let leaf_opt = if let Some(res) =
+                                        try_exec_leaf_free_or_closure(
+                                            cb_ptr,
+                                            callee_env_ptr,
+                                            a0_opt,
+                                            a1_opt,
+                                            caller_realm_addr,
+                                            ic_epoch,
+                                            self,
+                                        ) {
+                                        Some(res)
+                                    } else if callee_env_ptr.is_null() {
+                                        let mut ep = ic_epoch;
+                                        let r = try_exec_leaf_method_on_obj(
+                                            cb_ptr,
+                                            &obj_ref,
+                                            a0_opt,
+                                            a1_opt,
+                                            caller_realm_addr,
+                                            &mut ep,
+                                            self,
+                                        );
+                                        ic_epoch = ep;
+                                        r
+                                    } else {
+                                        None
+                                    };
                                     if let Some(leaf_res) = leaf_opt {
                                         finish_direct_call_res!(req.dst_raw, leaf_res, req.next_pc);
                                     }
                                 }
+                                let own_func_val = (own_func_slot != usize::MAX).then(|| unsafe {
+                                    obj_ref
+                                        .as_ref_fast()
+                                        .properties()
+                                        .storage
+                                        .get_unchecked(own_func_slot)
+                                        .clone()
+                                });
                                 let cb = unsafe { &*cb_ptr };
                                 safepoint!(safepoint_ticks);
                                 let depth =
@@ -10316,7 +12265,7 @@ impl Context {
                                         push_call_frame_slots_from_regs(
                                             &mut self.vm.stack.stack,
                                             this_val,
-                                            JsValue::undefined(),
+                                            own_func_val.unwrap_or_else(JsValue::undefined),
                                             req.argc,
                                             req.arg0_idx,
                                             req.arg1_idx,
@@ -10336,6 +12285,7 @@ impl Context {
                                                 loop_iteration_count: loop_iter,
                                                 code_block: code_block_ptr,
                                                 func_bits: cur_func_bits,
+                                                env_ptr: cur_env_ptr,
                                                 flags,
                                             });
                                         }
@@ -10364,6 +12314,7 @@ impl Context {
                                     flags = new_flags;
                                     code_block_ptr = cb_ptr;
                                     cur_func_bits = proto_val_raw;
+                                    cur_env_ptr = callee_env_ptr;
                                     let bytes = &cb.bytecode.bytes;
                                     bytes_ptr = bytes.as_ptr();
                                     bytes_len = bytes.len();
@@ -10378,10 +12329,112 @@ impl Context {
                                 req.ic_idx,
                                 req.borrow_slot,
                                 req.arg0_idx,
+                                ic_epoch,
                             )
                         {
                             ic_epoch = boa_gc::collection_epoch();
                             finish_direct_call_res!(req.dst_raw, res_val, req.next_pc);
+                        } else if req.argc == 2 && req.borrow_slot != usize::MAX {
+                            let sliced_opt: Option<JsValue> = {
+                                let stack = &self.vm.stack.stack;
+                                if let Some(s) =
+                                    unsafe { stack.get_unchecked(req.borrow_slot).as_string() }
+                                    && let Some(a0) =
+                                        unsafe { stack.get_unchecked(req.arg0_idx).as_i32() }
+                                    && let Some(a1) =
+                                        unsafe { stack.get_unchecked(req.arg1_idx).as_i32() }
+                                {
+                                    let ic = unsafe { &(*code_block_ptr).ic[req.ic_idx] };
+                                    let is_str_slice = if ic.name == crate::js_str!("slice") {
+                                        if self.vm.str_proto_slice_epoch.get() == ic_epoch
+                                            && self.vm.str_proto_slice_realm.get()
+                                                == caller_realm_addr
+                                        {
+                                            self.vm.str_proto_slice_val.get()
+                                        } else {
+                                            let str_proto = self
+                                                .vm
+                                                .frame()
+                                                .realm
+                                                .intrinsics()
+                                                .constructors()
+                                                .string()
+                                                .prototype_ref();
+                                            let native_call: fn(
+                                                &JsObject,
+                                                usize,
+                                                &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+                                            ) -> JsResult<crate::object::internal_methods::CallValue> =
+                                                crate::native_function::native_function_call;
+                                            let string_slice: crate::native_function::NativeFunctionPointer =
+                                                crate::builtins::String::slice;
+                                            let sp = str_proto.borrow();
+                                            sp.mark_as_prototype();
+                                            let ok = sp
+                                                .properties()
+                                                .get(&crate::property::PropertyKey::String(
+                                                    ic.name.clone(),
+                                                ))
+                                                .and_then(|d| d.value().cloned())
+                                                .is_some_and(|mv| {
+                                                    mv.as_object_borrowed().is_some_and(|fo| {
+                                                        std::ptr::fn_addr_eq(
+                                                            fo.vtable().__call__,
+                                                            native_call,
+                                                        ) && fo
+                                                            .downcast_ref::<
+                                                                crate::native_function::NativeFunctionObject,
+                                                            >()
+                                                            .is_some_and(|nf| {
+                                                                nf.constructor.is_none()
+                                                                    && nf.f.as_fn_ptr().is_some_and(|p| {
+                                                                        std::ptr::fn_addr_eq(
+                                                                            p,
+                                                                            string_slice,
+                                                                        )
+                                                                    })
+                                                            })
+                                                    })
+                                                });
+                                            self.vm.str_proto_slice_epoch.set(ic_epoch);
+                                            self.vm.str_proto_slice_realm.set(caller_realm_addr);
+                                            self.vm.str_proto_slice_val.set(ok);
+                                            ok
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if is_str_slice {
+                                        let len = s.len() as i64;
+                                        let i0 = i64::from(a0);
+                                        let i1 = i64::from(a1);
+                                        let from = if i0 < 0 {
+                                            (len + i0).max(0)
+                                        } else {
+                                            i0.min(len)
+                                        } as usize;
+                                        let to = if i1 < 0 {
+                                            (len + i1).max(0)
+                                        } else {
+                                            i1.min(len)
+                                        } as usize;
+                                        Some(if from >= to {
+                                            crate::js_string!().into()
+                                        } else {
+                                            unsafe {
+                                                JsString::slice_unchecked(&s, from, to).into()
+                                            }
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(res_val) = sliced_opt {
+                                finish_direct_call_res!(req.dst_raw, res_val, req.next_pc);
+                            }
                         }
                     }
 
@@ -10528,6 +12581,7 @@ impl Context {
                                                 loop_iteration_count: loop_iter,
                                                 code_block: code_block_ptr,
                                                 func_bits: cur_func_bits,
+                                                env_ptr: cur_env_ptr,
                                                 flags,
                                             });
                                         }
@@ -10560,6 +12614,7 @@ impl Context {
                                     flags = new_flags;
                                     code_block_ptr = cb_ptr;
                                     cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                                    cur_env_ptr = std::ptr::null();
                                     let bytes = &cb.bytecode.bytes;
                                     bytes_ptr = bytes.as_ptr();
                                     bytes_len = bytes.len();
@@ -10597,9 +12652,11 @@ impl Context {
                                         loop_iteration_count: loop_iter,
                                         code_block: code_block_ptr,
                                         func_bits: cur_func_bits,
+                                        env_ptr: cur_env_ptr,
                                         flags,
                                     },
                                     &mut fast_locators,
+                                    &mut fast_iterators,
                                 );
                             } else {
                                 if !fast_locators.is_empty() {
@@ -10643,6 +12700,7 @@ impl Context {
                                 cur_is_fast = false;
                                 ret_dst = RET_TO_STACK;
                                 cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                                cur_env_ptr = std::ptr::null();
                             }
                         }
                     }
@@ -10662,9 +12720,11 @@ impl Context {
                                 loop_iteration_count: loop_iter,
                                 code_block: code_block_ptr,
                                 func_bits: cur_func_bits,
+                                env_ptr: cur_env_ptr,
                                 flags,
                             },
                             &mut fast_locators,
+                            &mut fast_iterators,
                         );
                     } else {
                         if !fast_locators.is_empty() {
@@ -10694,9 +12754,11 @@ impl Context {
                             loop_iteration_count: loop_iter,
                             code_block: code_block_ptr,
                             func_bits: cur_func_bits,
+                            env_ptr: cur_env_ptr,
                             flags,
                         },
                         &mut fast_locators,
+                        &mut fast_iterators,
                     );
                 } else if !fast_locators.is_empty() {
                     flush_fast_locators(&mut self.vm, &mut fast_locators);

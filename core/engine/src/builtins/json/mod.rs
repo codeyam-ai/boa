@@ -106,8 +106,7 @@ impl<'ast> boa_ast::visitor::Visitor<'ast> for JsonSourceVisitor<'_> {
         node: &'ast boa_ast::expression::literal::Literal,
     ) -> std::ops::ControlFlow<Self::BreakTy> {
         let span = node.linear_span();
-        let code_points = self.source_text.get_code_points_from_span(span);
-        let text = String::from_utf16_lossy(code_points);
+        let text = self.source_text.span_to_string(span);
         self.stack.push(JsonNode::Primitive(text));
         std::ops::ControlFlow::Continue(())
     }
@@ -177,8 +176,7 @@ impl<'ast> boa_ast::visitor::Visitor<'ast> for JsonSourceVisitor<'_> {
             && let boa_ast::Expression::Literal(lit) = node.target()
         {
             let span = lit.linear_span();
-            let code_points = self.source_text.get_code_points_from_span(span);
-            let num_text = String::from_utf16_lossy(code_points);
+            let num_text = self.source_text.span_to_string(span);
             self.stack.push(JsonNode::Primitive(format!("-{num_text}")));
             return std::ops::ControlFlow::Continue(());
         }

@@ -48,6 +48,11 @@ pub(crate) struct EnvironmentStack {
     #[unsafe_ignore_trace]
     depth: u32,
 
+    /// Count of `Environment::Object` nodes currently in the chain so
+    /// `has_object_environment()` is an O(1) check.
+    #[unsafe_ignore_trace]
+    object_env_depth: u32,
+
     private_stack: ThinVec<Gc<PrivateEnvironment>>,
 }
 
@@ -56,6 +61,7 @@ pub(crate) struct EnvironmentStack {
 pub(crate) struct SavedEnvironments {
     tip: Option<Gc<EnvironmentNode>>,
     depth: u32,
+    object_env_depth: u32,
 }
 
 /// A runtime environment.
@@ -81,6 +87,7 @@ impl EnvironmentStack {
         Self {
             tip: None,
             depth: 0,
+            object_env_depth: 0,
             private_stack: ThinVec::new(),
         }
     }
@@ -103,6 +110,7 @@ impl EnvironmentStack {
         SavedEnvironments {
             tip: self.tip.take(),
             depth: std::mem::replace(&mut self.depth, 0),
+            object_env_depth: std::mem::replace(&mut self.object_env_depth, 0),
         }
     }
 
@@ -110,6 +118,7 @@ impl EnvironmentStack {
     pub(crate) fn restore_from_saved(&mut self, saved: SavedEnvironments) {
         self.tip = saved.tip;
         self.depth = saved.depth;
+        self.object_env_depth = saved.object_env_depth;
     }
 
     /// Get the number of current environments (not counting global).
@@ -161,6 +170,9 @@ impl EnvironmentStack {
     pub(crate) fn truncate(&mut self, len: usize) {
         while self.depth as usize > len {
             let node = self.tip.as_ref().expect("depth > 0 implies tip is Some");
+            if matches!(node.env, Environment::Object(_)) {
+                self.object_env_depth -= 1;
+            }
             self.tip = node.parent.clone();
             self.depth -= 1;
         }
@@ -210,6 +222,7 @@ impl EnvironmentStack {
 
     /// Push a new object environment on the environments stack.
     pub(crate) fn push_object(&mut self, object: JsObject) {
+        self.object_env_depth += 1;
         self.push_env(Environment::Object(object));
     }
 
@@ -277,6 +290,9 @@ impl EnvironmentStack {
             .tip
             .as_ref()
             .expect("cannot pop empty environment chain");
+        if matches!(node.env, Environment::Object(_)) {
+            self.object_env_depth -= 1;
+        }
         self.tip = node.parent.clone();
         self.depth -= 1;
     }
@@ -393,10 +409,64 @@ impl EnvironmentStack {
         names
     }
 
+    /// Reads a static binding directly from this `EnvironmentStack` without needing a
+    /// materialized `CallFrame` (used by closure `FastFrame`s in `Context::run`).
+    #[inline]
+    pub(crate) fn get_static_binding_direct(
+        &self,
+        global: &Gc<DeclarativeEnvironment>,
+        locator: &BindingLocator,
+    ) -> Option<JsValue> {
+        let top = self.current_declarative_ref(global)?;
+        if top.with() || top.poisoned() {
+            return None;
+        }
+        match locator.scope() {
+            BindingLocatorScope::GlobalDeclarative => global.get(locator.binding_index()),
+            BindingLocatorScope::Stack(index) => match self.get(index as usize)? {
+                Environment::Declarative(env) => env.get(locator.binding_index()),
+                Environment::Object(_) => None,
+            },
+            BindingLocatorScope::GlobalObject => None,
+        }
+    }
+
+    /// Writes an initialized static binding directly on this `EnvironmentStack` without
+    /// needing a materialized `CallFrame` (used by closure `FastFrame`s in `Context::run`).
+    #[inline]
+    pub(crate) fn set_static_binding_direct(
+        &self,
+        global: &Gc<DeclarativeEnvironment>,
+        locator: &BindingLocator,
+        value: JsValue,
+    ) -> Result<(), JsValue> {
+        let Some(top) = self.current_declarative_ref(global) else {
+            return Err(value);
+        };
+        if top.with() || top.poisoned() {
+            return Err(value);
+        }
+        let target: Option<&DeclarativeEnvironment> = match locator.scope() {
+            BindingLocatorScope::GlobalDeclarative => Some(global),
+            BindingLocatorScope::Stack(index) => match self.get(index as usize) {
+                Some(Environment::Declarative(env)) => Some(env),
+                _ => None,
+            },
+            BindingLocatorScope::GlobalObject => None,
+        };
+        match target {
+            Some(env) if env.get(locator.binding_index()).is_some() => {
+                env.set(locator.binding_index(), value);
+                Ok(())
+            }
+            _ => Err(value),
+        }
+    }
+
     /// Indicate if the current environment stack has an object environment.
-    pub(crate) fn has_object_environment(&self) -> bool {
-        self.iter_from_tip()
-            .any(|(env, _)| matches!(env, Environment::Object(_)))
+    #[inline]
+    pub(crate) const fn has_object_environment(&self) -> bool {
+        self.object_env_depth != 0
     }
 
     /// Create an `EnvironmentStack` snapshot suitable for storing in a closure.

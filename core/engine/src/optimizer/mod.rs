@@ -147,20 +147,47 @@ impl<'context> Optimizer<'context> {
     }
 
     fn run_all(&mut self, expr: &mut Expression) {
-        if self
-            .context
-            .optimizer_options()
-            .contains(OptimizerOptions::CONSTANT_FOLDING)
-        {
-            self.run_constant_folding_pass(expr);
+        let opts = self.context.optimizer_options();
+        let do_cf = opts.contains(OptimizerOptions::CONSTANT_FOLDING);
+        let do_sr = opts.contains(OptimizerOptions::STRENGTH_REDUCTION);
+        if !do_cf && !do_sr {
+            return;
         }
-        if self
-            .context
-            .optimizer_options()
-            .contains(OptimizerOptions::STRENGTH_REDUCTION)
-        {
-            self.run_strength_reduction_pass(expr);
+        if opts.contains(OptimizerOptions::STATISTICS) {
+            if do_cf {
+                self.run_constant_folding_pass(expr);
+            }
+            if do_sr {
+                self.run_strength_reduction_pass(expr);
+            }
+            return;
         }
+        // Single postorder traversal: bottom-up folding already folds nested expressions in
+        // one pass, and strength reduction runs on the folded result immediately.
+        let mut walker = Walker::new(|node| -> PassAction<Expression> {
+            let mut action = if do_cf {
+                ConstantFolding::fold_expression(node, self.context)
+            } else {
+                PassAction::Keep
+            };
+            if do_sr {
+                match &mut action {
+                    PassAction::Keep => return StrengthReduction::reduce_expression(node),
+                    PassAction::Modified => {
+                        if let PassAction::Replace(r) = StrengthReduction::reduce_expression(node) {
+                            return PassAction::Replace(r);
+                        }
+                    }
+                    PassAction::Replace(rep) => {
+                        if let PassAction::Replace(r) = StrengthReduction::reduce_expression(rep) {
+                            return PassAction::Replace(r);
+                        }
+                    }
+                }
+            }
+            action
+        });
+        walker.walk_expression_postorder(expr);
     }
 
     /// Apply optimizations inplace.
@@ -183,6 +210,17 @@ impl<'ast> VisitorMut<'ast> for Optimizer<'_> {
     type BreakTy = ();
 
     fn visit_expression_mut(&mut self, node: &'ast mut Expression) -> ControlFlow<Self::BreakTy> {
+        if matches!(
+            node,
+            Expression::Identifier(_)
+                | Expression::Literal(_)
+                | Expression::This(_)
+                | Expression::RegExpLiteral(_)
+                | Expression::NewTarget(_)
+                | Expression::ImportMeta(_)
+        ) {
+            return ControlFlow::Continue(());
+        }
         self.run_all(node);
         ControlFlow::Continue(())
     }

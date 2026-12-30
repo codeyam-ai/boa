@@ -516,8 +516,8 @@ impl SetPropertyByValue {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        // Fast path for non-negative Integer32 indices on dense Arrays and TypedArrays:
-        // avoids cloning value/key/receiver/object and converting key to PropertyKey.
+        // Fast path 1: non-negative Integer32 indices on dense Arrays (overwrite or append)
+        // and TypedArrays, avoiding value/key/receiver/object cloning and PropertyKey conversion.
         let key_ref = context.vm.get_register(key.into());
         if let Some(idx_i32) = key_ref.as_i32()
             && idx_i32 >= 0
@@ -533,19 +533,103 @@ impl SetPropertyByValue {
                 if same_receiver {
                     let val_ref = context.vm.get_register(value.into());
                     if obj_ref.is_array() {
+                        let default_array_shape = context
+                            .intrinsics()
+                            .templates()
+                            .array()
+                            .shape()
+                            .to_addr_usize();
                         let mut object_borrowed = obj_ref.borrow_mut();
-                        if object_borrowed.extensible
-                            && object_borrowed
+                        if object_borrowed.extensible {
+                            if object_borrowed
                                 .properties_mut()
                                 .set_dense_property(idx, val_ref)
-                        {
-                            return Ok(());
+                            {
+                                return Ok(());
+                            }
+                            // Fast dense append (`a[a.length] = v`) on standard-shape arrays when
+                            // `Array.prototype` chain has no indexed properties/setters.
+                            if object_borrowed.shape().to_addr_usize() == default_array_shape
+                                && object_borrowed.properties().indexed_properties.dense_len()
+                                    == Some(idx as usize)
+                                && object_borrowed.properties().storage[0].as_i32()
+                                    == Some(idx_i32)
+                                && let Some(new_len) = idx.checked_add(1)
+                                && crate::builtins::Array::array_proto_chain_has_no_indices(context)
+                                && object_borrowed
+                                    .properties_mut()
+                                    .indexed_properties
+                                    .push_dense(val_ref)
+                            {
+                                object_borrowed.properties_mut().storage[0] = new_len.into();
+                                return Ok(());
+                            }
                         }
                     } else if let Some(ta) =
                         obj_ref.downcast_ref::<crate::builtins::typed_array::TypedArray>()
                         && ta.set_element_fast_u32(idx, val_ref)
                     {
                         return Ok(());
+                    }
+                }
+            }
+        } else if let Some(key_str) = key_ref.as_string()
+            && !key_str
+                .as_str()
+                .get(0)
+                .is_some_and(|c| (u16::from(b'0')..=u16::from(b'9')).contains(&c))
+        {
+            // Fast path 2: non-index string key on an extensible ordinary object with
+            // `same_receiver` (covers `for (var k in src) dst[k] = ...` cloning loops).
+            let obj_val = context.vm.get_register(object.into());
+            if let Some(obj_ref) = obj_val.as_object_borrowed()
+                && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
+            {
+                let recv_val = context.vm.get_register(receiver.into());
+                let same_receiver = std::ptr::eq(obj_val, recv_val)
+                    || recv_val
+                        .as_object_borrowed()
+                        .is_some_and(|r| crate::JsObject::equals(&obj_ref, &r));
+                if same_receiver {
+                    let pk = PropertyKey::String(key_str);
+                    let mut object_borrowed = obj_ref.borrow_mut();
+                    if let Some(slot) = object_borrowed.shape().lookup(&pk) {
+                        if !slot.attributes.is_accessor_descriptor()
+                            && slot.attributes.contains(SlotAttributes::WRITABLE)
+                        {
+                            let val = context.vm.get_register(value.into()).clone();
+                            object_borrowed.properties_mut().storage[slot.index as usize] = val;
+                            return Ok(());
+                        }
+                    } else if object_borrowed.extensible {
+                        let obj_proto = context
+                            .intrinsics()
+                            .constructors()
+                            .object()
+                            .prototype_ref();
+                        let proto_clean = object_borrowed.shape().with_prototype(|p| match p {
+                            None => true,
+                            Some(p) if crate::JsObject::equals(p, obj_proto) => {
+                                let pb = p.borrow();
+                                pb.shape().lookup(&pk).is_none()
+                            }
+                            _ => false,
+                        });
+                        if proto_clean {
+                            let val = context.vm.get_register(value.into()).clone();
+                            let props = object_borrowed.properties_mut();
+                            let next_shape = props.shape.insert_property_transition(
+                                crate::object::shape::shared_shape::TransitionKey {
+                                    property_key: pk,
+                                    attributes: SlotAttributes::WRITABLE
+                                        | SlotAttributes::ENUMERABLE
+                                        | SlotAttributes::CONFIGURABLE,
+                                },
+                            );
+                            props.shape = next_shape;
+                            props.storage.push(val);
+                            return Ok(());
+                        }
                     }
                 }
             }

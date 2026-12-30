@@ -571,6 +571,51 @@ impl OrdinaryObject {
             return Ok(JsValue::undefined());
         };
 
+        // Fast path for complete data or accessor descriptors (`Object.getOwnPropertyDescriptor`
+        // common cases): create the descriptor object in one shot from cached templates.
+        if let (Some(value), Some(writable), Some(enumerable), Some(configurable)) = (
+            desc.value(),
+            desc.writable(),
+            desc.enumerable(),
+            desc.configurable(),
+        ) {
+            let obj = context
+                .intrinsics()
+                .templates()
+                .data_property_descriptor()
+                .create(
+                    Self,
+                    vec![
+                        value.clone(),
+                        JsValue::new(writable),
+                        JsValue::new(enumerable),
+                        JsValue::new(configurable),
+                    ],
+                );
+            return Ok(obj.into());
+        }
+        if let (Some(get), Some(set), Some(enumerable), Some(configurable)) = (
+            desc.get(),
+            desc.set(),
+            desc.enumerable(),
+            desc.configurable(),
+        ) {
+            let obj = context
+                .intrinsics()
+                .templates()
+                .accessor_property_descriptor()
+                .create(
+                    Self,
+                    vec![
+                        get.clone(),
+                        set.clone(),
+                        JsValue::new(enumerable),
+                        JsValue::new(configurable),
+                    ],
+                );
+            return Ok(obj.into());
+        }
+
         // 2. Let obj be ! OrdinaryObjectCreate(%Object.prototype%).
         // 3. Assert: obj is an extensible ordinary object with no own properties.
         let obj = JsObject::with_object_proto(context.intrinsics());
@@ -812,8 +857,715 @@ impl OrdinaryObject {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-object.prototype.tostring
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/toString
+    /// Returns `true` if the core built-in prototypes (`Object`, `Array`, `RegExp`,
+    /// `Function`, `Boolean`, `String`, `Number`) have no `@@toStringTag` property and
+    /// standard prototype chains to `%Object.prototype%`, cached per `(epoch, realm)`.
+    #[inline]
+    fn builtin_protos_no_to_string_tag(context: &Context) -> bool {
+        let epoch = boa_gc::collection_epoch();
+        let realm_addr = context.vm.frame().realm.addr() as usize;
+        if context.vm.builtin_protos_no_tag_epoch.get() == epoch
+            && context.vm.builtin_protos_no_tag_realm.get() == realm_addr
+        {
+            return context.vm.builtin_protos_no_tag_val.get();
+        }
+        let tag_key = PropertyKey::Symbol(JsSymbol::to_string_tag());
+        let ctors = context.intrinsics().constructors();
+        let obj_proto = ctors.object().prototype_ref();
+        let check_proto = |p: &JsObject, expect_obj_proto: bool| -> bool {
+            let b = p.borrow();
+            b.mark_as_prototype();
+            if b.shape().lookup(&tag_key).is_some() {
+                return false;
+            }
+            if expect_obj_proto {
+                b.shape()
+                    .with_prototype(|gp| gp.is_some_and(|gp| JsObject::equals(gp, obj_proto)))
+            } else {
+                b.shape().with_prototype(|gp| gp.is_none())
+            }
+        };
+        let ok = check_proto(obj_proto, false)
+            && check_proto(ctors.array().prototype_ref(), true)
+            && check_proto(ctors.regexp().prototype_ref(), true)
+            && check_proto(ctors.function().prototype_ref(), true)
+            && check_proto(ctors.boolean().prototype_ref(), true)
+            && check_proto(ctors.string().prototype_ref(), true)
+            && check_proto(ctors.number().prototype_ref(), true);
+        context.vm.builtin_protos_no_tag_epoch.set(epoch);
+        context.vm.builtin_protos_no_tag_realm.set(realm_addr);
+        context.vm.builtin_protos_no_tag_val.set(ok);
+        ok
+    }
+
+    /// Returns `true` if `globalThis.Object === %Object%`, `Object.prototype.toString`,
+    /// `Function.prototype.call`, `String.prototype.slice`, and built-in prototype
+    /// `@@toStringTag` absence are all unmodified intrinsics in `context`'s current realm,
+    /// cached per `(ic_epoch, realm, global_shape_addr, global_lex_slots)` with ZERO
+    /// atomic loads or `JsObject` clones on cache hit.
+    #[inline]
+    pub(crate) fn obj_to_string_slice_fast_check(
+        context: &Context,
+        ic_epoch: u64,
+        realm_addr: usize,
+        g_ic: &crate::vm::InlineCache,
+    ) -> bool {
+        let frame = context.vm.frame();
+        let glex_slots = frame.realm.global_lexical_slots();
+        let gobj = unsafe { frame.realm.global_object().as_ref_fast() };
+        let gshape = gobj.shape().to_addr_usize();
+        if context.vm.obj_to_string_slice_epoch.get() == ic_epoch
+            && context.vm.obj_to_string_slice_realm.get() == realm_addr
+            && context.vm.obj_to_string_slice_gshape.get() == gshape
+            && context.vm.obj_to_string_slice_glex.get() == glex_slots
+        {
+            return context.vm.obj_to_string_slice_val.get();
+        }
+        Self::obj_to_string_slice_fast_check_slow(context, ic_epoch, realm_addr, gshape, glex_slots, g_ic)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn obj_to_string_slice_fast_check_slow(
+        context: &Context,
+        ic_epoch: u64,
+        realm_addr: usize,
+        gshape: usize,
+        glex_slots: usize,
+        g_ic: &crate::vm::InlineCache,
+    ) -> bool {
+        let frame = context.vm.frame();
+        let gobj = unsafe { frame.realm.global_object().as_ref_fast() };
+        let obj_ctor = frame.realm.intrinsics().constructors().object().constructor();
+        let g_val_ok = g_ic.is_absent_from_global_lexical(&frame.realm)
+            && if let Some(gs) = g_ic.lookup_own_data_slot(gshape, ic_epoch) {
+                unsafe { gobj.properties().storage.get_unchecked(gs) }
+                    .as_object_borrowed()
+                    .is_some_and(|o| JsObject::equals(&o, &obj_ctor))
+            } else if let Some((slot, v)) =
+                g_ic.get_value_fast(gobj, ic_epoch, &context.vm.megamorphic_cache)
+            {
+                !slot.attributes.has_get()
+                    && v.as_object_borrowed()
+                        .is_some_and(|o| JsObject::equals(&o, &obj_ctor))
+            } else {
+                false
+            };
+        let ok = g_val_ok && Self::obj_to_string_slice_is_intrinsic_inner(context);
+        context.vm.obj_to_string_slice_epoch.set(ic_epoch);
+        context.vm.obj_to_string_slice_realm.set(realm_addr);
+        context.vm.obj_to_string_slice_gshape.set(gshape);
+        context.vm.obj_to_string_slice_glex.set(glex_slots);
+        context.vm.obj_to_string_slice_val.set(ok);
+        ok
+    }
+
+    fn obj_to_string_slice_is_intrinsic_inner(context: &Context) -> bool {
+        let native_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> =
+            crate::native_function::native_function_call;
+        let is_native_fn =
+            |v: &JsValue, expected: crate::native_function::NativeFunctionPointer| -> bool {
+                v.as_object_borrowed().is_some_and(|fo| {
+                    std::ptr::fn_addr_eq(fo.vtable().__call__, native_call)
+                        && fo
+                            .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                            .is_some_and(|nf| {
+                                nf.constructor.is_none()
+                                    && nf
+                                        .f
+                                        .as_fn_ptr()
+                                        .is_some_and(|p| std::ptr::fn_addr_eq(p, expected))
+                            })
+                })
+            };
+        let ctors = context.intrinsics().constructors();
+        let obj_ctor = ctors.object().constructor();
+        let obj_proto = ctors.object().prototype_ref();
+        let fn_proto = ctors.function().prototype_ref();
+        let str_proto = ctors.string().prototype_ref();
+        let ok = Self::builtin_protos_no_to_string_tag(context) && {
+            let oc = obj_ctor.borrow();
+            oc.mark_as_prototype();
+            let proto_ok = oc
+                .properties()
+                .get(&PropertyKey::String(js_string!("prototype")))
+                .and_then(|d| d.value().cloned())
+                .and_then(|v| v.as_object())
+                .is_some_and(|p| JsObject::equals(&p, obj_proto));
+            drop(oc);
+            if !proto_ok {
+                false
+            } else {
+                let op = obj_proto.borrow();
+                op.mark_as_prototype();
+                let to_str_obj = op
+                    .properties()
+                    .get(&PropertyKey::String(js_string!("toString")))
+                    .and_then(|d| d.value().cloned())
+                    .filter(|v| is_native_fn(v, Self::to_string))
+                    .and_then(|v| v.as_object());
+                drop(op);
+                let call_ok = to_str_obj.is_some_and(|tso| {
+                    let tb = tso.borrow();
+                    tb.mark_as_prototype();
+                    let no_own_call = tb
+                        .shape()
+                        .lookup(&PropertyKey::String(js_string!("call")))
+                        .is_none();
+                    let proto_is_fn = tb
+                        .shape()
+                        .with_prototype(|p| p.is_some_and(|p| JsObject::equals(p, fn_proto)));
+                    drop(tb);
+                    if !no_own_call || !proto_is_fn {
+                        return false;
+                    }
+                    let fp = fn_proto.borrow();
+                    fp.mark_as_prototype();
+                    fp.properties()
+                        .get(&PropertyKey::String(js_string!("call")))
+                        .and_then(|d| d.value().cloned())
+                        .is_some_and(|v| {
+                            is_native_fn(&v, crate::builtins::function::BuiltInFunctionObject::call)
+                        })
+                });
+                let slice_ok = call_ok && {
+                    let sp = str_proto.borrow();
+                    sp.mark_as_prototype();
+                    sp.properties()
+                        .get(&PropertyKey::String(js_string!("slice")))
+                        .and_then(|d| d.value().cloned())
+                        .is_some_and(|v| is_native_fn(&v, crate::builtins::String::slice))
+                };
+                slice_ok
+            }
+        };
+        ok
+    }
+
+    /// Returns `Some(arr_iter_next_fn)` when `%Array.prototype%[@@iterator]` is the
+    /// intrinsic `Array::values` and `%ArrayIteratorPrototype%.next` is the intrinsic
+    /// `ArrayIterator::next`, cached per `(ic_epoch, realm)`.
+    #[inline]
+    pub(crate) fn array_iter_next_if_intrinsic(
+        context: &Context,
+        ic_epoch: u64,
+        realm_addr: usize,
+    ) -> Option<JsValue> {
+        if context.vm.arr_iter_next_epoch.get() == ic_epoch
+            && context.vm.arr_iter_next_realm.get() == realm_addr
+        {
+            return context.vm.arr_iter_next_val.borrow().clone();
+        }
+        Self::array_iter_next_if_intrinsic_slow(context, ic_epoch, realm_addr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn array_iter_next_if_intrinsic_slow(
+        context: &Context,
+        ic_epoch: u64,
+        realm_addr: usize,
+    ) -> Option<JsValue> {
+        let native_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> =
+            crate::native_function::native_function_call;
+        let is_native_fn =
+            |v: &JsValue, expected: crate::native_function::NativeFunctionPointer| -> bool {
+                v.as_object_borrowed().is_some_and(|fo| {
+                    std::ptr::fn_addr_eq(fo.vtable().__call__, native_call)
+                        && fo
+                            .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                            .is_some_and(|nf| {
+                                nf.constructor.is_none()
+                                    && nf
+                                        .f
+                                        .as_fn_ptr()
+                                        .is_some_and(|p| std::ptr::fn_addr_eq(p, expected))
+                            })
+                })
+            };
+        let arr_proto = context.intrinsics().constructors().array().prototype_ref();
+        let iter_ok = {
+            let ap = arr_proto.borrow();
+            ap.mark_as_prototype();
+            ap.properties()
+                .get(&PropertyKey::Symbol(JsSymbol::iterator()))
+                .and_then(|d| d.value().cloned())
+                .is_some_and(|v| is_native_fn(&v, Array::values))
+        };
+        let next_val = if iter_ok {
+            let arr_iter_proto = context.intrinsics().objects().iterator_prototypes().array();
+            let iter_proto = context.intrinsics().constructors().iterator().prototype();
+            let obj_proto = context.intrinsics().constructors().object().prototype_ref();
+            let ret_key = PropertyKey::String(js_string!("return"));
+            let ip = arr_iter_proto.borrow();
+            ip.mark_as_prototype();
+            let proto_chain_no_return = ip.shape().lookup(&ret_key).is_none()
+                && ip
+                    .shape()
+                    .with_prototype(|p| p.is_some_and(|p| JsObject::equals(p, &iter_proto)))
+                && {
+                    let itp = iter_proto.borrow();
+                    itp.mark_as_prototype();
+                    itp.shape().lookup(&ret_key).is_none()
+                        && itp
+                            .shape()
+                            .with_prototype(|p| p.is_some_and(|p| JsObject::equals(p, obj_proto)))
+                }
+                && {
+                    let op = obj_proto.borrow();
+                    op.mark_as_prototype();
+                    op.shape().lookup(&ret_key).is_none()
+                };
+            if proto_chain_no_return {
+                ip.properties()
+                    .get(&PropertyKey::String(js_string!("next")))
+                    .and_then(|d| d.value().cloned())
+                    .filter(|v| is_native_fn(v, crate::builtins::array::ArrayIterator::next))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        context.vm.arr_iter_next_epoch.set(ic_epoch);
+        context.vm.arr_iter_next_realm.set(realm_addr);
+        *context.vm.arr_iter_next_val.borrow_mut() = next_val.clone();
+        next_val
+    }
+
+    /// Returns `true` if `%Object.prototype%.hasOwnProperty` is the unmodified intrinsic
+    /// `OrdinaryObject::has_own_property` and `%Array.prototype%` does not shadow it,
+    /// cached per `(epoch, realm)`.
+    #[inline]
+    pub(crate) fn obj_proto_has_own_prop_is_intrinsic(context: &Context) -> bool {
+        let epoch = boa_gc::collection_epoch();
+        let realm_addr = context.vm.frame().realm.addr() as usize;
+        if context.vm.obj_proto_hop_epoch.get() == epoch
+            && context.vm.obj_proto_hop_realm.get() == realm_addr
+        {
+            return context.vm.obj_proto_hop_val.get();
+        }
+        let native_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> =
+            crate::native_function::native_function_call;
+        let ctors = context.intrinsics().constructors();
+        let obj_proto = ctors.object().prototype_ref();
+        let arr_proto = ctors.array().prototype_ref();
+        let hop_key = PropertyKey::String(js_string!("hasOwnProperty"));
+        let hop_fn: crate::native_function::NativeFunctionPointer = Self::has_own_property;
+        let ok = {
+            let op = obj_proto.borrow();
+            op.mark_as_prototype();
+            let hop_ok = op
+                .properties()
+                .get(&hop_key)
+                .and_then(|d| d.value().cloned())
+                .and_then(|v| v.as_object())
+                .is_some_and(|fo| {
+                    std::ptr::fn_addr_eq(fo.vtable().__call__, native_call)
+                        && fo
+                            .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                            .is_some_and(|nf| {
+                                nf.constructor.is_none()
+                                    && nf
+                                        .f
+                                        .as_fn_ptr()
+                                        .is_some_and(|p| std::ptr::fn_addr_eq(p, hop_fn))
+                            })
+                });
+            drop(op);
+            hop_ok && {
+                let ap = arr_proto.borrow();
+                ap.mark_as_prototype();
+                ap.shape().lookup(&hop_key).is_none()
+                    && ap
+                        .shape()
+                        .with_prototype(|p| p.is_some_and(|p| JsObject::equals(p, obj_proto)))
+            }
+        };
+        context.vm.obj_proto_hop_epoch.set(epoch);
+        context.vm.obj_proto_hop_realm.set(realm_addr);
+        context.vm.obj_proto_hop_val.set(ok);
+        ok
+    }
+
+    /// Returns `Some(fn_proto_call)` when `%Function.prototype%.call` is the unmodified
+    /// intrinsic `BuiltInFunctionObject::call`, cached per `(epoch, realm)`.
+    #[inline]
+    pub(crate) fn fn_proto_call_if_intrinsic(context: &Context) -> Option<JsValue> {
+        let epoch = boa_gc::collection_epoch();
+        let realm_addr = context.vm.frame().realm.addr() as usize;
+        if context.vm.fn_proto_call_epoch.get() == epoch
+            && context.vm.fn_proto_call_realm.get() == realm_addr
+        {
+            return context.vm.fn_proto_call_val.borrow().clone();
+        }
+        let native_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> =
+            crate::native_function::native_function_call;
+        let call_fn: crate::native_function::NativeFunctionPointer =
+            crate::builtins::function::BuiltInFunctionObject::call;
+        let fn_proto = context
+            .intrinsics()
+            .constructors()
+            .function()
+            .prototype_ref();
+        let found = {
+            let fp = fn_proto.borrow();
+            fp.mark_as_prototype();
+            fp.properties()
+                .get(&PropertyKey::String(js_string!("call")))
+                .and_then(|d| d.value().cloned())
+                .filter(|v| {
+                    v.as_object_borrowed().is_some_and(|fo| {
+                        std::ptr::fn_addr_eq(fo.vtable().__call__, native_call)
+                            && fo
+                                .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                                .is_some_and(|nf| {
+                                    nf.constructor.is_none()
+                                        && nf
+                                            .f
+                                            .as_fn_ptr()
+                                            .is_some_and(|p| std::ptr::fn_addr_eq(p, call_fn))
+                                })
+                    })
+                })
+        };
+        let found_addr = found
+            .as_ref()
+            .and_then(JsValue::as_object_borrowed)
+            .map_or(0, |o| std::ptr::from_ref(&**o.inner()) as usize);
+        context.vm.fn_proto_call_epoch.set(epoch);
+        context.vm.fn_proto_call_realm.set(realm_addr);
+        context.vm.fn_proto_call_addr.set(found_addr);
+        *context.vm.fn_proto_call_val.borrow_mut() = found.clone();
+        found
+    }
+
+    /// Parses a canonical ECMAScript array-index string (`"0"` or `[1-9][0-9]*` `< 2^32 - 1`).
+    #[inline]
+    pub(crate) fn parse_array_index_str(s: &JsString) -> Option<u32> {
+        let len = s.len();
+        if len == 0 || len > 10 {
+            return None;
+        }
+        let c0 = s.code_unit_at(0)?;
+        if len == 1 {
+            return (u16::from(b'0')..=u16::from(b'9'))
+                .contains(&c0)
+                .then(|| u32::from(c0 - u16::from(b'0')));
+        }
+        if !(u16::from(b'1')..=u16::from(b'9')).contains(&c0) {
+            return None;
+        }
+        let mut acc = u64::from(c0 - u16::from(b'0'));
+        for i in 1..len {
+            let c = s.code_unit_at(i)?;
+            if !(u16::from(b'0')..=u16::from(b'9')).contains(&c) {
+                return None;
+            }
+            acc = acc * 10 + u64::from(c - u16::from(b'0'));
+        }
+        (acc < u64::from(u32::MAX)).then_some(acc as u32)
+    }
+
+    /// Zero-allocation fast path returning the canonical `StaticJsStrings` inner type
+    /// tag (`"Object"`, `"Array"`, `"RegExp"`, etc.) corresponding to
+    /// `Object.prototype.toString.call(this).slice(8, -1)`.
+    ///
+    /// Caller must have already verified `builtin_protos_no_to_string_tag(context)`
+    /// (e.g., via `obj_to_string_slice_fast_check`).
+    #[inline]
+    pub(crate) fn fast_to_string_tag_unchecked(
+        this: &JsValue,
+        context: &Context,
+    ) -> Option<JsValue> {
+        if this.is_undefined() {
+            return Some(js_string!("Undefined").into());
+        }
+        if this.is_null() {
+            return Some(js_string!("Null").into());
+        }
+        if this.is_boolean() {
+            return Some(StaticJsStrings::BOOLEAN.into());
+        }
+        if this.is_string() {
+            return Some(StaticJsStrings::STRING.into());
+        }
+        if this.is_number() {
+            return Some(StaticJsStrings::NUMBER.into());
+        }
+        let obj = this.as_object_borrowed()?;
+        if !std::ptr::fn_addr_eq(
+            obj.vtable().__get__,
+            crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get__,
+        ) {
+            return None;
+        }
+        let borrowed = unsafe { obj.as_ref_fast() };
+        let shape = borrowed.shape();
+        if shape.may_have_symbol_keys()
+            && shape
+                .lookup(&PropertyKey::Symbol(JsSymbol::to_string_tag()))
+                .is_some()
+        {
+            return None;
+        }
+        let ctors = context.intrinsics().constructors();
+        let obj_proto = ctors.object().prototype_ref();
+        let proto_ok = shape.with_prototype(|proto| match proto {
+            None => true,
+            Some(p) => {
+                if JsObject::equals(p, obj_proto)
+                    || JsObject::equals(p, ctors.array().prototype_ref())
+                    || JsObject::equals(p, ctors.regexp().prototype_ref())
+                    || JsObject::equals(p, ctors.function().prototype_ref())
+                {
+                    true
+                } else {
+                    let p_borrowed = unsafe { p.as_ref_fast() };
+                    let p_shape = p_borrowed.shape();
+                    (!p_shape.may_have_symbol_keys()
+                        || p_shape
+                            .lookup(&PropertyKey::Symbol(JsSymbol::to_string_tag()))
+                            .is_none())
+                        && p_shape.with_prototype(|gp| {
+                            gp.is_none_or(|gp| JsObject::equals(gp, obj_proto))
+                        })
+                }
+            }
+        });
+        if !proto_ok {
+            return None;
+        }
+        if obj.is::<Self>() {
+            return Some(StaticJsStrings::OBJECT.into());
+        }
+        if obj.is_array() {
+            return Some(StaticJsStrings::ARRAY.into());
+        }
+        if obj.is::<RegExp>() {
+            return Some(StaticJsStrings::REG_EXP.into());
+        }
+        if obj.is_callable() {
+            return Some(StaticJsStrings::FUNCTION.into());
+        }
+        if obj.is::<UnmappedArguments>() || obj.is::<MappedArguments>() {
+            return Some(js_string!("Arguments").into());
+        }
+        if obj.is::<Error>() {
+            return Some(StaticJsStrings::ERROR.into());
+        }
+        if obj.is::<Date>() {
+            return Some(StaticJsStrings::DATE.into());
+        }
+        if obj.is::<bool>() {
+            return Some(StaticJsStrings::BOOLEAN.into());
+        }
+        if obj.is::<f64>() {
+            return Some(StaticJsStrings::NUMBER.into());
+        }
+        if obj.is::<JsString>() {
+            return Some(StaticJsStrings::STRING.into());
+        }
+        Some(StaticJsStrings::OBJECT.into())
+    }
+
+    /// Zero-allocation fast path for `Object.prototype.toString.call(this)` on
+    /// primitives and ordinary objects whose prototype chain is a standard built-in
+    /// prototype with no `@@toStringTag` property.
+    #[inline]
+    pub(crate) fn fast_to_string(this: &JsValue, context: &Context) -> Option<JsValue> {
+        if this.is_undefined() {
+            return Some(js_string!("[object Undefined]").into());
+        }
+        if this.is_null() {
+            return Some(js_string!("[object Null]").into());
+        }
+        let builtins_clean = Self::builtin_protos_no_to_string_tag(context);
+        if this.is_boolean() {
+            return builtins_clean.then(|| js_string!("[object Boolean]").into());
+        }
+        if this.is_string() {
+            return builtins_clean.then(|| js_string!("[object String]").into());
+        }
+        if this.is_number() {
+            return builtins_clean.then(|| js_string!("[object Number]").into());
+        }
+        let obj = this.as_object_borrowed()?;
+        if !std::ptr::fn_addr_eq(
+            obj.vtable().__get__,
+            crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get__,
+        ) {
+            return None;
+        }
+        let borrowed = unsafe { obj.as_ref_fast() };
+        let shape = borrowed.shape();
+        if shape.may_have_symbol_keys()
+            && shape
+                .lookup(&PropertyKey::Symbol(JsSymbol::to_string_tag()))
+                .is_some()
+        {
+            return None;
+        }
+        let ctors = context.intrinsics().constructors();
+        let obj_proto = ctors.object().prototype_ref();
+        let proto_ok = shape.with_prototype(|proto| match proto {
+            None => true,
+            Some(p) if builtins_clean => {
+                if JsObject::equals(p, obj_proto)
+                    || JsObject::equals(p, ctors.array().prototype_ref())
+                    || JsObject::equals(p, ctors.regexp().prototype_ref())
+                    || JsObject::equals(p, ctors.function().prototype_ref())
+                {
+                    true
+                } else {
+                    let p_borrowed = unsafe { p.as_ref_fast() };
+                    let p_shape = p_borrowed.shape();
+                    (!p_shape.may_have_symbol_keys()
+                        || p_shape
+                            .lookup(&PropertyKey::Symbol(JsSymbol::to_string_tag()))
+                            .is_none())
+                        && p_shape.with_prototype(|gp| {
+                            gp.is_none_or(|gp| JsObject::equals(gp, obj_proto))
+                        })
+                }
+            }
+            Some(_) => false,
+        });
+        if !proto_ok {
+            return None;
+        }
+        if obj.is::<Self>() {
+            return Some(js_string!("[object Object]").into());
+        }
+        if obj.is_array() {
+            return Some(js_string!("[object Array]").into());
+        }
+        if obj.is::<RegExp>() {
+            return Some(js_string!("[object RegExp]").into());
+        }
+        if obj.is_callable() {
+            return Some(js_string!("[object Function]").into());
+        }
+        if obj.is::<UnmappedArguments>() || obj.is::<MappedArguments>() {
+            return Some(js_string!("[object Arguments]").into());
+        }
+        if obj.is::<Error>() {
+            return Some(js_string!("[object Error]").into());
+        }
+        if obj.is::<Date>() {
+            return Some(js_string!("[object Date]").into());
+        }
+        if obj.is::<bool>() {
+            return Some(js_string!("[object Boolean]").into());
+        }
+        if obj.is::<f64>() {
+            return Some(js_string!("[object Number]").into());
+        }
+        if obj.is::<JsString>() {
+            return Some(js_string!("[object String]").into());
+        }
+        Some(js_string!("[object Object]").into())
+    }
+
+    /// Allocation-free fast path for `Object.prototype.hasOwnProperty` on ordinary
+    /// objects without building a full `PropertyDescriptor`.
+    #[inline]
+    pub(crate) fn fast_has_own_property(
+        obj: &JsObject,
+        key: &JsValue,
+        vm: &crate::vm::Vm,
+    ) -> Option<bool> {
+        if !std::ptr::fn_addr_eq(
+            obj.vtable().__get_own_property__,
+            crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__get_own_property__,
+        ) {
+            return None;
+        }
+        if let Some(idx_i32) = key.as_i32()
+            && idx_i32 >= 0
+        {
+            return Some(
+                obj.borrow()
+                    .properties()
+                    .indexed_properties
+                    .contains_key(idx_i32 as u32),
+            );
+        }
+        if let Some(s) = key.as_string() {
+            #[cfg(not(feature = "jsvalue-enum"))]
+            {
+                let cache = vm.prop_key_cache.get();
+                let key_bits = key.to_raw_bits();
+                if cache.key_bits == key_bits && !key_bits.is_empty() {
+                    let borrowed = obj.borrow();
+                    if borrowed.shape().to_addr_usize() == cache.shape_addr
+                        && cache.epoch == boa_gc::collection_epoch()
+                    {
+                        return Some(true);
+                    }
+                }
+            }
+            if let Some(idx) = Self::parse_array_index_str(&s) {
+                return Some(obj.borrow().properties().indexed_properties.contains_key(idx));
+            }
+            {
+                let borrowed = obj.borrow();
+                let shape = borrowed.shape();
+                if let Some(slot) = shape.lookup(&PropertyKey::String(s.clone())) {
+                    #[cfg(not(feature = "jsvalue-enum"))]
+                    vm.prop_key_cache.set(crate::vm::PropKeyCacheEntry {
+                        epoch: boa_gc::collection_epoch(),
+                        shape_addr: shape.to_addr_usize(),
+                        key_bits: key.to_raw_bits(),
+                        slot_index: slot.index,
+                        attrs: slot.attributes,
+                        clean_for_hop: false,
+                    });
+                    return Some(true);
+                }
+                return Some(false);
+            }
+        }
+        if let Some(sym) = key.as_symbol() {
+            return Some(
+                obj.borrow()
+                    .shape()
+                    .lookup(&PropertyKey::Symbol(sym.clone()))
+                    .is_some(),
+            );
+        }
+        None
+    }
+
+    /// `Object.prototype.toString()`
+    ///
+    /// More information:
+    ///  - [ECMAScript reference][spec]
+    ///  - [MDN documentation][mdn]
+    ///
+    /// [spec]: https://tc39.es/ecma262/#sec-object.prototype.tostring
+    /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/toString
     #[allow(clippy::wrong_self_convention)]
     pub fn to_string(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+        if let Some(fast) = Self::fast_to_string(this, context) {
+            return Ok(fast);
+        }
         // 1. If the this value is undefined, return "[object Undefined]".
         if this.is_undefined() {
             return Ok(js_string!("[object Undefined]").into());
@@ -906,6 +1658,12 @@ impl OrdinaryObject {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        if let Some(obj) = this.as_object_borrowed()
+            && let Some(hit) =
+                Self::fast_has_own_property(&obj, args.get_or_undefined(0), &context.vm)
+        {
+            return Ok(hit.into());
+        }
         // 1. Let P be ? ToPropertyKey(V).
         let key = args.get_or_undefined(0).to_property_key(context)?;
 

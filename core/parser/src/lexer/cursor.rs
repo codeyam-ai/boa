@@ -39,6 +39,13 @@ impl<R> Cursor<R> {
         std::mem::replace(&mut self.source_collector, replace_with)
     }
 
+    /// Disables source-text buffering while preserving [`LinearPosition`] tracking
+    /// starting at `offset` (used for sub-parsers like lazy function re-parsing).
+    #[inline]
+    pub(super) fn disable_source_collection(&mut self, offset: usize) {
+        self.source_collector = SourceText::disabled_with_offset(offset);
+    }
+
     /// Advances the position to the next column.
     #[inline]
     fn next_column(&mut self) {
@@ -87,6 +94,19 @@ impl<R: ReadChar> Cursor<R> {
             module: false,
             peeked: [None; 4],
             source_collector: SourceText::with_capacity(cap),
+        }
+    }
+
+    /// Creates a new Lexer cursor that tracks [`LinearPosition`] from `offset`
+    /// without allocating or buffering source text.
+    pub(super) fn new_without_source(inner: R, offset: usize) -> Self {
+        Self {
+            iter: inner,
+            pos: Position::new(1, 1),
+            strict: false,
+            module: false,
+            peeked: [None; 4],
+            source_collector: SourceText::disabled_with_offset(offset),
         }
     }
 
@@ -373,7 +393,7 @@ impl<R: ReadChar> Cursor<R> {
         if self.peeked[0].is_some() {
             return None;
         }
-        let slice = self.iter.ensure_buffered(16384).ok()?;
+        let slice = self.iter.ensure_buffered(4096).ok()?;
         let mut i = 0usize;
         let mut line = self.pos.line_number();
         let mut col = self.pos.column_number();
@@ -413,13 +433,25 @@ impl<R: ReadChar> Cursor<R> {
         col += 1;
         let body_start_offset = i;
 
-        let close_idx = super::prescan::prescan_body(slice, i, &mut line, &mut col, self.strict)?;
+        let slice_len = slice.len();
+        let mut close_idx_opt =
+            super::prescan::prescan_body(slice, i, &mut line, &mut col, self.strict);
+        if close_idx_opt.is_none() && slice_len < 16384 {
+            let slice2 = self.iter.ensure_buffered(16384).ok()?;
+            if slice2.len() > slice_len {
+                line = open_pos.line_number();
+                col = open_pos.column_number() + 1;
+                close_idx_opt =
+                    super::prescan::prescan_body(slice2, i, &mut line, &mut col, self.strict);
+            }
+        }
+        let close_idx = close_idx_opt?;
         let close_end_pos = Position::new(line, col);
 
         // Validation succeeded: commit all consumed ASCII bytes to SourceText and cursor pos.
         let base_linear = self.source_collector.cur_linear_position().pos();
         self.source_collector
-            .extend_from_ascii(&slice[..=close_idx]);
+            .extend_from_ascii(&self.iter.buffered_slice()[..=close_idx]);
         self.iter.advance_buffered(close_idx + 1);
         self.pos = close_end_pos;
 
@@ -437,7 +469,7 @@ impl<R: ReadChar> Cursor<R> {
         if self.peeked[0].is_some() {
             return None;
         }
-        let slice = self.iter.ensure_buffered(16384).ok()?;
+        let slice = self.iter.ensure_buffered(4096).ok()?;
         let mut i = 0usize;
         let mut line = self.pos.line_number();
         let mut col = self.pos.column_number();
@@ -454,12 +486,24 @@ impl<R: ReadChar> Cursor<R> {
         col += 1;
         let body_start_offset = i;
 
-        let close_idx = super::prescan::prescan_body(slice, i, &mut line, &mut col, self.strict)?;
+        let slice_len = slice.len();
+        let mut close_idx_opt =
+            super::prescan::prescan_body(slice, i, &mut line, &mut col, self.strict);
+        if close_idx_opt.is_none() && slice_len < 16384 {
+            let slice2 = self.iter.ensure_buffered(16384).ok()?;
+            if slice2.len() > slice_len {
+                line = open_pos.line_number();
+                col = open_pos.column_number() + 1;
+                close_idx_opt =
+                    super::prescan::prescan_body(slice2, i, &mut line, &mut col, self.strict);
+            }
+        }
+        let close_idx = close_idx_opt?;
         let close_end_pos = Position::new(line, col);
 
         let base_linear = self.source_collector.cur_linear_position().pos();
         self.source_collector
-            .extend_from_ascii(&slice[..=close_idx]);
+            .extend_from_ascii(&self.iter.buffered_slice()[..=close_idx]);
         self.iter.advance_buffered(close_idx + 1);
         self.pos = close_end_pos;
 

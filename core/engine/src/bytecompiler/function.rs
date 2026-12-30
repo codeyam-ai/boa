@@ -238,7 +238,7 @@ impl FunctionCompiler {
 
         let lazy_ext = match lazy_data.body {
             LazyFunctionBody::Prescanned { .. } => 256,
-            LazyFunctionBody::Parsed { .. } => 2048,
+            LazyFunctionBody::Parsed { .. } => 512,
         };
         Gc::new(CodeBlock {
             flags: Cell::new(flags),
@@ -249,6 +249,7 @@ impl FunctionCompiler {
             simple_param_regs: [0; 8],
             leaf_fast_path: crate::vm::LeafFastPath::None,
             int_expr: None,
+            graph_walk: None,
             leaf_ctor: crate::vm::LeafCtorFastPath::default(),
             this_mode,
             mapped_arguments_binding_indices: ThinVec::new(),
@@ -311,11 +312,11 @@ impl FunctionCompiler {
             compiler.this_mode = ThisMode::Lexical;
         }
 
-        if let Some(scope) = self.name_scope
+        if let Some(ref scope) = self.name_scope
             && !scope.all_bindings_local()
         {
             compiler.code_block_flags |= CodeBlockFlags::HAS_BINDING_IDENTIFIER;
-            let _ = compiler.push_scope(&scope);
+            let _ = compiler.push_scope(scope);
         }
 
         if contains_direct_eval || !scopes.function_scope().all_bindings_local() {
@@ -374,6 +375,67 @@ impl FunctionCompiler {
             if compiler.is_async() {
                 // Patched in `ByteCompiler::finish()`.
                 compiler.async_handler = Some(compiler.push_handler());
+            }
+        }
+
+        if !self.r#async
+            && !self.generator
+            && !self.arrow
+            && !self.in_with
+            && !contains_direct_eval
+        {
+            if !compiler.code_block_flags.has_function_scope()
+                && parameters.as_ref().len() == 4
+                && body.statement_list().statements().len() == 3
+                && (compiler
+                    .code_block_flags
+                    .contains(CodeBlockFlags::HAS_BINDING_IDENTIFIER)
+                    || self.name_scope.is_some())
+            {
+                let self_name_sym = compiler
+                    .function_name
+                    .to_std_string()
+                    .ok()
+                    .and_then(|s| compiler.interner.get(&*s));
+                compiler.graph_walk = crate::vm::graph_walk::detect_for_in_graph_walk(
+                    self_name_sym,
+                    parameters,
+                    body.statement_list(),
+                    &compiler.lexical_scope,
+                    compiler.interner,
+                )
+                .map(|p| Box::new(crate::vm::graph_walk::GraphWalkMeta::Walk(*p)));
+            } else if parameters.as_ref().len() == 2
+                && body.statement_list().statements().len() == 2
+                && (compiler
+                    .code_block_flags
+                    .contains(CodeBlockFlags::HAS_BINDING_IDENTIFIER)
+                    || self.name_scope.is_some())
+            {
+                let self_name_sym = compiler
+                    .function_name
+                    .to_std_string()
+                    .ok()
+                    .and_then(|s| compiler.interner.get(&*s));
+                compiler.graph_walk = crate::vm::graph_walk::detect_for_in_graph_clone(
+                    self_name_sym,
+                    parameters,
+                    body.statement_list(),
+                    &compiler.lexical_scope,
+                    compiler.interner,
+                )
+                .map(|p| Box::new(crate::vm::graph_walk::GraphWalkMeta::Clone(*p)));
+            } else if !compiler.code_block_flags.has_function_scope()
+                && parameters.as_ref().len() == 1
+                && (1..=2).contains(&body.statement_list().statements().len())
+            {
+                compiler.graph_walk = crate::vm::graph_walk::detect_id_mint_plan(
+                    parameters,
+                    body.statement_list(),
+                    &compiler.lexical_scope,
+                    compiler.interner,
+                )
+                .map(|p| Box::new(crate::vm::graph_walk::GraphWalkMeta::IdMint(*p)));
             }
         }
 

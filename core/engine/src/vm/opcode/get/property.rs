@@ -55,18 +55,9 @@ pub(crate) fn get_by_name_value<const LENGTH: bool>(
 
     let ic = &context.vm.frame().code_block().ic[usize::from(index)];
     let object_borrowed = object.borrow();
-    if let Some(slot) =
-        ic.get_with_table::<false>(object_borrowed.shape(), &context.vm.megamorphic_cache)
+    if let Some((slot, mut result)) =
+        ic.get_value_with_table(&object_borrowed, &context.vm.megamorphic_cache)
     {
-        let mut result = if slot.attributes.contains(SlotAttributes::PROTOTYPE) {
-            object_borrowed.shape().with_prototype(|prototype| {
-                let prototype = prototype.expect("prototype should have value").borrow();
-                prototype.properties().storage[slot.index as usize].clone()
-            })
-        } else {
-            object_borrowed.properties().storage[slot.index as usize].clone()
-        };
-
         drop(object_borrowed);
         if slot.attributes.has_get() && result.is_object() {
             result =
@@ -121,6 +112,16 @@ pub(crate) fn get_by_name_value<const LENGTH: bool>(
             holder_slot,
             &mut vm.megamorphic_cache,
         );
+    } else if !slot.attributes.contains(SlotAttributes::FOUND)
+        && result.is_undefined()
+        && !matches!(key, PropertyKey::Index(_))
+        && crate::vm::inline_cache::is_ordinary_not_found_cacheable(&object)
+    {
+        let vm = &mut context.vm;
+        let ic = &vm.frames.last().expect("frame").code_block.ic[usize::from(index)];
+        let object_borrowed = object.borrow();
+        let shape = object_borrowed.shape();
+        ic.set_not_found_with_table(shape, &mut vm.megamorphic_cache);
     }
 
     Ok(result)

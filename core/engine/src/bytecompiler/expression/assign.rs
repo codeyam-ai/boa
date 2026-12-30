@@ -23,6 +23,19 @@ impl ByteCompiler<'_> {
     pub(crate) fn is_pure_local_or_literal(&self, expr: &Expression) -> bool {
         match expr.flatten() {
             Expression::Literal(_) => true,
+            Expression::Unary(u)
+                if u.op() == boa_ast::expression::operator::unary::UnaryOp::Minus
+                    && matches!(
+                        u.target().flatten(),
+                        Expression::Literal(lit)
+                            if matches!(
+                                lit.kind(),
+                                boa_ast::expression::literal::LiteralKind::Int(n) if *n > 0
+                            )
+                    ) =>
+            {
+                true
+            }
             Expression::Identifier(ident) if !self.in_with => {
                 let name = ident.to_js_string(self.interner());
                 let binding = self.lexical_scope.get_identifier_reference(name);
