@@ -26,6 +26,11 @@ pub struct Tracer {
 }
 
 impl Tracer {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::new_with_buf(Vec::new(), false)
+    }
+
     pub(crate) fn new_with_buf(mut queue: Vec<GcErasedPointer>, minor: bool) -> Self {
         queue.clear();
         Self { queue, minor }

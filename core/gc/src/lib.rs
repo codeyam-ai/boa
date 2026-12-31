@@ -57,6 +57,7 @@ const MAX_NURSERY_THRESHOLD: usize = 16 * 1_048_576;
 const MIN_MAJOR_THRESHOLD: usize = 64 * 1_048_576;
 const MIN_FREE_CHUNKS: usize = 16;
 const MAX_FREE_CHUNKS: usize = 1024;
+const PARTIAL_REUSE_THRESHOLD: usize = 8;
 const FAST_NURSERY_BUF_CAP: usize = 4096;
 
 /// Maps `(size, align)` to `(class_idx, slot_size)` for slab-eligible allocations.
@@ -245,64 +246,45 @@ impl SlabArena {
             self.classes[class_idx].active = None;
         }
 
-        // 2. If a clean recycled chunk is cached in `self.free`, bump-allocate from it so
-        // young objects stay contiguous and recycle whole chunks without free-list chasing.
-        if !self.free.is_empty() {
-            let chunk = self.acquire_chunk(class_idx);
-            self.classes[class_idx].active = Some(chunk);
-            // SAFETY: `SLAB_DATA_OFFSET + slot_size <= SLAB_CHUNK_SIZE` and 16-byte aligned.
-            unsafe {
-                let slot_ptr = chunk
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(SLAB_DATA_OFFSET)
-                    .cast::<GcBox<T>>();
-                ptr::write(slot_ptr, value);
-                (*slot_ptr).set_arena();
-                let header = chunk.as_ref();
-                header.offset.set(SLAB_DATA_OFFSET + slot_size);
-                header.live_objects.set(1);
-                return Ok((
-                    NonNull::new_unchecked(slot_ptr),
-                    chunk,
-                    class_idx,
-                    slot_size,
-                ));
-            }
-        }
-
-        // 3. Before growing new OS chunks, reuse dead slots from partially-live chunks.
-        while let Some(&chunk) = self.classes[class_idx].partial.last() {
-            // SAFETY: every entry in `partial` is a live chunk owned by `chunks`.
-            let header = unsafe { chunk.as_ref() };
-            let free = header.free_head.get();
-            if !free.is_null() {
-                // SAFETY: `free` points to a dead `slot_size`-byte 16-byte-aligned slot
-                // holding the next free-list pointer at offset 0.
-                unsafe {
-                    let next = ptr::read(free.cast::<*mut u8>());
-                    header.free_head.set(next);
-                    let slot_ptr = free.cast::<GcBox<T>>();
-                    ptr::write(slot_ptr, value);
-                    (*slot_ptr).set_arena();
-                    header.live_objects.set(header.live_objects.get() + 1);
-                    if next.is_null() {
-                        header.in_partial.set(false);
-                        self.classes[class_idx].partial.pop();
+        // 2. When a size class has accumulated fragmented partially-live tenured chunks
+        // (or no clean recycled chunk is cached in `self.free`), reuse dead slots from
+        // `partial` before acquiring a clean/fresh chunk so sparse-survivor workloads
+        // cannot pin unbounded half-empty tenured chunks in RSS.
+        if self.classes[class_idx].partial.len() >= PARTIAL_REUSE_THRESHOLD || self.free.is_empty()
+        {
+            while let Some(&chunk) = self.classes[class_idx].partial.last() {
+                // SAFETY: every entry in `partial` is a live chunk owned by `chunks`.
+                let header = unsafe { chunk.as_ref() };
+                let free = header.free_head.get();
+                if !free.is_null() {
+                    // SAFETY: `free` points to a dead `slot_size`-byte 16-byte-aligned slot
+                    // holding the next free-list pointer at offset 0.
+                    unsafe {
+                        let next = ptr::read(free.cast::<*mut u8>());
+                        header.free_head.set(next);
+                        let slot_ptr = free.cast::<GcBox<T>>();
+                        ptr::write(slot_ptr, value);
+                        (*slot_ptr).set_arena();
+                        header.live_objects.set(header.live_objects.get() + 1);
+                        if next.is_null() {
+                            header.in_partial.set(false);
+                            self.classes[class_idx].partial.pop();
+                        }
+                        return Ok((
+                            NonNull::new_unchecked(slot_ptr),
+                            chunk,
+                            class_idx,
+                            slot_size,
+                        ));
                     }
-                    return Ok((
-                        NonNull::new_unchecked(slot_ptr),
-                        chunk,
-                        class_idx,
-                        slot_size,
-                    ));
                 }
+                header.in_partial.set(false);
+                self.classes[class_idx].partial.pop();
             }
-            header.in_partial.set(false);
-            self.classes[class_idx].partial.pop();
         }
 
-        // 4. Allocate a fresh chunk from the OS and make it active.
+        // 3. Acquire a clean recycled chunk from `self.free` (or allocate a fresh OS chunk)
+        // and make it active so short-lived nursery objects bump-allocate sequentially.
         let chunk = self.acquire_chunk(class_idx);
         self.classes[class_idx].active = Some(chunk);
         // SAFETY: `SLAB_DATA_OFFSET + slot_size <= SLAB_CHUNK_SIZE` and 16-byte aligned.
