@@ -436,7 +436,8 @@ impl IntrinsicObject for ArrayBuffer {
                 Self::transfer::<true, true>,
                 js_string!("transferToImmutable"),
                 0,
-            );
+            )
+            .method(Self::slice_to_immutable, js_string!("sliceToImmutable"), 2);
 
         builder.build();
     }
@@ -451,7 +452,7 @@ impl BuiltInObject for ArrayBuffer {
 }
 
 impl BuiltInConstructor for ArrayBuffer {
-    const PROTOTYPE_STORAGE_SLOTS: usize = 16;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 17;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 3;
     const CONSTRUCTOR_ARGUMENTS: usize = 1;
 
@@ -672,6 +673,12 @@ impl ArrayBuffer {
                     .with_message("ArrayBuffer.prototype.resize called with invalid `this`")
             })?;
 
+        if buf.borrow().data().is_fixed_len() {
+            return Err(JsNativeError::typ()
+                .with_message("ArrayBuffer.resize: cannot resize a fixed-length buffer")
+                .into());
+        }
+
         // 4. Let newByteLength be ? ToIndex(newLength).
         let new_byte_length = args.get_or_undefined(0).to_index(context)?;
 
@@ -769,8 +776,14 @@ impl ArrayBuffer {
 
         {
             // 19. If IsDetachedBuffer(new) is true, throw a TypeError exception.
+            // 23. If IsImmutableBuffer(new) is true, throw a TypeError exception.
             // 25. Let toBuf be new.[[ArrayBufferData]].
             let mut new = new.borrow_mut();
+            if new.data().is_immutable() {
+                return Err(JsNativeError::typ()
+                    .with_message("ArrayBuffer constructor returned immutable ArrayBuffer")
+                    .into());
+            }
             let Some(to_buf) = new.data_mut().bytes_mut() else {
                 return Err(JsNativeError::typ()
                     .with_message("ArrayBuffer constructor returned detached ArrayBuffer")
@@ -784,7 +797,7 @@ impl ArrayBuffer {
                     .into());
             }
 
-            // 22. NOTE: Side-effects of the above steps may have detached O.
+            // 22. NOTE: Side-effects of the above steps may have detached or resized O.
             // 23. If IsDetachedBuffer(O) is true, throw a TypeError exception.
             // 24. Let fromBuf be O.[[ArrayBufferData]].
             let buf = buf.borrow();
@@ -794,14 +807,124 @@ impl ArrayBuffer {
                     .into());
             };
 
-            // 26. Perform CopyDataBlockBytes(toBuf, 0, fromBuf, first, newLen).
+            // 26. Let currentLen be O.[[ArrayBufferByteLength]].
+            // 27. Let count be min(newLen, max(currentLen - first, 0)).
+            // 28. Perform CopyDataBlockBytes(toBuf, 0, fromBuf, first, count).
             let first = first as usize;
-            let new_len = new_len as usize;
-            to_buf[..new_len].copy_from_slice(&from_buf[first..first + new_len]);
+            let count = (new_len as usize).min(from_buf.len().saturating_sub(first));
+            if count > 0 {
+                to_buf[..count].copy_from_slice(&from_buf[first..first + count]);
+            }
         }
 
         // 27. Return new.
         Ok(new.upcast().into())
+    }
+
+    /// [`ArrayBuffer.prototype.sliceToImmutable ( start, end )`][spec].
+    ///
+    /// [spec]: https://tc39.es/proposal-immutable-arraybuffer/#sec-arraybuffer.prototype.slicetoimmutable
+    #[cfg(any(feature = "experimental", feature = "shipped-es2026"))]
+    fn slice_to_immutable(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        // 1. Let O be the this value.
+        // 2. Perform ? RequireInternalSlot(O, [[ArrayBufferData]]).
+        // 3. If IsSharedArrayBuffer(O) is true, throw a TypeError exception.
+        let buf = this
+            .as_object()
+            .and_then(|o| o.clone().downcast::<Self>().ok())
+            .ok_or_else(|| {
+                JsNativeError::typ().with_message(
+                    "ArrayBuffer.prototype.sliceToImmutable called with invalid `this`",
+                )
+            })?;
+
+        let len = {
+            let buf = buf.borrow();
+            // 4. If IsDetachedBuffer(O) is true, throw a TypeError exception.
+            if buf.data().is_detached() {
+                return Err(JsNativeError::typ()
+                    .with_message(
+                        "ArrayBuffer.prototype.sliceToImmutable called with detached buffer",
+                    )
+                    .into());
+            }
+            // 5. Let len be O.[[ArrayBufferByteLength]].
+            buf.data().len() as u64
+        };
+
+        // 6. Let bounds be ? ResolveBounds(len, start, end).
+        // 7. Let first be bounds.[[From]].
+        // 8. Let final be bounds.[[To]].
+        let first = Array::get_relative_start(context, args.get_or_undefined(0), len)?;
+        let final_ = Array::get_relative_end(context, args.get_or_undefined(1), len)?;
+
+        // 9. Let newLen be max(final - first, 0).
+        let new_len = final_.saturating_sub(first);
+
+        // 10. NOTE: Side-effects of the above steps may have detached or resized O.
+        // 11. If IsDetachedBuffer(O) is true, throw a TypeError exception.
+        // 12. Let fromBuf be O.[[ArrayBufferData]].
+        // 13. Let currentLen be O.[[ArrayBufferByteLength]].
+        // 14. If currentLen < final, throw a RangeError exception.
+        {
+            let buf = buf.borrow();
+            let Some(from_buf) = buf.data().bytes() else {
+                return Err(JsNativeError::typ()
+                    .with_message(
+                        "ArrayBuffer detached while ArrayBuffer.prototype.sliceToImmutable was running",
+                    )
+                    .into());
+            };
+            if (from_buf.len() as u64) < final_ {
+                return Err(JsNativeError::range()
+                    .with_message("ArrayBuffer shrunk below resolved end during sliceToImmutable")
+                    .into());
+            }
+        }
+
+        // 15. Let newBuffer be ? AllocateImmutableArrayBuffer(%ArrayBuffer%, newLen, fromBuf, first, newLen).
+        let planned_bytes = new_len.min(usize::MAX as u64) as usize;
+        let mut external_bytes = ExternalBytes::new(planned_bytes);
+        let mut block = create_byte_data_block(new_len, None, context)?;
+        external_bytes.set(block.capacity());
+
+        if new_len > 0 {
+            let buf = buf.borrow();
+            let Some(from_buf) = buf.data().bytes() else {
+                return Err(JsNativeError::typ()
+                    .with_message(
+                        "ArrayBuffer detached while ArrayBuffer.prototype.sliceToImmutable was running",
+                    )
+                    .into());
+            };
+            let first = first as usize;
+            let new_len = new_len as usize;
+            block[..new_len].copy_from_slice(&from_buf[first..first + new_len]);
+        }
+
+        let prototype = context
+            .intrinsics()
+            .constructors()
+            .array_buffer()
+            .prototype();
+
+        // 16. Return newBuffer.
+        Ok(JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            prototype,
+            Self {
+                data: Some(block),
+                external_bytes,
+                max_byte_len: None,
+                detach_key: JsValue::undefined(),
+                immutable: true,
+            },
+        )
+        .into())
     }
 
     /// [`ArrayBuffer.prototype.transfer ( [ newLength ] )`][transfer] and

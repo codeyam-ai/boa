@@ -309,3 +309,87 @@ fn shared_array_buffer_slice_empty() {
         TestAction::assert("result.length === 0"),
     ]);
 }
+
+#[test]
+fn resize_rejects_fixed_length_before_coercing_length() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            var coerced = false;
+            var threw = false;
+            var ab = new ArrayBuffer(4);
+            try {
+                ab.resize({ valueOf() { coerced = true; return 0; } });
+            } catch (e) {
+                threw = e instanceof TypeError;
+            }
+        "#,
+        ),
+        TestAction::assert("threw"),
+        TestAction::assert("!coerced"),
+    ]);
+}
+
+#[test]
+fn dataview_out_of_bounds_getters_return_zero() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            var ab = new ArrayBuffer(4, { maxByteLength: 8 });
+            var dvFixed = new DataView(ab, 1, 2);
+            var dvAuto = new DataView(ab, 2);
+            ab.resize(1);
+        "#,
+        ),
+        TestAction::assert("dvFixed.byteLength === 0"),
+        TestAction::assert("dvFixed.byteOffset === 0"),
+        TestAction::assert("dvAuto.byteLength === 0"),
+        TestAction::assert("dvAuto.byteOffset === 0"),
+        TestAction::run("ab.resize(3);"),
+        TestAction::assert("dvFixed.byteLength === 2"),
+        TestAction::assert("dvFixed.byteOffset === 1"),
+        TestAction::assert("dvAuto.byteLength === 1"),
+        TestAction::assert("dvAuto.byteOffset === 2"),
+    ]);
+}
+
+#[cfg(any(feature = "experimental", feature = "shipped-es2026"))]
+#[test]
+fn array_buffer_slice_to_immutable() {
+    run_test_actions([
+        TestAction::run(
+            r#"
+            var ab = new ArrayBuffer(6, { maxByteLength: 8 });
+            var src = new Uint8Array(ab);
+            for (var i = 0; i < 6; i++) src[i] = i + 10;
+            var imm = ab.sliceToImmutable(1, 5);
+            src[1] = 99;
+            var out = new Uint8Array(imm);
+            var resizeShrunkThrew = false;
+            try {
+                ab.sliceToImmutable(0, { valueOf() { ab.resize(2); return 4; } });
+            } catch (e) {
+                resizeShrunkThrew = e instanceof RangeError;
+            }
+        "#,
+        ),
+        TestAction::assert("imm.immutable === true"),
+        TestAction::assert("imm.resizable === false"),
+        TestAction::assert("imm.byteLength === 4"),
+        TestAction::assert("out[0] === 11 && out[1] === 12 && out[2] === 13 && out[3] === 14"),
+        TestAction::assert("resizeShrunkThrew"),
+        TestAction::run(
+            r#"
+            var speciesAb = new ArrayBuffer(4);
+            speciesAb.constructor = { [Symbol.species]() { return speciesAb.sliceToImmutable(); } };
+            var speciesImmThrew = false;
+            try {
+                speciesAb.slice();
+            } catch (e) {
+                speciesImmThrew = e instanceof TypeError;
+            }
+        "#,
+        ),
+        TestAction::assert("speciesImmThrew"),
+    ]);
+}
