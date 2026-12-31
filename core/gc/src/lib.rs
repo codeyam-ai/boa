@@ -55,6 +55,7 @@ const NUM_SIZE_CLASSES: usize = 20;
 const MIN_NURSERY_THRESHOLD: usize = 8 * 1_048_576;
 const MAX_NURSERY_THRESHOLD: usize = 16 * 1_048_576;
 const MIN_MAJOR_THRESHOLD: usize = 64 * 1_048_576;
+const MAX_MAJOR_HEADROOM: usize = 40 * 1_048_576;
 const MIN_FREE_CHUNKS: usize = 16;
 const MAX_FREE_CHUNKS: usize = 1024;
 const PARTIAL_REUSE_THRESHOLD: usize = 8;
@@ -1334,8 +1335,11 @@ impl Collector {
             .bytes_allocated
             .saturating_add(st.external_bytes.get());
         gc.runtime.live_bytes_after_last_major = live_after_major;
-        gc.config.threshold = (live_after_major.saturating_mul(100)
-            / gc.config.used_space_percentage)
+        let target_threshold =
+            live_after_major.saturating_mul(100) / gc.config.used_space_percentage;
+        let capped_threshold = live_after_major.saturating_add(MAX_MAJOR_HEADROOM);
+        gc.config.threshold = target_threshold
+            .min(capped_threshold)
             .max(MIN_MAJOR_THRESHOLD);
         if live_after_major < MIN_NURSERY_THRESHOLD {
             gc.config.nursery_threshold =

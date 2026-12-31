@@ -12306,6 +12306,11 @@ impl Context {
                                                                 .cached_has_instance_proto(
                                                                     erased, ic_epoch,
                                                                 )?;
+                                                            // Mark the constructor object so any own
+                                                            // property (`Symbol.hasInstance`, `prototype`)
+                                                            // or `[[Prototype]]` mutation bumps `ic_epoch`
+                                                            // and invalidates the cached global instanceof IC.
+                                                            erased.mark_as_prototype();
                                                             ic.record_global_instanceof_proto(
                                                                 global_shape_addr,
                                                                 ic_epoch,
