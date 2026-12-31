@@ -50,6 +50,7 @@ mod completion_record;
 pub(crate) mod graph_walk;
 pub(crate) mod inline_cache;
 pub(crate) mod int_expr;
+pub(crate) mod numeric_loop;
 mod runtime_limits;
 
 pub(crate) mod opcode;
@@ -7664,6 +7665,22 @@ impl Context {
                                     }
                                     if next < l {
                                         safepoint!(safepoint_ticks);
+                                        if let Some(loops) =
+                                            unsafe { (*code_block_ptr).numeric_loops.as_deref() }
+                                            && let Some(next_pc) =
+                                                numeric_loop::try_exec_numeric_loop(
+                                                    loops,
+                                                    pc as u32,
+                                                    &mut self.vm.stack.stack,
+                                                    rp,
+                                                    &mut loop_iter,
+                                                    max,
+                                                    self.interrupt_hook.is_some(),
+                                                )
+                                        {
+                                            pc = next_pc;
+                                            continue;
+                                        }
                                         pc = target;
                                     } else {
                                         pc += 13;
@@ -7695,6 +7712,22 @@ impl Context {
                                     }
                                     if next <= l {
                                         safepoint!(safepoint_ticks);
+                                        if let Some(loops) =
+                                            unsafe { (*code_block_ptr).numeric_loops.as_deref() }
+                                            && let Some(next_pc) =
+                                                numeric_loop::try_exec_numeric_loop(
+                                                    loops,
+                                                    pc as u32,
+                                                    &mut self.vm.stack.stack,
+                                                    rp,
+                                                    &mut loop_iter,
+                                                    max,
+                                                    self.interrupt_hook.is_some(),
+                                                )
+                                        {
+                                            pc = next_pc;
+                                            continue;
+                                        }
                                         pc = target;
                                     } else {
                                         pc += 13;
@@ -7726,6 +7759,22 @@ impl Context {
                                     }
                                     if next > l {
                                         safepoint!(safepoint_ticks);
+                                        if let Some(loops) =
+                                            unsafe { (*code_block_ptr).numeric_loops.as_deref() }
+                                            && let Some(next_pc) =
+                                                numeric_loop::try_exec_numeric_loop(
+                                                    loops,
+                                                    pc as u32,
+                                                    &mut self.vm.stack.stack,
+                                                    rp,
+                                                    &mut loop_iter,
+                                                    max,
+                                                    self.interrupt_hook.is_some(),
+                                                )
+                                        {
+                                            pc = next_pc;
+                                            continue;
+                                        }
                                         pc = target;
                                     } else {
                                         pc += 13;
@@ -7757,6 +7806,22 @@ impl Context {
                                     }
                                     if next >= l {
                                         safepoint!(safepoint_ticks);
+                                        if let Some(loops) =
+                                            unsafe { (*code_block_ptr).numeric_loops.as_deref() }
+                                            && let Some(next_pc) =
+                                                numeric_loop::try_exec_numeric_loop(
+                                                    loops,
+                                                    pc as u32,
+                                                    &mut self.vm.stack.stack,
+                                                    rp,
+                                                    &mut loop_iter,
+                                                    max,
+                                                    self.interrupt_hook.is_some(),
+                                                )
+                                        {
+                                            pc = next_pc;
+                                            continue;
+                                        }
                                         pc = target;
                                     } else {
                                         pc += 13;
@@ -9834,14 +9899,11 @@ impl Context {
                                             }
                                         } else if obj_ref.is_typed_array() {
                                             // SAFETY: `is_typed_array()` checks the exact TypedArray vtable.
-                                            let ta_obj =
-                                                unsafe {
-                                                    boa_gc::GcRef::cast::<
-                                                    crate::object::Object<
-                                                        crate::builtins::typed_array::TypedArray,
-                                                    >,
-                                                >(obj_ref.borrow())
-                                                };
+                                            let ta_obj = unsafe {
+                                                obj_ref.downcast_ref_fast::<
+                                                    crate::builtins::typed_array::TypedArray,
+                                                >()
+                                            };
                                             Some(ta_obj.data().get_element_fast_u32(idx))
                                         } else if std::ptr::fn_addr_eq(
                                             obj_ref.vtable().__get__,
@@ -10010,14 +10072,11 @@ impl Context {
                                                 .get_fast_indexed_property(idx, false)
                                         } else if obj_ref.is_typed_array() {
                                             // SAFETY: `is_typed_array()` checks the exact TypedArray vtable.
-                                            let ta_obj =
-                                                unsafe {
-                                                    boa_gc::GcRef::cast::<
-                                                    crate::object::Object<
-                                                        crate::builtins::typed_array::TypedArray,
-                                                    >,
-                                                >(obj_ref.borrow())
-                                                };
+                                            let ta_obj = unsafe {
+                                                obj_ref.downcast_ref_fast::<
+                                                    crate::builtins::typed_array::TypedArray,
+                                                >()
+                                            };
                                             Some(ta_obj.data().get_element_fast_u32(idx))
                                         } else {
                                             None
@@ -10094,14 +10153,12 @@ impl Context {
                                                 }
                                             }
                                         } else if obj_ref.is_typed_array() {
-                                            let ta_obj =
-                                                unsafe {
-                                                    boa_gc::GcRef::cast::<
-                                                    crate::object::Object<
-                                                        crate::builtins::typed_array::TypedArray,
-                                                    >,
-                                                >(obj_ref.borrow())
-                                                };
+                                            // SAFETY: `is_typed_array()` checks the exact TypedArray vtable.
+                                            let ta_obj = unsafe {
+                                                obj_ref.downcast_ref_fast::<
+                                                    crate::builtins::typed_array::TypedArray,
+                                                >()
+                                            };
                                             Some(ta_obj.data().get_element_fast_u32(idx))
                                         } else {
                                             None
@@ -10194,14 +10251,11 @@ impl Context {
                                             }
                                         } else if obj_ref.is_typed_array() {
                                             // SAFETY: `is_typed_array()` checks the exact TypedArray vtable.
-                                            let ta_obj =
-                                                unsafe {
-                                                    boa_gc::GcRef::cast::<
-                                                    crate::object::Object<
-                                                        crate::builtins::typed_array::TypedArray,
-                                                    >,
-                                                >(obj_ref.borrow())
-                                                };
+                                            let ta_obj = unsafe {
+                                                obj_ref.downcast_ref_fast::<
+                                                    crate::builtins::typed_array::TypedArray,
+                                                >()
+                                            };
                                             if ta_obj.data().set_element_fast_u32(idx, val_ref) {
                                                 pc += 17;
                                                 continue;

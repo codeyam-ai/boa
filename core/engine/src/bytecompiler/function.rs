@@ -249,6 +249,7 @@ impl FunctionCompiler {
             simple_param_regs: [0; 8],
             leaf_fast_path: crate::vm::LeafFastPath::None,
             int_expr: None,
+            numeric_loops: None,
             graph_walk: None,
             leaf_ctor: crate::vm::LeafCtorFastPath::default(),
             this_mode,
@@ -378,11 +379,7 @@ impl FunctionCompiler {
             }
         }
 
-        if !self.r#async
-            && !self.generator
-            && !self.arrow
-            && !self.in_with
-            && !contains_direct_eval
+        if !self.r#async && !self.generator && !self.arrow && !self.in_with && !contains_direct_eval
         {
             if !compiler.code_block_flags.has_function_scope()
                 && parameters.as_ref().len() == 4

@@ -1215,3 +1215,138 @@ fn prop_arith_and_fast_math_f64_deopts_preserve_semantics() {
         TestAction::assert_eq("fmaOk", true),
     ]);
 }
+
+#[test]
+fn typed_array_fast_path_and_numeric_loop_preserve_semantics() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            // 1. All 9 standard numeric TypedArray element types (direct VM fast path + NumericLoop)
+            var types = [
+                [Int8Array, [-128, -1, 0, 127, 200], [-128, -1, 0, 127, -56]],
+                [Uint8Array, [0, 1, 255, 256, -1], [0, 1, 255, 0, 255]],
+                [Uint8ClampedArray, [-5, 0, 0.5, 1.5, 2.5, 3.5, 254.6, 300, NaN], [0, 0, 0, 2, 2, 4, 255, 255, 0]],
+                [Int16Array, [-32768, -1, 0, 32767, 40000], [-32768, -1, 0, 32767, -25536]],
+                [Uint16Array, [0, 1, 65535, 65536, -1], [0, 1, 65535, 0, 65535]],
+                [Int32Array, [-2147483648, -1, 0, 2147483647, 0x100000001], [-2147483648, -1, 0, 2147483647, 1]],
+                [Uint32Array, [0, 1, 0x7fffffff, 0x80000000, 0xffffffff, -1], [0, 1, 0x7fffffff, 0x80000000, 0xffffffff, 0xffffffff]],
+                [Float32Array, [0, -0, 1.5, -3.25, 0.1, Infinity, -Infinity], [0, -0, 1.5, -3.25, Math.fround(0.1), Infinity, -Infinity]],
+                [Float64Array, [0, -0, 1.5, -3.25, 0.1, Infinity, -Infinity], [0, -0, 1.5, -3.25, 0.1, Infinity, -Infinity]],
+            ];
+            var allTypesOk = true;
+            function copyLoop(s, d, n) {
+                for (var i = 0; i < n; i++) d[i] = s[i];
+            }
+            for (var t = 0; t < types.length; t++) {
+                var Ctor = types[t][0], inputs = types[t][1], expected = types[t][2];
+                var ta = new Ctor(inputs.length);
+                for (var i = 0; i < inputs.length; i++) ta[i] = inputs[i];
+                for (var i = 0; i < expected.length; i++) {
+                    if (!Object.is(ta[i], expected[i])) allTypesOk = false;
+                }
+                var dst = new Ctor(inputs.length);
+                copyLoop(ta, dst, inputs.length);
+                for (var i = 0; i < expected.length; i++) {
+                    if (!Object.is(dst[i], expected[i])) allTypesOk = false;
+                }
+                if (ta[inputs.length] !== undefined || ta[-1] !== undefined) allTypesOk = false;
+                ta[inputs.length] = 42;
+                ta[-1] = 42;
+                (function () { "use strict"; ta[inputs.length] = 99; ta[-1] = 99; })();
+                if (ta[inputs.length] !== undefined || ta[-1] !== undefined) allTypesOk = false;
+            }
+
+            // 2. Detached buffer & length-tracking resizable ArrayBuffer views
+            var dab = new ArrayBuffer(16);
+            var df32 = new Float32Array(dab);
+            df32[0] = 1.5;
+            dab.transfer();
+            var detachedOk = df32[0] === undefined;
+            df32[0] = 9.0;
+            detachedOk = detachedOk && df32[0] === undefined;
+
+            var rab = new ArrayBuffer(16, { maxByteLength: 64 });
+            var rview = new Float32Array(rab);
+            for (var i = 0; i < 4; i++) rview[i] = i + 1;
+            rab.resize(32);
+            for (var i = 0; i < 8; i++) rview[i] = i * 2 + 1;
+            var rabGrown = rview.length === 8 && rview[7] === 15;
+            rab.resize(8);
+            rview[2] = 99;
+            var rabOk = rabGrown && rview.length === 2 && rview[1] === 3 && rview[2] === undefined;
+
+            // 3. Immutable ArrayBuffer: reads succeed, strict writes throw TypeError
+            var immOk = true;
+            if (typeof ArrayBuffer.prototype.transferToImmutable === "function") {
+                var iab = new ArrayBuffer(16);
+                new Float32Array(iab).set([3.5, 4.5, 5.5, 6.5]);
+                var if32 = new Float32Array(iab.transferToImmutable());
+                var immSum = 0;
+                for (var i = 0; i < 4; i++) immSum += if32[i];
+                var threw = false;
+                try {
+                    (function () {
+                        "use strict";
+                        for (var i = 0; i < 4; i++) if32[i] = 99;
+                    })();
+                } catch (e) { threw = e instanceof TypeError; }
+                immOk = immSum === 20 && threw && if32[0] === 3.5 && if32[3] === 6.5;
+            }
+
+            // 4. Aliasing views, high-bit Uint32 unpack, Dot4 + StoreTa4 + AddShlImm + OOB bailout
+            var sharedAb = new ArrayBuffer(40);
+            var viewA = new Float32Array(sharedAb, 0, 8);
+            var viewB = new Float32Array(sharedAb, 4, 8);
+            for (var i = 0; i < 8; i++) viewA[i] = i + 1;
+            for (var i = 0; i < 7; i++) viewB[i] = viewA[i] * 2;
+            var aliasOk = viewA[1] === 2 && viewA[2] === 4 && viewA[7] === 128;
+
+            var u32 = new Uint32Array([0x80000001, 0xffffffff, 0xfedcba98, 0x12345678]);
+            var rA = new Float32Array(16), outU32 = new Uint32Array(4);
+            var c0 = 0.5, c1 = 0.25, c2 = 0.125, c3 = 0.125;
+            var pr = 1.0, pg = 2.0, pb = 3.0, pa = 4.0;
+            var or1 = 0.5, og1 = 0.5, ob1 = 0.5, oa1 = 0.5;
+            var or2 = 0.25, og2 = 0.25, ob2 = 0.25, oa2 = 0.25;
+            var li = 0;
+            for (var i = 0; i < 4; i++) {
+                var px = u32[i];
+                var sr = px & 0xff, sg = (px >> 8) & 0xff, sb = (px >> 16) & 0xff, sa = (px >> 24) & 0xff;
+                var nr = sr * c0 + pr * c1 + or1 * c2 + or2 * c3;
+                var ng = sg * c0 + pg * c1 + og1 * c2 + og2 * c3;
+                var nb = sb * c0 + pb * c1 + ob1 * c2 + ob2 * c3;
+                var na = sa * c0 + pa * c1 + oa1 * c2 + oa2 * c3;
+                or2 = or1; og2 = og1; ob2 = ob1; oa2 = oa1;
+                or1 = nr; og1 = ng; ob1 = nb; oa1 = na;
+                pr = sr; pg = sg; pb = sb; pa = sa;
+                rA[li] = or1; rA[li + 1] = og1; rA[li + 2] = ob1; rA[li + 3] = oa1;
+                outU32[i] = ((rA[li] + 0) << 0) + ((rA[li + 1] + 0) << 8) + ((rA[li + 2] + 0) << 16) + ((rA[li + 3] + 0) << 24);
+                li += 4;
+            }
+            var kernelOk = li === 16 && rA[3] === 65.09375 && outU32[0] !== 0;
+
+            // OOB bailout in branchless NumericLoop returns NaN (undefined + number)
+            function sumTA(a, n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) s = s + a[i];
+                return s;
+            }
+            var small = new Float32Array([10, 20, 30]);
+            var bailOk = sumTA(small, 3) === 60 && Number.isNaN(sumTA(small, 4)) && sumTA([1, 2, 3], 3) === 6;
+
+            // Mixed i32/f64 AddMul / SubMul
+            function mAdd(acc, a, b) { return acc + a * b; }
+            function mSub(acc, a, b) { return acc - a * b; }
+            var mixOk = mAdd(1.5, 3, 2.5) === 9.0
+                && mAdd(1, 3, 2.5) === 8.5
+                && mSub(10.5, 3, 2.5) === 3.0
+                && Object.is(mAdd(-0.0, 0, -1), -0.0);
+        "#}),
+        TestAction::assert_eq("allTypesOk", true),
+        TestAction::assert_eq("detachedOk", true),
+        TestAction::assert_eq("rabOk", true),
+        TestAction::assert_eq("immOk", true),
+        TestAction::assert_eq("aliasOk", true),
+        TestAction::assert_eq("kernelOk", true),
+        TestAction::assert_eq("bailOk", true),
+        TestAction::assert_eq("mixOk", true),
+    ]);
+}

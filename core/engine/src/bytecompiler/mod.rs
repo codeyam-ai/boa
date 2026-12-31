@@ -4598,6 +4598,16 @@ impl<'ctx> ByteCompiler<'ctx> {
             );
         }
 
+        let numeric_loops = if self.has_loop {
+            crate::vm::numeric_loop::try_compile_numeric_loops(
+                &bytecode,
+                register_count,
+                &self.handlers,
+            )
+        } else {
+            None
+        };
+
         CodeBlock {
             length: self.length,
             register_count,
@@ -4605,6 +4615,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             simple_param_regs,
             leaf_fast_path,
             int_expr,
+            numeric_loops,
             graph_walk: self.graph_walk,
             leaf_ctor,
             this_mode: self.this_mode,

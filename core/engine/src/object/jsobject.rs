@@ -121,6 +121,22 @@ impl<T: NativeObject> JsObject<T> {
     }
 }
 
+impl JsObject {
+    /// Non-reentrant fast immutable downcast to [`Object<U>`] without `GcRefCell` borrow-flag
+    /// updates.
+    ///
+    /// # Safety
+    /// Caller must guarantee that `self` actually wraps `Object<U>` (e.g. via `is_typed_array()`
+    /// or `is::<U>()`) and that no concurrent mutable borrow of `self` is active.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn downcast_ref_fast<U: NativeObject>(&self) -> &Object<U> {
+        let ptr: *const Object<ErasedObjectData> = unsafe { self.as_ref_fast() };
+        // SAFETY: `Object<T>` is `#[repr(C)]` and caller verified dynamic type `U`.
+        unsafe { &*ptr.cast::<Object<U>>() }
+    }
+}
+
 /// An `Object` that has an additional `vtable` with its internal methods.
 // We have to skip implementing `Debug` for this because not using the
 // implementation of `Debug` for `JsObject` could easily cause stack overflows,
@@ -844,18 +860,13 @@ impl JsObject {
     pub fn to_property_descriptor(&self, context: &mut Context) -> JsResult<PropertyDescriptor> {
         // Fast path: ordinary descriptor object whose prototype is `null` or `%Object.prototype%`
         // (with no descriptor keys defined on `%Object.prototype%`) and no accessor own fields.
-        if fn_addr_eq(
-            self.vtable().__get__,
-            ORDINARY_INTERNAL_METHODS.__get__,
-        ) && fn_addr_eq(
-            self.vtable().__has_property__,
-            ORDINARY_INTERNAL_METHODS.__has_property__,
-        ) {
-            let obj_proto = context
-                .intrinsics()
-                .constructors()
-                .object()
-                .prototype_ref();
+        if fn_addr_eq(self.vtable().__get__, ORDINARY_INTERNAL_METHODS.__get__)
+            && fn_addr_eq(
+                self.vtable().__has_property__,
+                ORDINARY_INTERNAL_METHODS.__has_property__,
+            )
+        {
+            let obj_proto = context.intrinsics().constructors().object().prototype_ref();
             let proto_clean = {
                 let b = self.borrow();
                 b.shape().with_prototype(|p| match p {
@@ -871,10 +882,18 @@ impl JsObject {
                             let pb = p.borrow();
                             pb.mark_as_prototype();
                             let ps = pb.shape();
-                            let ok = ps.lookup(&PropertyKey::String(js_string!("enumerable"))).is_none()
-                                && ps.lookup(&PropertyKey::String(js_string!("configurable"))).is_none()
-                                && ps.lookup(&PropertyKey::String(js_string!("value"))).is_none()
-                                && ps.lookup(&PropertyKey::String(js_string!("writable"))).is_none()
+                            let ok = ps
+                                .lookup(&PropertyKey::String(js_string!("enumerable")))
+                                .is_none()
+                                && ps
+                                    .lookup(&PropertyKey::String(js_string!("configurable")))
+                                    .is_none()
+                                && ps
+                                    .lookup(&PropertyKey::String(js_string!("value")))
+                                    .is_none()
+                                && ps
+                                    .lookup(&PropertyKey::String(js_string!("writable")))
+                                    .is_none()
                                 && ps.lookup(&PropertyKey::String(js_string!("get"))).is_none()
                                 && ps.lookup(&PropertyKey::String(js_string!("set"))).is_none();
                             context.vm.obj_proto_no_desc_epoch.set(epoch);
@@ -953,8 +972,7 @@ impl JsObject {
                             .with_message("Property descriptor setter must be callable")
                             .into());
                     }
-                    if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some())
-                    {
+                    if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
                         return Err(JsNativeError::typ()
                             .with_message(
                                 "Invalid property descriptor.\

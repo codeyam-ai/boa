@@ -348,6 +348,10 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) int_expr: Option<Box<super::int_expr::IntExprProgram>>,
 
+    /// Optional precompiled unboxed numeric / `TypedArray` counted inner loops.
+    #[unsafe_ignore_trace]
+    pub(crate) numeric_loops: Option<Box<[super::numeric_loop::NumericLoop]>>,
+
     /// Optional precompiled generic recursive `for..in` graph walker or ID-minter plan.
     #[unsafe_ignore_trace]
     pub(crate) graph_walk: Option<Box<super::graph_walk::GraphWalkMeta>>,
@@ -441,6 +445,7 @@ impl CodeBlock {
             simple_param_regs: [0; 8],
             leaf_fast_path: LeafFastPath::None,
             int_expr: None,
+            numeric_loops: None,
             graph_walk: None,
             leaf_ctor: LeafCtorFastPath::default(),
             this_mode: ThisMode::Global,
