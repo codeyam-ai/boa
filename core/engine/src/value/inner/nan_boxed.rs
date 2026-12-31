@@ -112,7 +112,7 @@ use crate::{
     JsBigInt, JsObject, JsSymbol, JsVariant, bigint::RawBigInt, object::ErasedVTableObject,
     symbol::RawJsSymbol, value::Type,
 };
-use boa_gc::{Finalize, GcBox, Trace, custom_trace};
+use boa_gc::{Finalize, GcBox, Trace};
 use boa_string::JsString;
 use core::fmt;
 use static_assertions::const_assert;
@@ -402,11 +402,8 @@ impl Finalize for NanBoxedValue {
         false
     }
 
-    fn finalize(&self) {
-        if let Some(o) = self.as_object() {
-            o.finalize();
-        }
-    }
+    #[inline(always)]
+    fn finalize(&self) {}
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -437,11 +434,29 @@ unsafe impl Trace for NanBoxedValue {
         true
     }
 
-    custom_trace! {this, mark, {
-        if let Some(o) = this.as_object() {
-            mark(&o);
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        if let Some(o) = self.as_object_borrowed() {
+            unsafe { (*o).trace(tracer) };
         }
-    }}
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace_non_roots(&self) {
+        if let Some(o) = self.as_object_borrowed() {
+            unsafe { (*o).trace_non_roots() };
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn run_finalizer(&self) {
+        if let Some(o) = self.as_object_borrowed() {
+            (*o).run_finalizer();
+        }
+    }
 }
 
 impl NanBoxedValue {
