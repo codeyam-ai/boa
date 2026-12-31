@@ -63,9 +63,71 @@ enum Inner {
 }
 
 /// Represents the shape of an object.
-#[derive(Debug, Trace, Finalize, Clone)]
+#[derive(Debug, Finalize, Clone)]
 pub struct Shape {
-    inner: Inner,
+    inner: std::mem::ManuallyDrop<Inner>,
+}
+
+impl Drop for Shape {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn drop(&mut self) {
+        // Both `SharedShape` and `UniqueShape` hold only a `Gc<...>` handle; during GC sweep
+        // dropping them is a no-op, so skip invoking `Gc::drop` / `finalizer_safe_slow`.
+        if !boa_gc::is_sweeping_thread() {
+            // SAFETY: `self.inner` is initialized and never used after `Drop`.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.inner);
+            }
+        }
+    }
+}
+
+// SAFETY: Delegates directly to the contained `Inner` shape (`SharedShape` or `UniqueShape`).
+unsafe impl Trace for Shape {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        unsafe { (*self.inner).trace(tracer) };
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace_non_roots(&self) {
+        unsafe { (*self.inner).trace_non_roots() };
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn run_finalizer(&self) {
+        (*self.inner).run_finalizer();
+    }
 }
 
 impl Default for Shape {
@@ -85,22 +147,22 @@ impl Shape {
     /// Returns `true` if it's a shared shape, `false` otherwise.
     #[inline]
     #[must_use]
-    pub const fn is_shared(&self) -> bool {
-        matches!(self.inner, Inner::Shared(_))
+    pub fn is_shared(&self) -> bool {
+        matches!(&*self.inner, Inner::Shared(_))
     }
 
     /// Returns `true` if it's a unique shape, `false` otherwise.
     #[inline]
     #[must_use]
-    pub const fn is_unique(&self) -> bool {
-        matches!(self.inner, Inner::Unique(_))
+    pub fn is_unique(&self) -> bool {
+        matches!(&*self.inner, Inner::Unique(_))
     }
 
     /// Returns `false` if this shape is guaranteed to have zero `PropertyKey::Symbol` own keys.
     #[inline]
     #[must_use]
     pub fn may_have_symbol_keys(&self) -> bool {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => shape
                 .flags()
                 .contains(shared_shape::ShapeFlags::HAS_SYMBOL_KEY),
@@ -108,8 +170,8 @@ impl Shape {
         }
     }
 
-    pub(crate) const fn as_unique(&self) -> Option<&UniqueShape> {
-        if let Inner::Unique(shape) = &self.inner {
+    pub(crate) fn as_unique(&self) -> Option<&UniqueShape> {
+        if let Inner::Unique(shape) = &*self.inner {
             return Some(shape);
         }
         None
@@ -119,7 +181,7 @@ impl Shape {
     ///
     /// NOTE: This assumes that there is no property with the given key!
     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => {
                 let shape = shape.insert_property_transition(key);
                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
@@ -139,7 +201,7 @@ impl Shape {
         &self,
         key: TransitionKey,
     ) -> ChangeTransition<Self> {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => {
                 let change_transition = shape.change_attributes_transition(key);
                 let shape =
@@ -161,7 +223,7 @@ impl Shape {
     ///
     /// NOTE: This assumes that there already is a property with the given key!
     pub(crate) fn remove_property_transition(&self, key: &PropertyKey) -> Self {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => {
                 let shape = shape.remove_property_transition(key);
                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
@@ -175,7 +237,7 @@ impl Shape {
 
     /// Create a prototype transitions returning the new transitioned [`Shape`].
     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => {
                 let shape = shape.change_prototype_transition(prototype);
                 if shape.transition_count() >= Self::TRANSITION_COUNT_MAX {
@@ -190,7 +252,7 @@ impl Shape {
     /// Get the [`JsPrototype`] of the [`Shape`].
     #[must_use]
     pub fn prototype(&self) -> JsPrototype {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => shape.prototype(),
             Inner::Unique(shape) => shape.prototype(),
         }
@@ -200,7 +262,7 @@ impl Shape {
     /// a `JsObject` `Gc::clone`/`Gc::drop` on the common `SharedShape` path.
     #[inline]
     pub(crate) fn with_prototype<R>(&self, f: impl FnOnce(Option<&crate::JsObject>) -> R) -> R {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => f(shape.prototype_ref()),
             Inner::Unique(shape) => f(shape.prototype().as_ref()),
         }
@@ -209,7 +271,7 @@ impl Shape {
     /// Lookup a property in the shape
     #[inline]
     pub(crate) fn lookup(&self, key: &PropertyKey) -> Option<Slot> {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => shape.lookup(key),
             Inner::Unique(shape) => shape.lookup(key),
         }
@@ -219,7 +281,7 @@ impl Shape {
     #[inline]
     #[must_use]
     pub fn keys(&self) -> Vec<PropertyKey> {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => shape.keys(),
             Inner::Unique(shape) => shape.keys(),
         }
@@ -229,7 +291,7 @@ impl Shape {
     /// Stops early if `f` returns `false`.
     #[inline]
     pub(crate) fn for_each_property(&self, f: impl FnMut(&PropertyKey, Slot) -> bool) {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => shape.for_each_property(f),
             Inner::Unique(shape) => shape.for_each_property(f),
         }
@@ -239,7 +301,7 @@ impl Shape {
     #[inline]
     #[must_use]
     pub fn to_addr_usize(&self) -> usize {
-        match &self.inner {
+        match &*self.inner {
             Inner::Shared(shape) => shape.to_addr_usize(),
             Inner::Unique(shape) => shape.to_addr_usize(),
         }
@@ -249,7 +311,7 @@ impl Shape {
 impl From<UniqueShape> for Shape {
     fn from(shape: UniqueShape) -> Self {
         Self {
-            inner: Inner::Unique(shape),
+            inner: std::mem::ManuallyDrop::new(Inner::Unique(shape)),
         }
     }
 }
@@ -257,7 +319,7 @@ impl From<UniqueShape> for Shape {
 impl From<SharedShape> for Shape {
     fn from(shape: SharedShape) -> Self {
         Self {
-            inner: Inner::Shared(shape),
+            inner: std::mem::ManuallyDrop::new(Inner::Shared(shape)),
         }
     }
 }
@@ -304,7 +366,7 @@ impl WeakShape {
 
 impl From<&Shape> for WeakShape {
     fn from(value: &Shape) -> Self {
-        match &value.inner {
+        match &*value.inner {
             Inner::Shared(shape) => WeakShape::Shared(shape.into()),
             Inner::Unique(shape) => WeakShape::Unique(shape.into()),
         }

@@ -628,9 +628,7 @@ impl IndexedProperties {
             Self::DenseF64(vec) => (0..vec.len() as u32).contains(&key),
             Self::DenseElement(vec) => (0..vec.len() as u32).contains(&key),
             Self::HoleyDenseI32(h) => h.elements.get(key as usize).is_some_and(Option::is_some),
-            Self::HoleyDenseElement(h) => {
-                h.elements.get(key as usize).is_some_and(Option::is_some)
-            }
+            Self::HoleyDenseElement(h) => h.elements.get(key as usize).is_some_and(Option::is_some),
             Self::SparseElement(map) => map.contains_key(&key),
             Self::SparseProperty(map) => map.contains_key(&key),
         }
@@ -806,13 +804,88 @@ impl<'a> IntoIterator for &'a IndexedProperties {
 /// A [`PropertyMap`] contains all the properties of an object.
 ///
 /// The property values are stored in different data structures based on keys.
-#[derive(Default, Debug, Trace, Finalize)]
+#[derive(Default, Debug, Finalize)]
 pub struct PropertyMap {
     /// Properties stored with integers as keys.
     pub(crate) indexed_properties: IndexedProperties,
 
     pub(crate) shape: Shape,
     pub(crate) storage: ObjectStorage,
+}
+
+// SAFETY: Traces `indexed_properties` (skipping GC-free numeric dense variants), `shape`, and `storage`.
+unsafe impl Trace for PropertyMap {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
+    #[inline(always)]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        unsafe {
+            if !matches!(
+                self.indexed_properties,
+                IndexedProperties::DenseI32(_)
+                    | IndexedProperties::DenseF64(_)
+                    | IndexedProperties::HoleyDenseI32(_)
+            ) {
+                self.indexed_properties.trace(tracer);
+            }
+            self.shape.trace(tracer);
+            self.storage.trace(tracer);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn trace_non_roots(&self) {
+        unsafe {
+            if !matches!(
+                self.indexed_properties,
+                IndexedProperties::DenseI32(_)
+                    | IndexedProperties::DenseF64(_)
+                    | IndexedProperties::HoleyDenseI32(_)
+            ) {
+                self.indexed_properties.trace_non_roots();
+            }
+            self.shape.trace_non_roots();
+            self.storage.trace_non_roots();
+        }
+    }
+
+    #[inline(always)]
+    fn run_finalizer(&self) {
+        if !matches!(
+            self.indexed_properties,
+            IndexedProperties::DenseI32(_)
+                | IndexedProperties::DenseF64(_)
+                | IndexedProperties::HoleyDenseI32(_)
+        ) {
+            self.indexed_properties.run_finalizer();
+        }
+        self.shape.run_finalizer();
+        self.storage.run_finalizer();
+    }
 }
 
 impl PropertyMap {
@@ -1149,9 +1222,11 @@ impl PropertyMap {
             {
                 let mut elements = vec![None; key as usize + 1];
                 elements[key as usize] = Some(value.clone());
-                self.indexed_properties = IndexedProperties::HoleyDenseElement(Box::new(
-                    HoleyDenseElementData { elements, count: 1 },
-                ));
+                self.indexed_properties =
+                    IndexedProperties::HoleyDenseElement(Box::new(HoleyDenseElementData {
+                        elements,
+                        count: 1,
+                    }));
                 true
             }
             IndexedProperties::DenseI32(vec) if vec.is_empty() && key > 0 => {
@@ -1367,10 +1442,7 @@ impl PropertyMap {
 
     /// Visits every own enumerable indexed data property in ascending `u32` order.
     /// Returns `false` if any own enumerable indexed property is an accessor or if `f` returns `false`.
-    pub fn for_each_enumerable_index_data(
-        &self,
-        mut f: impl FnMut(u32, &JsValue) -> bool,
-    ) -> bool {
+    pub fn for_each_enumerable_index_data(&self, mut f: impl FnMut(u32, &JsValue) -> bool) -> bool {
         match &self.indexed_properties {
             IndexedProperties::DenseI32(vec) => {
                 for (i, &n) in vec.iter().enumerate() {

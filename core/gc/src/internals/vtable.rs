@@ -47,9 +47,10 @@ pub(crate) const fn vtable_of<T: Trace + 'static>() -> &'static VTable {
         // allocated in a nursery chunk (not via `Box::new`).
         unsafe fn drop_in_place_fn(this: GcErasedPointer) {
             let this = this.cast::<GcBox<Self>>();
-            // SAFETY: The caller ensures the erased pointer is valid and has not been dropped.
+            // SAFETY: The caller ensures the erased pointer is valid and has not been dropped;
+            // `GcBox`'s header and vtable are trivially droppable, so only `value` needs dropping.
             unsafe {
-                std::ptr::drop_in_place(this.as_ptr());
+                (*GcBox::value_mut_ptr(this.as_ptr())).sweep_drop_in_place();
             }
         }
     }

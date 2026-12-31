@@ -589,6 +589,24 @@ impl JsValue {
         }
     }
 
+    /// Drops this value in-place during a GC sweep (`!boa_gc::finalizer_safe()`),
+    /// skipping `JsObject` handles without invoking `finalizer_safe_slow`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `!boa_gc::finalizer_safe()` and that `self` will not be used or
+    /// dropped again afterwards.
+    #[inline(always)]
+    pub(crate) unsafe fn drop_during_gc_sweep(&mut self) {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        unsafe {
+            self.0.drop_during_gc_sweep();
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        unsafe {
+            std::ptr::drop_in_place(self);
+        }
+    }
+
     /// Returns true if the value is a promise object.
     ///
     /// # Examples

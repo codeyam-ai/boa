@@ -259,6 +259,35 @@ pub(crate) enum LeafFastPath {
         arg_idx: u8,
         bind_idx: u16,
     },
+    /// Body is `return typeof arg0 === "<type>";`
+    /// (`ty`: 0=number, 1=string, 2=boolean, 3=undefined, 4=object, 5=function, 6=symbol, 7=bigint).
+    ReturnTypeOfArgEq {
+        ty: u8,
+    },
+    /// Entry is `return (arg0 === arg1) || ...;`:
+    /// if `arg0 === arg1`, returns `true` without pushing a frame; otherwise falls back.
+    ReturnTrueIfArgsStrictEq,
+    /// Body is `while (list !== null) { if (list.<head>.<key> === key) return list.<head>; list = list.<next>; } return false|null|undefined;`
+    /// (`not_found`: 0=false, 1=null, 2=undefined).
+    AssocListLookup {
+        key_arg: u8,
+        list_arg: u8,
+        head_ic: u16,
+        key_ic: u16,
+        next_ic: u16,
+        not_found: u8,
+    },
+    /// Guard-entry fast path for 2-arg structural pair/tree functions whose entry checks:
+    /// if `arg[first_arg] instanceof GlobalCtor`:
+    ///   if `!(arg[second_arg] instanceof GlobalCtor)` -> return `false`
+    ///   if `arg0.<prop> !== arg1.<prop>` -> return `false`
+    /// Falls back to the normal frame when `arg[first_arg]` is not an instance or heads match.
+    GuardPairHeadEq {
+        first_arg: u8,
+        ctor_ic: u16,
+        prop_ic0: u16,
+        prop_ic1: u16,
+    },
 }
 
 // SAFETY: Nothing in CodeBlockFlags needs tracing, so this is safe.

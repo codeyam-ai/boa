@@ -52,12 +52,12 @@ const SLAB_DATA_OFFSET: usize = 32;
 const SLAB_MAX_OBJ_SIZE: usize = 512;
 const SLAB_MAX_OBJ_ALIGN: usize = 16;
 const NUM_SIZE_CLASSES: usize = 20;
-const MIN_NURSERY_THRESHOLD: usize = 2 * 1_048_576;
-const MAX_NURSERY_THRESHOLD: usize = 8 * 1_048_576;
-const MIN_MAJOR_THRESHOLD: usize = 16 * 1_048_576;
+const MIN_NURSERY_THRESHOLD: usize = 8 * 1_048_576;
+const MAX_NURSERY_THRESHOLD: usize = 32 * 1_048_576;
+const MIN_MAJOR_THRESHOLD: usize = 48 * 1_048_576;
 const MIN_FREE_CHUNKS: usize = 16;
-const MAX_FREE_CHUNKS: usize = 64;
-const FAST_NURSERY_BUF_CAP: usize = 2048;
+const MAX_FREE_CHUNKS: usize = 1024;
+const FAST_NURSERY_BUF_CAP: usize = 4096;
 
 /// Maps `(size, align)` to `(class_idx, slot_size)` for slab-eligible allocations.
 /// Every returned `slot_size` is a multiple of 16 bytes (`>= 16`), guaranteeing
@@ -186,6 +186,11 @@ impl SlabArena {
     /// Allocates `value` in its size-class slab if it fits size/align limits.
     /// Returns `Ok((ptr, chunk, class_idx, slot_size))` on success, or `Err(value)`
     /// when the object must fall back to the global heap (`Box::new`).
+    ///
+    /// Order: active chunk bump/free -> clean recycled chunk from `self.free`
+    /// (keeps short-lived nursery allocations sequential and unmixed with tenured
+    /// chunks) -> partially-live chunks in `partial` (prevents unbounded tenured
+    /// chunk growth under sparse survivors) -> fresh OS chunk allocation.
     #[inline]
     fn alloc_box<T: Trace>(
         &mut self,
@@ -197,7 +202,76 @@ impl SlabArena {
             return Err(value);
         };
 
-        // 1. Prefer reusing dead slots from partially-live chunks before growing new ones.
+        // 1. Try the active chunk (prefer sequential bump pointer over free list).
+        if let Some(chunk) = self.classes[class_idx].active {
+            // SAFETY: `chunk` is a valid initialized `ChunkHeader`.
+            let header = unsafe { chunk.as_ref() };
+            let offset = header.offset.get();
+            if offset + slot_size <= SLAB_CHUNK_SIZE {
+                // SAFETY: `offset + slot_size <= SLAB_CHUNK_SIZE` and 16-byte aligned.
+                unsafe {
+                    let slot_ptr = chunk.as_ptr().cast::<u8>().add(offset).cast::<GcBox<T>>();
+                    ptr::write(slot_ptr, value);
+                    (*slot_ptr).set_arena();
+                    header.offset.set(offset + slot_size);
+                    header.live_objects.set(header.live_objects.get() + 1);
+                    return Ok((
+                        NonNull::new_unchecked(slot_ptr),
+                        chunk,
+                        class_idx,
+                        slot_size,
+                    ));
+                }
+            }
+            let free = header.free_head.get();
+            if !free.is_null() {
+                // SAFETY: `free` points to a dead slot in `chunk`.
+                unsafe {
+                    let next = ptr::read(free.cast::<*mut u8>());
+                    header.free_head.set(next);
+                    let slot_ptr = free.cast::<GcBox<T>>();
+                    ptr::write(slot_ptr, value);
+                    (*slot_ptr).set_arena();
+                    header.live_objects.set(header.live_objects.get() + 1);
+                    return Ok((
+                        NonNull::new_unchecked(slot_ptr),
+                        chunk,
+                        class_idx,
+                        slot_size,
+                    ));
+                }
+            }
+            self.classes[class_idx].chunks.push(chunk);
+            self.classes[class_idx].active = None;
+        }
+
+        // 2. If a clean recycled chunk is cached in `self.free`, bump-allocate from it so
+        // young objects stay contiguous and recycle whole chunks without free-list chasing.
+        if !self.free.is_empty() {
+            let chunk = self.acquire_chunk(class_idx);
+            self.classes[class_idx].active = Some(chunk);
+            // SAFETY: `SLAB_DATA_OFFSET + slot_size <= SLAB_CHUNK_SIZE` and 16-byte aligned.
+            unsafe {
+                let slot_ptr = chunk
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(SLAB_DATA_OFFSET)
+                    .cast::<GcBox<T>>();
+                ptr::write(slot_ptr, value);
+                (*slot_ptr).set_arena();
+                let header = chunk.as_ref();
+                header.offset.set(SLAB_DATA_OFFSET + slot_size);
+                header.live_objects.set(1);
+                return Ok((
+                    NonNull::new_unchecked(slot_ptr),
+                    chunk,
+                    class_idx,
+                    slot_size,
+                ));
+            }
+        }
+
+        // 3. Before growing new OS chunks, reuse dead slots from partially-live chunks.
         while let Some(&chunk) = self.classes[class_idx].partial.last() {
             // SAFETY: every entry in `partial` is a live chunk owned by `chunks`.
             let header = unsafe { chunk.as_ref() };
@@ -228,53 +302,21 @@ impl SlabArena {
             self.classes[class_idx].partial.pop();
         }
 
-        // 2. Use the active chunk's free list or bump pointer.
-        let mut chunk = if let Some(c) = self.classes[class_idx].active {
-            c
-        } else {
-            let c = self.acquire_chunk(class_idx);
-            self.classes[class_idx].active = Some(c);
-            c
-        };
-
-        // SAFETY: `chunk` is a valid initialized `ChunkHeader`.
-        let header = unsafe { chunk.as_ref() };
-        let free = header.free_head.get();
-        if !free.is_null() {
-            // SAFETY: `free` points to a dead slot in `chunk`.
-            unsafe {
-                let next = ptr::read(free.cast::<*mut u8>());
-                header.free_head.set(next);
-                let slot_ptr = free.cast::<GcBox<T>>();
-                ptr::write(slot_ptr, value);
-                (*slot_ptr).set_arena();
-                header.live_objects.set(header.live_objects.get() + 1);
-                return Ok((
-                    NonNull::new_unchecked(slot_ptr),
-                    chunk,
-                    class_idx,
-                    slot_size,
-                ));
-            }
-        }
-
-        let mut offset = header.offset.get();
-        if offset + slot_size > SLAB_CHUNK_SIZE {
-            self.classes[class_idx].chunks.push(chunk);
-            chunk = self.acquire_chunk(class_idx);
-            self.classes[class_idx].active = Some(chunk);
-            offset = SLAB_DATA_OFFSET;
-        }
-
-        // SAFETY: `offset + slot_size <= SLAB_CHUNK_SIZE` and both `SLAB_DATA_OFFSET` and
-        // `slot_size` are multiples of 16 inside a 16 KiB-aligned chunk.
+        // 4. Allocate a fresh chunk from the OS and make it active.
+        let chunk = self.acquire_chunk(class_idx);
+        self.classes[class_idx].active = Some(chunk);
+        // SAFETY: `SLAB_DATA_OFFSET + slot_size <= SLAB_CHUNK_SIZE` and 16-byte aligned.
         unsafe {
-            let slot_ptr = chunk.as_ptr().cast::<u8>().add(offset).cast::<GcBox<T>>();
+            let slot_ptr = chunk
+                .as_ptr()
+                .cast::<u8>()
+                .add(SLAB_DATA_OFFSET)
+                .cast::<GcBox<T>>();
             ptr::write(slot_ptr, value);
             (*slot_ptr).set_arena();
             let header = chunk.as_ref();
-            header.offset.set(offset + slot_size);
-            header.live_objects.set(header.live_objects.get() + 1);
+            header.offset.set(SLAB_DATA_OFFSET + slot_size);
+            header.live_objects.set(1);
             Ok((
                 NonNull::new_unchecked(slot_ptr),
                 chunk,
@@ -489,21 +531,21 @@ impl FastNursery {
             return None;
         }
 
-        let free = self.free_head.get();
-        let slot = if !free.is_null() {
-            // SAFETY: `free` is a valid dead slot in `chunk_base` holding the next pointer at offset 0.
-            let next = unsafe { ptr::read(free.cast::<*mut u8>()) };
-            self.free_head.set(next);
-            free
+        let offset = self.offset.get();
+        let next = offset + slot_size;
+        let slot = if next <= SLAB_CHUNK_SIZE {
+            self.offset.set(next);
+            // SAFETY: `chunk_base` is a valid 32 KiB-aligned chunk pointer and `next <= SLAB_CHUNK_SIZE`.
+            unsafe { self.chunk_base.get().add(offset) }
         } else {
-            let offset = self.offset.get();
-            let next = offset + slot_size;
-            if next > SLAB_CHUNK_SIZE {
+            let free = self.free_head.get();
+            if free.is_null() {
                 return None;
             }
-            self.offset.set(next);
-            // SAFETY: `chunk_base` is a valid 16 KiB-aligned chunk pointer and `next <= SLAB_CHUNK_SIZE`.
-            unsafe { self.chunk_base.get().add(offset) }
+            // SAFETY: `free` is a valid dead slot in `chunk_base` holding the next pointer at offset 0.
+            let next_free = unsafe { ptr::read(free.cast::<*mut u8>()) };
+            self.free_head.set(next_free);
+            free
         };
 
         // SAFETY: `idx < buf_cap` and `buf_ptr` points to `buf_cap` allocated slots.
@@ -685,9 +727,15 @@ thread_local!(static BOA_GC: GcThreadState = const { GcThreadState {
         young_weaks: Vec::new(),
         weaks: Vec::new(),
         weak_maps: Vec::new(),
+        tracer_buf: Vec::new(),
         arena: SlabArena::new(),
     }),
 } });
+
+/// Process-wide count of threads executing a minor-GC `trace_non_roots` pass.
+/// When zero (e.g. during major GC), `is_minor_tracing()` returns `false` without
+/// touching thread-local storage.
+static MINOR_TRACING_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Process-wide monotonically increasing epoch that advances whenever at least
 /// one GC allocation is swept and freed (or when an in-place shape mutation
@@ -697,8 +745,14 @@ static COLLECTION_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Returns `true` while the collector is executing the `trace_non_roots` phase
 /// of a minor (nursery-only) collection.
-#[inline]
+#[inline(always)]
+#[allow(clippy::inline_always)]
 pub(crate) fn is_minor_tracing() -> bool {
+    MINOR_TRACING_THREADS.load(Ordering::Relaxed) != 0 && is_minor_tracing_slow()
+}
+
+#[inline]
+fn is_minor_tracing_slow() -> bool {
     MINOR_TRACING.with(Cell::get)
 }
 
@@ -724,12 +778,14 @@ struct MinorTraceGuard;
 impl MinorTraceGuard {
     fn new() -> Self {
         MINOR_TRACING.with(|flag| flag.set(true));
+        MINOR_TRACING_THREADS.fetch_add(1, Ordering::Relaxed);
         Self
     }
 }
 
 impl Drop for MinorTraceGuard {
     fn drop(&mut self) {
+        MINOR_TRACING_THREADS.fetch_sub(1, Ordering::Relaxed);
         MINOR_TRACING.with(|flag| flag.set(false));
     }
 }
@@ -799,6 +855,7 @@ struct BoaGc {
     young_weaks: Vec<EphemeronPointer>,
     weaks: Vec<EphemeronPointer>,
     weak_maps: Vec<ErasedWeakMapBoxPointer>,
+    tracer_buf: Vec<GcErasedPointer>,
     arena: SlabArena,
 }
 
@@ -842,6 +899,15 @@ impl Drop for DropGuard {
 #[inline]
 pub fn finalizer_safe() -> bool {
     SWEEPING_THREADS.load(Ordering::Relaxed) == 0 || finalizer_safe_slow()
+}
+
+/// Fast inline check for drop paths (`ObjectStorage`, `Shape`) that run heavily
+/// during GC sweep, avoiding the `#[cold] #[inline(never)]` `finalizer_safe_slow` call.
+#[must_use]
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub fn is_sweeping_thread() -> bool {
+    SWEEPING_THREADS.load(Ordering::Relaxed) != 0 && GC_DROPPING.with(Cell::get)
 }
 
 #[cold]
@@ -908,13 +974,19 @@ impl Allocator {
             st.record_peak(&mut gc);
 
             if let Some((chunk, class_idx, slot_size)) = arm_info {
-                st.fast.arm_from_chunk(
-                    &gc,
-                    st.young_external_bytes.get(),
-                    chunk,
-                    class_idx,
-                    slot_size,
-                );
+                // Only arm FastNursery if the chunk actually has remaining free slots or bump space.
+                let header = unsafe { chunk.as_ref() };
+                if !header.free_head.get().is_null()
+                    || header.offset.get() + slot_size <= SLAB_CHUNK_SIZE
+                {
+                    st.fast.arm_from_chunk(
+                        &gc,
+                        st.young_external_bytes.get(),
+                        chunk,
+                        class_idx,
+                        slot_size,
+                    );
+                }
             }
             ptr
         })
@@ -1010,7 +1082,7 @@ impl Allocator {
         if young_pressure > gc.config.nursery_threshold
             || old_live > gc.config.threshold
             || noted_ext > gc.config.threshold
-            || (total_live > gc.config.threshold && young_pressure >= MIN_NURSERY_THRESHOLD)
+            || (total_live > gc.config.threshold && young_pressure >= gc.config.nursery_threshold)
         {
             Collector::collect_minor(st, gc);
 
@@ -1024,12 +1096,6 @@ impl Allocator {
             st.sync_external_trigger(gc);
         }
     }
-}
-
-struct Unreachables {
-    strong: Vec<GcErasedPointer>,
-    weak: Vec<NonNull<dyn ErasedEphemeronBox>>,
-    has_custom_finalizer: bool,
 }
 
 /// Drops a `GcBox` allocated either in a nursery chunk or via `Box::new`,
@@ -1095,31 +1161,28 @@ impl Collector {
             Self::trace_non_roots_slice(&gc.young_strongs, &gc.young_weaks);
         }
 
-        let mut tracer = Tracer::new_minor();
+        let mut tracer = Tracer::new_with_buf(mem::take(&mut gc.tracer_buf), true);
 
-        let unreachables = Self::mark_heap(
+        let pending_weaks = Self::mark_heap(
             &mut tracer,
             &gc.young_strongs,
             &gc.young_weaks,
             &gc.weak_maps,
         );
-
         assert!(tracer.is_empty(), "The queue should be empty");
 
-        let has_custom_finalizer = unreachables.has_custom_finalizer;
-        if !unreachables.strong.is_empty() || !unreachables.weak.is_empty() {
-            // SAFETY: All passed pointers are valid, since we won't deallocate until sweep.
-            unsafe { Self::finalize(unreachables) };
-
-            if has_custom_finalizer {
-                let _final_unreachables = Self::mark_heap(
-                    &mut tracer,
-                    &gc.young_strongs,
-                    &gc.young_weaks,
-                    &gc.weak_maps,
-                );
-            }
+        // SAFETY: All pointers in `young_strongs` and `pending_weaks` are valid until sweep.
+        let has_custom_finalizer =
+            unsafe { Self::finalize_unmarked(&gc.young_strongs, &pending_weaks) };
+        if has_custom_finalizer {
+            drop(Self::mark_heap(
+                &mut tracer,
+                &gc.young_strongs,
+                &gc.young_weaks,
+                &gc.weak_maps,
+            ));
         }
+        gc.tracer_buf = tracer.into_buf();
 
         let mut swept_bytes = 0usize;
         let (swept_any, weak_swept) = {
@@ -1172,18 +1235,19 @@ impl Collector {
 
         gc.runtime.young_bytes = 0;
 
-        // Adaptive nursery sizing (2 MiB to 16 MiB) based on promotion rate.
+        // Adaptive nursery sizing (8 MiB to 32 MiB) based on promotion rate.
+        // Grow eagerly (>1% survival) so allocation-heavy recursive workloads quickly reach a
+        // wide nursery where medium-lived temporaries die before promotion; do not shrink mid-burst
+        // on low-survival churn (shrinking happens on major GC when live bytes drop, and
+        // `force_collect()` resets back to `MIN_NURSERY_THRESHOLD`).
         if young_bytes_before > 0 {
             let promoted_bytes = young_bytes_before.saturating_sub(swept_bytes);
-            if promoted_bytes.saturating_mul(100) > young_bytes_before.saturating_mul(40) {
+            if promoted_bytes.saturating_mul(100) > young_bytes_before {
                 gc.config.nursery_threshold = gc
                     .config
                     .nursery_threshold
                     .saturating_mul(2)
                     .min(MAX_NURSERY_THRESHOLD);
-            } else if promoted_bytes.saturating_mul(100) < young_bytes_before.saturating_mul(15) {
-                gc.config.nursery_threshold =
-                    (gc.config.nursery_threshold / 2).max(MIN_NURSERY_THRESHOLD);
             }
         }
 
@@ -1225,25 +1289,22 @@ impl Collector {
 
         Self::trace_non_roots_slice(&gc.strongs, &gc.weaks);
 
-        let mut tracer = Tracer::new();
+        let mut tracer = Tracer::new_with_buf(mem::take(&mut gc.tracer_buf), false);
 
-        let unreachables = Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
-
+        let pending_weaks = Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
         assert!(tracer.is_empty(), "The queue should be empty");
 
-        // Only finalize if there are any unreachable nodes.
-        let has_custom_finalizer = unreachables.has_custom_finalizer;
-        if !unreachables.strong.is_empty() || !unreachables.weak.is_empty() {
-            // Finalize all the unreachable nodes.
-            // SAFETY: All passed pointers are valid, since we won't deallocate until `Self::sweep`.
-            unsafe { Self::finalize(unreachables) };
-
-            if has_custom_finalizer {
-                // Reuse the tracer's already allocated capacity.
-                let _final_unreachables =
-                    Self::mark_heap(&mut tracer, &gc.strongs, &gc.weaks, &gc.weak_maps);
-            }
+        // SAFETY: All pointers in `strongs` and `pending_weaks` are valid until `Self::sweep`.
+        let has_custom_finalizer = unsafe { Self::finalize_unmarked(&gc.strongs, &pending_weaks) };
+        if has_custom_finalizer {
+            drop(Self::mark_heap(
+                &mut tracer,
+                &gc.strongs,
+                &gc.weaks,
+                &gc.weak_maps,
+            ));
         }
+        gc.tracer_buf = tracer.into_buf();
 
         // SAFETY: All pointers in `gc.strongs` and `gc.weaks` are valid per GC invariants.
         let swept_any = unsafe {
@@ -1294,6 +1355,10 @@ impl Collector {
         gc.config.threshold = (live_after_major.saturating_mul(100)
             / gc.config.used_space_percentage)
             .max(MIN_MAJOR_THRESHOLD);
+        if live_after_major < MIN_NURSERY_THRESHOLD {
+            gc.config.nursery_threshold =
+                (gc.config.nursery_threshold / 2).max(MIN_NURSERY_THRESHOLD);
+        }
         st.sync_external_trigger(gc);
     }
 
@@ -1317,64 +1382,39 @@ impl Collector {
         }
     }
 
-    /// Walk the heap and mark any nodes deemed reachable
+    /// Walk the heap and mark any nodes deemed reachable, returning unreachable
+    /// ephemerons (if any). Strong nodes are never buffered into a separate dead list;
+    /// [`Self::finalize_unmarked`] scans `strongs` directly after marking finishes.
     fn mark_heap(
         tracer: &mut Tracer,
         strongs: &[GcErasedPointer],
         weaks: &[EphemeronPointer],
         weak_maps: &[ErasedWeakMapBoxPointer],
-    ) -> Unreachables {
-        // Walk the list, tracing and marking the nodes
-        let mut strong_dead = Vec::new();
-        let mut pending_ephemerons = Vec::new();
-
+    ) -> Vec<EphemeronPointer> {
         // === Preliminary mark phase ===
-        //
-        // 0. Get the naive list of possibly dead nodes.
-        for node in strongs {
+        for &node in strongs {
             // SAFETY: node must be valid as this phase cannot drop any node.
             let node_ref = unsafe { node.as_ref() };
             if node_ref.is_rooted() {
-                tracer.enqueue(*node);
+                tracer.enqueue(node);
 
                 // SAFETY: all nodes must be valid as this phase cannot drop any node.
                 unsafe {
                     tracer.trace_until_empty();
                 }
-            } else if !node_ref.is_marked() && node_ref.needs_finalize() {
-                strong_dead.push(*node);
             }
         }
 
-        // 0.1. Early return if there are no ephemerons in the GC
+        // Early return if there are no ephemerons in this generation.
         if weaks.is_empty() {
-            let mut has_custom_finalizer = false;
-            strong_dead.retain_mut(|node| {
-                // SAFETY: node must be valid as this phase cannot drop any node.
-                let node_ref = unsafe { node.as_ref() };
-                if node_ref.is_marked() {
-                    false
-                } else {
-                    if node_ref.has_custom_finalizer() {
-                        has_custom_finalizer = true;
-                    }
-                    true
-                }
-            });
-            return Unreachables {
-                strong: strong_dead,
-                weak: Vec::new(),
-                has_custom_finalizer,
-            };
+            return Vec::new();
         }
 
         // === Weak mark phase ===
-        //
-        //
-        // 1. Get the naive list of ephemerons that are supposedly dead or their key is dead and
-        // trace all the ephemerons that have roots and their keys are live. Also remove from
-        // this list the ephemerons that are marked but their value is dead.
-        for eph in weaks {
+        let mut pending_ephemerons = Vec::new();
+
+        // 1. Mark rooted ephemerons and trace those whose keys are live.
+        for &eph in weaks {
             // SAFETY: node must be valid as this phase cannot drop any node.
             let eph_ref = unsafe { eph.as_ref() };
             let header = eph_ref.header();
@@ -1383,7 +1423,7 @@ impl Collector {
             }
             // SAFETY: the garbage collector ensures `eph_ref` always points to valid data.
             if unsafe { !eph_ref.trace(tracer) } {
-                pending_ephemerons.push(*eph);
+                pending_ephemerons.push(eph);
             }
 
             // SAFETY: all nodes must be valid as this phase cannot drop any node.
@@ -1392,8 +1432,8 @@ impl Collector {
             }
         }
 
-        // 2. Trace all the weak pointers in the live weak maps to make sure they do not get swept.
-        for w in weak_maps {
+        // 2. Trace all weak pointers in live weak maps so they do not get swept.
+        for &w in weak_maps {
             // SAFETY: node must be valid as this phase cannot drop any node.
             let node_ref = unsafe { w.as_ref() };
 
@@ -1406,9 +1446,7 @@ impl Collector {
             }
         }
 
-        // 3. Iterate through all pending ephemerons, removing the ones which have been successfully
-        // traced. If there are no changes in the pending ephemerons list, it means that there are no
-        // more reachable ephemerons from the remaining ephemeron values.
+        // 3. Iterate pending ephemerons until fixpoint.
         let mut previous_len = pending_ephemerons.len();
         loop {
             pending_ephemerons.retain_mut(|eph| {
@@ -1432,58 +1470,42 @@ impl Collector {
             previous_len = pending_ephemerons.len();
         }
 
-        // 4. The remaining list should contain the ephemerons that are either unreachable or its key
-        // is dead. Cleanup the strong pointers since this procedure could have marked some more strong
-        // pointers.
+        pending_ephemerons
+    }
+
+    /// Runs finalizers directly over unmarked strong nodes and unreachable ephemerons,
+    /// returning `true` if any finalized node had a custom finalizer capable of resurrection.
+    ///
+    /// # Safety
+    /// Every pointer in `strongs` and `pending_weaks` must be valid until sweep.
+    unsafe fn finalize_unmarked(
+        strongs: &[GcErasedPointer],
+        pending_weaks: &[EphemeronPointer],
+    ) -> bool {
         let mut has_custom_finalizer = false;
-        strong_dead.retain_mut(|node| {
-            // SAFETY: node must be valid as this phase cannot drop any node.
+        for &node in strongs {
+            // SAFETY: Caller guarantees every pointer in `strongs` is valid.
             let node_ref = unsafe { node.as_ref() };
-            if node_ref.is_marked() {
-                false
-            } else {
+            if !node_ref.is_marked() && node_ref.needs_finalize() {
                 if node_ref.has_custom_finalizer() {
                     has_custom_finalizer = true;
                 }
-                true
-            }
-        });
-        if !has_custom_finalizer {
-            for eph in &pending_ephemerons {
-                // SAFETY: `eph` is valid until sweep.
-                if unsafe { eph.as_ref().has_custom_finalizer() } {
-                    has_custom_finalizer = true;
-                    break;
+                let run_finalizer_fn = node_ref.run_finalizer_fn();
+                // SAFETY: Function pointer matches `node`'s concrete type via its VTable.
+                unsafe {
+                    run_finalizer_fn(node);
                 }
             }
         }
-
-        Unreachables {
-            strong: strong_dead,
-            weak: pending_ephemerons,
-            has_custom_finalizer,
-        }
-    }
-
-    /// # Safety
-    ///
-    /// Passing a `strong` or a `weak` vec with invalid pointers will result in Undefined Behaviour.
-    unsafe fn finalize(unreachables: Unreachables) {
-        for node in unreachables.strong {
-            // SAFETY: The caller must ensure all pointers inside `unreachables.strong` are valid.
-            let node_ref = unsafe { node.as_ref() };
-            let run_finalizer_fn = node_ref.run_finalizer_fn();
-
-            // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
-            unsafe {
-                run_finalizer_fn(node);
+        for &eph in pending_weaks {
+            // SAFETY: Caller guarantees every pointer in `pending_weaks` is valid.
+            let eph_ref = unsafe { eph.as_ref() };
+            if eph_ref.has_custom_finalizer() {
+                has_custom_finalizer = true;
             }
+            eph_ref.finalize_and_clear();
         }
-        for node in unreachables.weak {
-            // SAFETY: The caller must ensure all pointers inside `unreachables.weak` are valid.
-            let node = unsafe { node.as_ref() };
-            node.finalize_and_clear();
-        }
+        has_custom_finalizer
     }
 
     /// # Safety
@@ -1840,6 +1862,9 @@ pub fn force_collect() {
         if gc.runtime.bytes_allocated > 0 || current.external_bytes.get() > 0 {
             Collector::collect_major(current, &mut gc);
         }
+        gc.config.nursery_threshold = MIN_NURSERY_THRESHOLD;
+        gc.arena.recycle(MIN_FREE_CHUNKS);
+        current.sync_external_trigger(&gc);
     });
 }
 

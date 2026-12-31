@@ -18,18 +18,18 @@ impl DefVar {
     #[inline(always)]
     pub(super) fn operation(index: IndexOperand, context: &mut Context) {
         // TODO: spec specifies to return `empty` on empty vars, but we're trying to initialize.
-        let binding_locator = context.vm.frame().code_block.bindings[usize::from(index)].clone();
-
-        {
-            let frame = context.vm.frame_mut();
-            let global = frame.realm.environment();
-            frame.environments.put_value_if_uninitialized(
-                binding_locator.scope(),
-                binding_locator.binding_index(),
-                JsValue::undefined(),
-                global,
-            );
-        }
+        let frame = context.vm.frame_mut();
+        let (scope, binding_index) = {
+            let bl = &frame.code_block.bindings[usize::from(index)];
+            (bl.scope(), bl.binding_index())
+        };
+        let global = frame.realm.environment();
+        frame.environments.put_value_if_uninitialized(
+            scope,
+            binding_index,
+            JsValue::undefined(),
+            global,
+        );
     }
 }
 
@@ -83,6 +83,23 @@ impl DefInitVar {
         (value, index): (RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        let frame = context.vm.frame();
+        let binding_locator = &frame.code_block.bindings[usize::from(index)];
+        if let boa_ast::scope::BindingLocatorScope::Stack(env_index) = binding_locator.scope()
+            && let Some(top) = frame
+                .environments
+                .current_declarative_ref(frame.realm.environment())
+            && !top.with()
+            && !top.poisoned()
+            && let Some(crate::environments::Environment::Declarative(decl)) =
+                frame.environments.get(env_index as usize)
+            && !decl.is_deleted_binding(binding_locator.binding_index())
+        {
+            let bind_idx = binding_locator.binding_index();
+            let val = context.vm.get_register(value.into()).clone();
+            decl.set(bind_idx, val);
+            return Ok(());
+        }
         let value = context.vm.get_register(value.into()).clone();
         let frame = context.vm.frame();
         let strict = frame.code_block.strict();
@@ -93,7 +110,7 @@ impl DefInitVar {
         }
 
         context.find_runtime_binding(&mut binding_locator)?;
-        context.set_binding(&binding_locator, value.clone(), strict)?;
+        context.set_binding(&binding_locator, value, strict)?;
 
         Ok(())
     }

@@ -945,7 +945,8 @@ impl InlineCache {
     /// Returns `true` if `self.name` is verified absent from `realm`'s global declarative
     /// environment, caching the result against `(realm.addr(), realm.global_lexical_slots())`
     /// so repeated `GetNameGlobal` lookups avoid `RefCell` borrows and `FxHashMap` probes.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn is_absent_from_global_lexical(&self, realm: &crate::realm::Realm) -> bool {
         let slots = realm.global_lexical_slots();
         if slots == 0 {
@@ -957,6 +958,17 @@ impl InlineCache {
         {
             return true;
         }
+        self.check_absent_from_global_lexical_slow(realm, realm_addr, slots)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_absent_from_global_lexical_slow(
+        &self,
+        realm: &crate::realm::Realm,
+        realm_addr: usize,
+        slots: usize,
+    ) -> bool {
         if realm.global_lexical(&self.name).is_none() {
             self.no_global_lexical_realm.set(realm_addr);
             self.no_global_lexical_slots.set(slots);
@@ -1209,6 +1221,125 @@ impl InlineCache {
             }
         }
         None
+    }
+
+    /// Cached `(ctor_bits, proto_obj_addr, direct_lhs_shape)` lookup for fused
+    /// `GetNameGlobal + InstanceOf` stored in unused `proto_val` / `fast_cb` / `fast_realm`
+    /// fields of a `proto_depth == 0` own-slot entry (zero extra struct size, cache line 0).
+    /// Valid only when `fast_epoch == ic_epoch` and the global slot still holds `ctor_bits`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn lookup_global_instanceof_proto(
+        &self,
+        global_shape_addr: usize,
+        ic_epoch: u64,
+        ctor_val: &crate::JsValue,
+    ) -> Option<(usize, usize)> {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if self.fast_epoch.get() == ic_epoch && self.fast_shapes[0].get() == global_shape_addr {
+            let entry = self.fast[0].get();
+            if entry.proto_depth == 0
+                && !entry.fast_cb.is_null()
+                && entry.proto_val == ctor_val.to_raw_bits()
+            {
+                return Some((entry.fast_cb as usize, self.fast_realm.get()));
+            }
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = (global_shape_addr, ic_epoch, ctor_val);
+        None
+    }
+
+    /// Records `(ctor_bits, proto_obj_addr)` into `fast[0]` for fused `GetNameGlobal + InstanceOf`
+    /// when `fast[0]` is the matching `proto_depth == 0` own-slot entry at `ic_epoch`.
+    #[inline]
+    pub(crate) fn record_global_instanceof_proto(
+        &self,
+        global_shape_addr: usize,
+        ic_epoch: u64,
+        ctor_val: &crate::JsValue,
+        proto_obj_addr: usize,
+    ) {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if self.fast_epoch.get() == ic_epoch && self.fast_shapes[0].get() == global_shape_addr {
+            let mut entry = self.fast[0].get();
+            if entry.proto_depth == 0 {
+                entry.proto_val = ctor_val.to_raw_bits();
+                entry.fast_cb = proto_obj_addr as *const crate::vm::CodeBlock;
+                self.fast[0].set(entry);
+                self.fast_realm.set(0);
+            }
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = (global_shape_addr, ic_epoch, ctor_val, proto_obj_addr);
+    }
+
+    /// Records a verified direct-instance `SharedShape` address into `fast_realm` for fused
+    /// `GetNameGlobal + InstanceOf`.
+    #[inline]
+    pub(crate) fn record_global_instanceof_lhs_shape(
+        &self,
+        global_shape_addr: usize,
+        ic_epoch: u64,
+        lhs_shape_addr: usize,
+    ) {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if self.fast_epoch.get() == ic_epoch
+            && self.fast_shapes[0].get() == global_shape_addr
+            && self.fast[0].get().proto_depth == 0
+        {
+            self.fast_realm.set(lhs_shape_addr);
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = (global_shape_addr, ic_epoch, lhs_shape_addr);
+    }
+
+    /// Cached `(func_bits, cb_ptr)` lookup for `Opcode::PushGlobalFunc`, reusing unused
+    /// `proto_val` / `fast_cb` fields of a `proto_depth == 0` own-slot entry.
+    /// Valid only when `fast_epoch == ic_epoch` and the global slot still holds `func_bits`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn lookup_global_fast_cb(
+        &self,
+        global_shape_addr: usize,
+        ic_epoch: u64,
+        func_val: &crate::JsValue,
+    ) -> Option<*const crate::vm::CodeBlock> {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if self.fast_epoch.get() == ic_epoch && self.fast_shapes[0].get() == global_shape_addr {
+            let entry = self.fast[0].get();
+            if entry.proto_depth == 0
+                && !entry.fast_cb.is_null()
+                && entry.proto_val == func_val.to_raw_bits()
+            {
+                return Some(entry.fast_cb);
+            }
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = (global_shape_addr, ic_epoch, func_val);
+        None
+    }
+
+    /// Records `(func_bits, cb_ptr)` into `fast[0]` for `Opcode::PushGlobalFunc`.
+    #[inline]
+    pub(crate) fn record_global_fast_cb(
+        &self,
+        global_shape_addr: usize,
+        ic_epoch: u64,
+        func_val: &crate::JsValue,
+        cb_ptr: *const crate::vm::CodeBlock,
+    ) {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if self.fast_epoch.get() == ic_epoch && self.fast_shapes[0].get() == global_shape_addr {
+            let mut entry = self.fast[0].get();
+            if entry.proto_depth == 0 {
+                entry.proto_val = func_val.to_raw_bits();
+                entry.fast_cb = cb_ptr;
+                self.fast[0].set(entry);
+            }
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = (global_shape_addr, ic_epoch, func_val, cb_ptr);
     }
 
     /// Attempts an add-property shape-transition cache hit for `shape` using a caller-supplied

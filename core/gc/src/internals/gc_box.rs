@@ -45,6 +45,17 @@ impl<T: Trace + ?Sized> GcBox<T> {
         &self.value
     }
 
+    /// Returns a raw mutable pointer to the `GcBox`'s inner value.
+    ///
+    /// # Safety
+    /// `this` must point to a valid `GcBox<T>`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn value_mut_ptr(this: *mut Self) -> *mut T {
+        // SAFETY: Caller guarantees `this` is a valid `GcBox<T>` pointer.
+        unsafe { &raw mut (*this).value }
+    }
+
     /// Returns `true` if the header is marked.
     pub(crate) fn is_marked(&self) -> bool {
         self.header.is_marked()

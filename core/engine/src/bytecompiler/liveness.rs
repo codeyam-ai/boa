@@ -573,6 +573,17 @@ pub(crate) fn rewrite_last_use_moves(
                     push_uses!(a);
                     finish_uses_and_defs!(dst);
                 }
+                12 => {
+                    finish_uses_and_defs!(dst);
+                }
+                13 => {
+                    push_uses!(a);
+                    finish_uses_and_defs!(dst);
+                }
+                14..=15 => {
+                    push_uses!(obj1, obj2);
+                    finish_uses_and_defs!(dst);
+                }
                 _ => {}
             },
             Instruction::ConcatToString { dst, values } => {

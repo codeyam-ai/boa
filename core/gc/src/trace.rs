@@ -17,61 +17,59 @@ use std::{
 
 use crate::GcErasedPointer;
 
-/// A queue used to trace [`crate::Gc<T>`] non-recursively.
+/// A worklist stack used to trace [`crate::Gc<T>`] non-recursively.
 #[doc(hidden)]
 #[allow(missing_debug_implementations)]
 pub struct Tracer {
-    queue: VecDeque<GcErasedPointer>,
+    queue: Vec<GcErasedPointer>,
     minor: bool,
 }
 
 impl Tracer {
-    pub(crate) fn new() -> Self {
-        Self {
-            queue: VecDeque::default(),
-            minor: false,
-        }
+    pub(crate) fn new_with_buf(mut queue: Vec<GcErasedPointer>, minor: bool) -> Self {
+        queue.clear();
+        Self { queue, minor }
     }
 
-    pub(crate) fn new_minor() -> Self {
-        Self {
-            queue: VecDeque::default(),
-            minor: true,
-        }
+    pub(crate) fn into_buf(mut self) -> Vec<GcErasedPointer> {
+        self.queue.clear();
+        self.queue
     }
 
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) const fn is_minor(&self) -> bool {
         self.minor
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn enqueue(&mut self, node: GcErasedPointer) {
-        if self.minor {
-            // SAFETY: node comes from a live Gc handle during tracing.
-            let node_ref = unsafe { node.as_ref() };
-            if !node_ref.is_young() {
-                return;
-            }
+        // SAFETY: node comes from a live Gc handle during tracing.
+        let node_ref = unsafe { node.as_ref() };
+        if self.minor && !node_ref.is_young() {
+            return;
         }
-        self.queue.push_back(node);
+        if node_ref.is_marked() {
+            return;
+        }
+        node_ref.header.mark();
+        self.queue.push(node);
     }
 
-    /// Traces through all the queued nodes until the queue is empty.
+    /// Traces through all the queued nodes until the stack is empty.
     ///
     /// # Safety
     ///
     /// All the pointers inside of the queue must point to valid memory.
+    #[inline]
     pub(crate) unsafe fn trace_until_empty(&mut self) {
-        while let Some(node) = self.queue.pop_front() {
+        while let Some(node) = self.queue.pop() {
             let node_ref = unsafe { node.as_ref() };
-            if node_ref.is_marked() {
-                continue;
-            }
-            node_ref.header.mark();
             let trace_fn = node_ref.trace_fn();
 
-            // SAFETY: The function pointer is appropriate for this node type because we extract it from it's VTable.
-            // Additionally, the node pointer is valid per the caller's guarantee.
+            // SAFETY: The function pointer is appropriate for this node type because we extract it from its VTable.
+            // Additionally, the node pointer is valid per the caller's guarantee and already marked on enqueue.
             unsafe { trace_fn(node, self) }
         }
     }
@@ -170,6 +168,21 @@ pub unsafe trait Trace: Finalize {
     /// Runs [`Finalize::finalize`] on this object and all
     /// contained subobjects.
     fn run_finalizer(&self);
+
+    /// Drops `this` in place during GC sweep/dump while `DropGuard` is active
+    /// (so all GC-managed fields have already been finalized).
+    ///
+    /// # Safety
+    /// Must only be called once by the collector during sweep/dump on a valid
+    /// initialized `Self` that will never be accessed or dropped again.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn sweep_drop_in_place(&mut self) {
+        // SAFETY: Caller guarantees `self` is valid and dropped once during GC sweep.
+        unsafe {
+            std::ptr::drop_in_place(self);
+        }
+    }
 }
 
 /// Utility macro to define an empty implementation of [`Trace`].

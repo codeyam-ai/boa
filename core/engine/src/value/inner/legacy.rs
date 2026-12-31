@@ -332,6 +332,16 @@ impl EnumBasedValue {
         }
     }
 
+    /// Returns a non-cloning borrow of the boxed `[JsString]`, if this value is a string.
+    #[must_use]
+    #[inline]
+    pub(crate) fn as_string_borrowed(&self) -> Option<&JsString> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
     /// Returns the value as a boxed `[JsString]`.
     #[must_use]
     #[inline]

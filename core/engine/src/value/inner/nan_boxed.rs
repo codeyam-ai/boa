@@ -548,6 +548,20 @@ impl NanBoxedValue {
         }
     }
 
+    /// Drops this value in-place during a GC sweep (`!boa_gc::finalizer_safe()`),
+    /// skipping `JsObject` (`Gc`) handles and primitives so `finalizer_safe_slow` is never called.
+    ///
+    /// # Safety
+    /// Caller must guarantee `!boa_gc::finalizer_safe()` and that `self` will not be used or
+    /// dropped again afterwards.
+    #[inline(always)]
+    pub(crate) unsafe fn drop_during_gc_sweep(&mut self) {
+        let bits = self.value();
+        if bits::is_pointer(bits) && (bits & bits::MASK_KIND) != bits::MASK_OBJECT {
+            self.drop_non_object_pointer(bits);
+        }
+    }
+
     /// Creates a new `NanBoxedValue` from an u64 value without checking the validity
     /// of the value.
     #[must_use]
@@ -932,6 +946,18 @@ impl NanBoxedValue {
             ManuallyDrop::new(JsSymbol::from_raw(NonNull::new_unchecked(
                 self.ptr.with_addr(addr).cast::<RawJsSymbol>(),
             )))
+        }
+    }
+
+    /// Returns a non-cloning borrow of the boxed [`JsString`], if this value is a string.
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn as_string_borrowed(&self) -> Option<ManuallyDrop<JsString>> {
+        if self.is_string() {
+            // SAFETY: the inner address must hold a valid, non-null JsString.
+            Some(unsafe { self.as_string_unchecked() })
+        } else {
+            None
         }
     }
 

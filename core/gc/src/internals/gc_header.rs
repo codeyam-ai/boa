@@ -56,60 +56,73 @@ impl GcHeader {
     }
 
     /// Returns `true` if this allocation needs `run_finalizer` called when unreachable.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn needs_finalize(&self) -> bool {
         self.non_root_count.get() & NEEDS_FINALIZE_MASK != 0
     }
 
     /// Returns `true` if this allocation may run a custom `Finalize` capable of resurrection.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn has_custom_finalizer(&self) -> bool {
         self.non_root_count.get() & CUSTOM_FINALIZER_MASK != 0
     }
 
     /// Returns `true` if this allocation belongs to the young (nursery) generation.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn is_young(&self) -> bool {
         self.non_root_count.get() & YOUNG_MASK != 0
     }
 
     /// Promotes this allocation from the young generation to the old generation.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn promote(&self) {
         self.non_root_count
             .set(self.non_root_count.get() & !YOUNG_MASK);
     }
 
     /// Returns `true` if this allocation lives inside a bump-allocated nursery chunk.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn is_arena(&self) -> bool {
         self.non_root_count.get() & ARENA_MASK != 0
     }
 
     /// Marks this allocation as bump-allocated inside a nursery chunk.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn set_arena(&self) {
         self.non_root_count
             .set(self.non_root_count.get() | ARENA_MASK);
     }
 
     /// Returns the [`GcHeader`]'s current ref count.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn ref_count(&self) -> u32 {
         self.ref_count.get()
     }
 
     /// Returns the [`GcHeader`]'s current non-roots count
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn non_root_count(&self) -> u32 {
         self.non_root_count.get() & NON_ROOTS_MASK
     }
 
     /// Increments [`GcHeader`]'s non-roots count.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn inc_non_root_count(&self) {
-        if crate::is_minor_tracing() && !self.is_young() {
+        let bits = self.non_root_count.get();
+        if (bits & YOUNG_MASK) == 0 && crate::is_minor_tracing() {
             return;
         }
 
-        let non_root_count = self.non_root_count.get() & NON_ROOTS_MASK;
+        let non_root_count = bits & NON_ROOTS_MASK;
 
         // `non_root_count` must not exceed `ref_count`.
         // This prevents `is_rooted()` from returning false on live objects,
@@ -117,8 +130,7 @@ impl GcHeader {
         // `inc_ref_count` caps `ref_count` at `NON_ROOTS_MAX`, ensuring
         // `ref_count` is always reachable.
         if non_root_count < self.ref_count.get() {
-            self.non_root_count
-                .set(self.non_root_count.get().wrapping_add(1));
+            self.non_root_count.set(bits.wrapping_add(1));
         } else {
             // Saturated: `non_root_count` has reached `ref_count`.
             // The debug assertion below catches corrupted state (non_root_count > ref_count),
@@ -134,12 +146,16 @@ impl GcHeader {
     }
 
     /// Decreases [`GcHeader`]'s current non-roots count.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn reset_non_root_count(&self) {
         self.non_root_count
             .set(self.non_root_count.get() & !NON_ROOTS_MASK);
     }
 
     /// Returns a bool for whether [`GcHeader`]'s mark bit is 1.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn is_marked(&self) -> bool {
         self.non_root_count.get() & MARK_MASK != 0
     }
@@ -179,17 +195,23 @@ impl GcHeader {
     ///
     /// This only gives valid result if the we have run through the
     /// tracing non roots phase.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn is_rooted(&self) -> bool {
         self.non_root_count() < self.ref_count()
     }
 
     /// Sets [`GcHeader`]'s mark bit to 1.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn mark(&self) {
         self.non_root_count
             .set(self.non_root_count.get() | MARK_MASK);
     }
 
     /// Sets [`GcHeader`]'s mark bit to 0.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn unmark(&self) {
         self.non_root_count
             .set(self.non_root_count.get() & !MARK_MASK);

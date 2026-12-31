@@ -71,13 +71,58 @@ pub(crate) const INLINE_STORAGE_CAPACITY: usize = 3;
 pub(crate) enum ObjectStorage {
     Inline {
         len: u8,
-        slots: [JsValue; INLINE_STORAGE_CAPACITY],
+        slots: [std::mem::ManuallyDrop<JsValue>; INLINE_STORAGE_CAPACITY],
     },
     Heap(Vec<JsValue>),
 }
 
 #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
 const _: () = assert!(size_of::<ObjectStorage>() == 32);
+
+impl Drop for ObjectStorage {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn drop(&mut self) {
+        if !boa_gc::is_sweeping_thread() {
+            if let Self::Inline { len, slots } = self {
+                let n = usize::from(*len);
+                for slot in &mut slots[..n] {
+                    // SAFETY: `slots[..len]` are live initialized `JsValue`s and this is `Drop`.
+                    unsafe {
+                        std::mem::ManuallyDrop::drop(slot);
+                    }
+                }
+            }
+        } else {
+            match self {
+                Self::Inline { len, slots } => {
+                    let n = usize::from(*len);
+                    for slot in &mut slots[..n] {
+                        // SAFETY: `!boa_gc::finalizer_safe()` was just verified and `slots[..len]`
+                        // will not be used or dropped again.
+                        unsafe {
+                            slot.drop_during_gc_sweep();
+                        }
+                    }
+                }
+                Self::Heap(vec) => {
+                    for slot in vec.iter_mut() {
+                        // SAFETY: `!boa_gc::finalizer_safe()` was just verified and `vec.set_len(0)`
+                        // below prevents `Vec::drop` from re-dropping elements.
+                        unsafe {
+                            slot.drop_during_gc_sweep();
+                        }
+                    }
+                    // SAFETY: Every element that needed non-GC drop was dropped above; setting
+                    // length to 0 frees the backing allocation without invoking `JsValue::drop`.
+                    unsafe {
+                        vec.set_len(0);
+                    }
+                }
+            }
+        }
+    }
+}
 
 // SAFETY: Every live `JsValue` in `Inline` (`slots[..len]`) or `Heap` is traced.
 unsafe impl Trace for ObjectStorage {
@@ -110,16 +155,59 @@ unsafe impl Trace for ObjectStorage {
         }
     }
 
-    boa_gc::custom_trace!(this, mark, {
-        match this {
+    #[inline(always)]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        match self {
             Self::Inline { len, slots } => {
-                for slot in &slots[..usize::from(*len)] {
-                    mark(slot);
+                let n = usize::from(*len);
+                // SAFETY: `len <= INLINE_STORAGE_CAPACITY` and `slots[..n]` are live.
+                for slot in unsafe { slots.get_unchecked(..n) } {
+                    unsafe { (**slot).trace(tracer) };
                 }
             }
-            Self::Heap(vec) => mark(vec),
+            Self::Heap(vec) => {
+                for slot in vec {
+                    unsafe { slot.trace(tracer) };
+                }
+            }
         }
-    });
+    }
+
+    #[inline(always)]
+    unsafe fn trace_non_roots(&self) {
+        match self {
+            Self::Inline { len, slots } => {
+                let n = usize::from(*len);
+                // SAFETY: `len <= INLINE_STORAGE_CAPACITY` and `slots[..n]` are live.
+                for slot in unsafe { slots.get_unchecked(..n) } {
+                    unsafe { (**slot).trace_non_roots() };
+                }
+            }
+            Self::Heap(vec) => {
+                for slot in vec {
+                    unsafe { slot.trace_non_roots() };
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn run_finalizer(&self) {
+        match self {
+            Self::Inline { len, slots } => {
+                let n = usize::from(*len);
+                // SAFETY: `len <= INLINE_STORAGE_CAPACITY` and `slots[..n]` are live.
+                for slot in unsafe { slots.get_unchecked(..n) } {
+                    (**slot).run_finalizer();
+                }
+            }
+            Self::Heap(vec) => {
+                for slot in vec {
+                    slot.run_finalizer();
+                }
+            }
+        }
+    }
 }
 
 impl Default for ObjectStorage {
@@ -135,15 +223,24 @@ impl ObjectStorage {
     pub(crate) const fn new() -> Self {
         Self::Inline {
             len: 0,
-            slots: [const { JsValue::undefined() }; INLINE_STORAGE_CAPACITY],
+            slots: [const { std::mem::ManuallyDrop::new(JsValue::undefined()) };
+                INLINE_STORAGE_CAPACITY],
         }
     }
 
     /// Creates an inline [`ObjectStorage`] with `len <= INLINE_STORAGE_CAPACITY` slots.
-    #[inline]
-    pub(crate) const fn from_inline(len: u8, slots: [JsValue; INLINE_STORAGE_CAPACITY]) -> Self {
+    #[inline(always)]
+    pub(crate) fn from_inline(len: u8, slots: [JsValue; INLINE_STORAGE_CAPACITY]) -> Self {
         debug_assert!(len as usize <= INLINE_STORAGE_CAPACITY);
-        Self::Inline { len, slots }
+        let [s0, s1, s2] = slots;
+        Self::Inline {
+            len,
+            slots: [
+                std::mem::ManuallyDrop::new(s0),
+                std::mem::ManuallyDrop::new(s1),
+                std::mem::ManuallyDrop::new(s2),
+            ],
+        }
     }
 
     /// Appends a property value, spilling to a heap `Vec` only when exceeding inline capacity.
@@ -153,7 +250,7 @@ impl ObjectStorage {
             Self::Inline { len, slots } => {
                 let idx = usize::from(*len);
                 if idx < INLINE_STORAGE_CAPACITY {
-                    slots[idx] = value;
+                    slots[idx] = std::mem::ManuallyDrop::new(value);
                     *len += 1;
                 } else {
                     self.spill_and_push(value);
@@ -169,10 +266,13 @@ impl ObjectStorage {
         let Self::Inline { len, slots } = self else {
             unreachable!("spill_and_push only called on Inline");
         };
+        let n = usize::from(*len);
         let mut vec = Vec::with_capacity(INLINE_STORAGE_CAPACITY + 5);
-        for slot in &mut slots[..usize::from(*len)] {
-            vec.push(std::mem::replace(slot, JsValue::undefined()));
+        for slot in &mut slots[..n] {
+            // SAFETY: `*len` is set to 0 before replacing `*self`, so each element is taken once.
+            vec.push(unsafe { std::mem::ManuallyDrop::take(slot) });
         }
+        *len = 0;
         vec.push(value);
         *self = Self::Heap(vec);
     }
@@ -186,16 +286,19 @@ impl ObjectStorage {
                 if cur_len < INLINE_STORAGE_CAPACITY {
                     let mut i = cur_len;
                     while i > index {
-                        slots[i] = std::mem::replace(&mut slots[i - 1], JsValue::undefined());
+                        // SAFETY: Moving initialized slot `i - 1` into uninitialized/vacated slot `i`.
+                        let prev = unsafe { std::mem::ManuallyDrop::take(&mut slots[i - 1]) };
+                        slots[i] = std::mem::ManuallyDrop::new(prev);
                         i -= 1;
                     }
-                    slots[index] = value;
+                    slots[index] = std::mem::ManuallyDrop::new(value);
                     *len += 1;
                 } else {
                     let mut vec = Vec::with_capacity(INLINE_STORAGE_CAPACITY + 5);
                     for slot in &mut slots[..cur_len] {
-                        vec.push(std::mem::replace(slot, JsValue::undefined()));
+                        vec.push(unsafe { std::mem::ManuallyDrop::take(slot) });
                     }
+                    *len = 0;
                     vec.insert(index, value);
                     *self = Self::Heap(vec);
                 }
@@ -213,8 +316,9 @@ impl ObjectStorage {
                 if cur_len.saturating_add(additional) > INLINE_STORAGE_CAPACITY {
                     let mut vec = Vec::with_capacity(cur_len.saturating_add(additional));
                     for slot in &mut slots[..cur_len] {
-                        vec.push(std::mem::replace(slot, JsValue::undefined()));
+                        vec.push(unsafe { std::mem::ManuallyDrop::take(slot) });
                     }
+                    *len = 0;
                     *self = Self::Heap(vec);
                 }
             }
@@ -228,10 +332,12 @@ impl ObjectStorage {
             Self::Inline { len, slots } => {
                 let cur_len = usize::from(*len);
                 assert!(index < cur_len);
-                let removed = std::mem::replace(&mut slots[index], JsValue::undefined());
+                // SAFETY: `index < cur_len`, shifted slots move into vacated positions, and `*len` shrinks by 1.
+                let removed = unsafe { std::mem::ManuallyDrop::take(&mut slots[index]) };
                 let mut i = index;
                 while i + 1 < cur_len {
-                    slots[i] = std::mem::replace(&mut slots[i + 1], JsValue::undefined());
+                    let next = unsafe { std::mem::ManuallyDrop::take(&mut slots[i + 1]) };
+                    slots[i] = std::mem::ManuallyDrop::new(next);
                     i += 1;
                 }
                 *len -= 1;
@@ -249,8 +355,10 @@ impl std::ops::Deref for ObjectStorage {
     fn deref(&self) -> &[JsValue] {
         match self {
             Self::Inline { len, slots } => {
-                // SAFETY: `len <= INLINE_STORAGE_CAPACITY`.
-                unsafe { slots.get_unchecked(..usize::from(*len)) }
+                // SAFETY: `ManuallyDrop<JsValue>` is `#[repr(transparent)]` and `len <= INLINE_STORAGE_CAPACITY`.
+                unsafe {
+                    std::slice::from_raw_parts(slots.as_ptr().cast::<JsValue>(), usize::from(*len))
+                }
             }
             Self::Heap(vec) => vec.as_slice(),
         }
@@ -262,8 +370,13 @@ impl std::ops::DerefMut for ObjectStorage {
     fn deref_mut(&mut self) -> &mut [JsValue] {
         match self {
             Self::Inline { len, slots } => {
-                // SAFETY: `len <= INLINE_STORAGE_CAPACITY`.
-                unsafe { slots.get_unchecked_mut(..usize::from(*len)) }
+                // SAFETY: `ManuallyDrop<JsValue>` is `#[repr(transparent)]` and `len <= INLINE_STORAGE_CAPACITY`.
+                unsafe {
+                    std::slice::from_raw_parts_mut(
+                        slots.as_mut_ptr().cast::<JsValue>(),
+                        usize::from(*len),
+                    )
+                }
             }
             Self::Heap(vec) => vec.as_mut_slice(),
         }
@@ -275,9 +388,10 @@ impl From<Vec<JsValue>> for ObjectStorage {
     fn from(mut vec: Vec<JsValue>) -> Self {
         if vec.len() <= INLINE_STORAGE_CAPACITY {
             let len = vec.len() as u8;
-            let mut slots = [const { JsValue::undefined() }; INLINE_STORAGE_CAPACITY];
+            let mut slots = [const { std::mem::ManuallyDrop::new(JsValue::undefined()) };
+                INLINE_STORAGE_CAPACITY];
             for (dst, src) in slots.iter_mut().zip(vec.drain(..)) {
-                *dst = src;
+                *dst = std::mem::ManuallyDrop::new(src);
             }
             Self::Inline { len, slots }
         } else {
@@ -298,7 +412,11 @@ impl From<[JsValue; 1]> for ObjectStorage {
     fn from([v0]: [JsValue; 1]) -> Self {
         Self::Inline {
             len: 1,
-            slots: [v0, JsValue::undefined(), JsValue::undefined()],
+            slots: [
+                std::mem::ManuallyDrop::new(v0),
+                std::mem::ManuallyDrop::new(JsValue::undefined()),
+                std::mem::ManuallyDrop::new(JsValue::undefined()),
+            ],
         }
     }
 }
@@ -308,15 +426,26 @@ impl From<[JsValue; 2]> for ObjectStorage {
     fn from([v0, v1]: [JsValue; 2]) -> Self {
         Self::Inline {
             len: 2,
-            slots: [v0, v1, JsValue::undefined()],
+            slots: [
+                std::mem::ManuallyDrop::new(v0),
+                std::mem::ManuallyDrop::new(v1),
+                std::mem::ManuallyDrop::new(JsValue::undefined()),
+            ],
         }
     }
 }
 
 impl From<[JsValue; 3]> for ObjectStorage {
     #[inline]
-    fn from(slots: [JsValue; 3]) -> Self {
-        Self::Inline { len: 3, slots }
+    fn from([v0, v1, v2]: [JsValue; 3]) -> Self {
+        Self::Inline {
+            len: 3,
+            slots: [
+                std::mem::ManuallyDrop::new(v0),
+                std::mem::ManuallyDrop::new(v1),
+                std::mem::ManuallyDrop::new(v2),
+            ],
+        }
     }
 }
 
@@ -424,9 +553,7 @@ impl dyn NativeObject {
 }
 
 /// The internal representation of a JavaScript object.
-#[derive(Debug, Finalize, Trace)]
-// SAFETY: This does not implement drop, so this is safe.
-#[boa_gc(unsafe_no_drop)]
+#[derive(Debug, Finalize)]
 // SAFETY: This type must use `#[repr(C)]` to prevent the compiler from reordering fields,
 //         as it is used for casting between types.
 #[repr(C)]
@@ -437,12 +564,106 @@ pub struct Object<T: ?Sized> {
     pub(crate) extensible: bool,
     /// Whether this object has been cached on a prototype chain in an inline cache.
     /// Any subsequent mutation to `self.properties` bumps `boa_gc::bump_collection_epoch()`.
-    #[unsafe_ignore_trace]
     pub(crate) is_prototype: std::cell::Cell<bool>,
     /// The `[[PrivateElements]]` internal slot.
     private_elements: ThinVec<(PrivateName, PrivateElement)>,
     /// The inner object data
     data: ObjectData<T>,
+}
+
+// SAFETY: Traces all GC-managed fields (`properties`, `private_elements`, `data`).
+// `extensible` and `is_prototype` contain no GC handles.
+unsafe impl<T: Trace + ?Sized> Trace for Object<T> {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        self.data.as_ref().value_has_custom_finalizer()
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        unsafe {
+            self.properties.trace(tracer);
+            if !self.private_elements.is_empty() {
+                self.private_elements.trace(tracer);
+            }
+            self.data.trace(tracer);
+        }
+    }
+
+    #[inline]
+    unsafe fn trace_non_roots(&self) {
+        unsafe {
+            self.properties.trace_non_roots();
+            if !self.private_elements.is_empty() {
+                self.private_elements.trace_non_roots();
+            }
+            self.data.trace_non_roots();
+        }
+    }
+
+    #[inline]
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+        self.properties.run_finalizer();
+        if !self.private_elements.is_empty() {
+            self.private_elements.run_finalizer();
+        }
+        self.data.run_finalizer();
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn sweep_drop_in_place(&mut self) {
+        // SAFETY: Caller guarantees GC sweep (`DropGuard`) is active and `self` is dropped once.
+        unsafe {
+            // Skip `properties.shape`: both `SharedShape` and `UniqueShape` contain only GC
+            // handles that were already finalized in `run_finalizer`.
+            match &mut self.properties.storage {
+                ObjectStorage::Inline { len, slots } => {
+                    let n = usize::from(*len);
+                    for slot in slots.get_unchecked_mut(..n) {
+                        slot.drop_during_gc_sweep();
+                    }
+                }
+                ObjectStorage::Heap(vec) => {
+                    for slot in vec.iter_mut() {
+                        slot.drop_during_gc_sweep();
+                    }
+                    vec.set_len(0);
+                    std::ptr::drop_in_place(vec);
+                }
+            }
+            if !matches!(&self.properties.indexed_properties, IndexedProperties::DenseI32(v) if v.capacity() == 0)
+            {
+                std::ptr::drop_in_place(&mut self.properties.indexed_properties);
+            }
+            if self.private_elements.capacity() != 0 {
+                std::ptr::drop_in_place(&mut self.private_elements);
+            }
+            std::ptr::drop_in_place(&mut self.data);
+        }
+    }
 }
 
 impl<T: Default> Default for Object<T> {

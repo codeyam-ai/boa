@@ -359,6 +359,15 @@ unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
             _ => unsafe { (*self.cell.get()).run_finalizer() },
         }
     }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn sweep_drop_in_place(&mut self) {
+        // SAFETY: `borrow: Cell<BorrowFlag>` is trivially droppable; delegate to inner `T`.
+        unsafe {
+            (*self.cell.get()).sweep_drop_in_place();
+        }
+    }
 }
 
 struct BorrowGcRef<'a> {

@@ -521,6 +521,7 @@ impl OrdinaryFunction {
     /// Validates and returns the cached final [`Shape`] for a zero-frame leaf constructor
     /// (`LeafCtorFastPath`) at `ic_epoch`.
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn cached_leaf_ctor_shape_for(
         &self,
         ctor_obj: &JsObject,
@@ -540,6 +541,68 @@ impl OrdinaryFunction {
             return None;
         }
         let proto_val = ctor_borrowed
+            .properties()
+            .storage
+            .get(entry.proto_slot_index as usize)?;
+        let proto_obj = proto_val.as_object_borrowed()?;
+        if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+            return None;
+        }
+        Some(leaf_shape.clone())
+    }
+
+    /// Validates and upgrades the cached initial instance [`Shape`] at a known `ic_epoch`
+    /// using an already-borrowed erased constructor object.
+    #[inline]
+    pub(crate) fn cached_instance_shape_for_erased(
+        &self,
+        ctor_erased: &crate::object::Object<crate::object::ErasedObjectData>,
+        ic_epoch: u64,
+    ) -> Option<Shape> {
+        if self.has_lazy_prototype.get() {
+            return None;
+        }
+        let guard = self.cached_instance_shape.borrow();
+        let entry = guard.as_ref()?;
+        if entry.epoch != ic_epoch {
+            return None;
+        }
+        if ctor_erased.shape().to_addr_usize() != entry.ctor_shape_addr {
+            return None;
+        }
+        let proto_val = ctor_erased
+            .properties()
+            .storage
+            .get(entry.proto_slot_index as usize)?;
+        let proto_obj = proto_val.as_object_borrowed()?;
+        if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+            return None;
+        }
+        entry.instance_shape.as_ref()?.upgrade()
+    }
+
+    /// Validates and returns the cached final [`Shape`] for a zero-frame leaf constructor
+    /// (`LeafCtorFastPath`) at `ic_epoch` using an already-borrowed erased constructor object.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn cached_leaf_ctor_shape_for_erased(
+        &self,
+        ctor_erased: &crate::object::Object<crate::object::ErasedObjectData>,
+        ic_epoch: u64,
+    ) -> Option<Shape> {
+        if self.has_lazy_prototype.get() || self.code.leaf_ctor.count == 0 {
+            return None;
+        }
+        let guard = self.cached_instance_shape.borrow();
+        let entry = guard.as_ref()?;
+        if entry.epoch != ic_epoch {
+            return None;
+        }
+        let leaf_shape = entry.leaf_ctor_shape.as_ref()?;
+        if ctor_erased.shape().to_addr_usize() != entry.ctor_shape_addr {
+            return None;
+        }
+        let proto_val = ctor_erased
             .properties()
             .storage
             .get(entry.proto_slot_index as usize)?;
@@ -613,8 +676,8 @@ impl OrdinaryFunction {
             if proto_slot.attributes.is_accessor_descriptor() {
                 return None;
             }
-            let proto_obj = borrowed.properties().storage[proto_slot.index as usize]
-                .as_object_borrowed()?;
+            let proto_obj =
+                borrowed.properties().storage[proto_slot.index as usize].as_object_borrowed()?;
             let proto_obj_addr = std::ptr::from_ref(&**proto_obj.inner()) as usize;
             let fn_proto = self
                 .realm
@@ -1317,7 +1380,11 @@ impl BuiltInFunctionObject {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-function.prototype.apply
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Function/apply
-    pub(crate) fn apply(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    pub(crate) fn apply(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
         // 1. Let func be the this value.
         // 2. If IsCallable(func) is false, throw a TypeError exception.
         let func = this.as_callable().ok_or_else(|| {
@@ -1667,13 +1734,12 @@ pub(crate) fn function_call(
             .environments
             .current_declarative_ref(global_env)
             .is_none_or(|e| !e.poisoned() && !e.with());
-    let (environments, used_cached_binding_env) = if can_cache_binding_env
-        && let Some(cached) = function.cached_binding_env.get()
-    {
-        (cached.clone(), true)
-    } else {
-        (function.environments.clone(), false)
-    };
+    let (environments, used_cached_binding_env) =
+        if can_cache_binding_env && let Some(cached) = function.cached_binding_env.get() {
+            (cached.clone(), true)
+        } else {
+            (function.environments.clone(), false)
+        };
 
     drop(function);
 

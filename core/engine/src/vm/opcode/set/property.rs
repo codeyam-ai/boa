@@ -942,6 +942,14 @@ impl PropArith {
     pub(crate) const KIND_THIS_PROP_BY_VAL: u8 = 9;
     pub(crate) const KIND_CALL_GLOBAL_SUMSQ3: u8 = 10;
     pub(crate) const KIND_CALL_GLOBAL_1: u8 = 11;
+    /// Virtual arguments length read: `dst = arguments.length` (for 0-param non-escaping functions).
+    pub(crate) const KIND_GET_ARGUMENTS_LENGTH: u8 = 12;
+    /// Virtual arguments indexed read: `dst = arguments[a]` (cold fallback materializes arguments object).
+    pub(crate) const KIND_GET_ARGUMENT_BY_VAL: u8 = 13;
+    /// Fused strict equality on two properties: `dst = obj1.<ic1> === obj2.<ic2>`.
+    pub(crate) const KIND_STRICT_EQ_PROPS: u8 = 14;
+    /// Fused strict inequality on two properties: `dst = obj1.<ic1> !== obj2.<ic2>`.
+    pub(crate) const KIND_STRICT_NE_PROPS: u8 = 15;
 
     /// Reads `value_object.<ic.name>` without populating `ic`, so compound
     /// read-modify-write sites (`PropArith`) never pollute their write IC with
@@ -990,6 +998,20 @@ impl PropArith {
                     _ => v1.mul(&v2, context)?,
                 };
                 context.vm.set_register(dst.into(), res);
+                Ok(())
+            }
+            Self::KIND_STRICT_EQ_PROPS | Self::KIND_STRICT_NE_PROPS => {
+                let o1 = context.vm.get_register(obj1.into()).clone();
+                let v1 = crate::vm::opcode::get_by_name_value::<false>(&o1, &o1, ic1, context)?;
+                let o2 = context.vm.get_register(obj2.into()).clone();
+                let v2 = crate::vm::opcode::get_by_name_value::<false>(&o2, &o2, ic2, context)?;
+                let eq = v1.strict_equals(&v2);
+                let res = if kind == Self::KIND_STRICT_EQ_PROPS {
+                    eq
+                } else {
+                    !eq
+                };
+                context.vm.set_register(dst.into(), JsValue::new(res));
                 Ok(())
             }
             Self::KIND_ADD_MUL1_PROP | Self::KIND_SUB_MUL1_PROP => {
@@ -1094,6 +1116,56 @@ impl PropArith {
                 };
                 let res = callable.call(&global_val, &[arg], context)?;
                 context.vm.set_register(dst.into(), res);
+                Ok(())
+            }
+            Self::KIND_GET_ARGUMENTS_LENGTH => {
+                let len = context.vm.stack.get_arguments(context.vm.frame()).len();
+                context
+                    .vm
+                    .set_register(dst.into(), JsValue::new(len as i32));
+                Ok(())
+            }
+            Self::KIND_GET_ARGUMENT_BY_VAL => {
+                let key_val = context.vm.get_register(a.into()).clone();
+                let args = context.vm.stack.get_arguments(context.vm.frame());
+                if let Some(i) = key_val.as_i32()
+                    && i >= 0
+                    && (i as usize) < args.len()
+                {
+                    let val = args[i as usize].clone();
+                    context.vm.set_register(dst.into(), val);
+                    return Ok(());
+                }
+                let args_vec = args.to_vec();
+                let frame = context.vm.frame();
+                let strict = frame.code_block().strict();
+                let args_obj = if strict {
+                    crate::builtins::function::arguments::UnmappedArguments::new(&args_vec, context)
+                } else {
+                    let function_object = context
+                        .vm
+                        .stack
+                        .get_function(context.vm.frame())
+                        .expect("there should be a function object");
+                    let env = {
+                        let frame = context.vm.frame();
+                        frame
+                            .environments
+                            .current_declarative_ref(frame.realm.environment())
+                            .expect("must be declarative")
+                            .clone()
+                    };
+                    crate::builtins::function::arguments::MappedArguments::new(
+                        &function_object,
+                        &[],
+                        &args_vec,
+                        &env,
+                        context,
+                    )
+                };
+                let key = key_val.to_property_key(context)?;
+                let val = args_obj.get(key, context)?;
+                context.vm.set_register(dst.into(), val);
                 Ok(())
             }
             _ => unreachable!("invalid PropArith kind {kind}"),

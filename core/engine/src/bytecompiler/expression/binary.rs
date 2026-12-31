@@ -257,6 +257,42 @@ impl ByteCompiler<'_> {
                 }
             }
             BinaryOp::Relational(op) => {
+                if !self.in_with
+                    && let Some(kind) = match op {
+                        RelationalOp::StrictEqual => {
+                            Some(crate::vm::opcode::PropArith::KIND_STRICT_EQ_PROPS)
+                        }
+                        RelationalOp::StrictNotEqual => {
+                            Some(crate::vm::opcode::PropArith::KIND_STRICT_NE_PROPS)
+                        }
+                        _ => None,
+                    }
+                    && let Expression::PropertyAccess(
+                        boa_ast::expression::access::PropertyAccess::Simple(p1),
+                    ) = binary.lhs().flatten()
+                    && let boa_ast::expression::access::PropertyAccessField::Const(id1) = p1.field()
+                    && let Expression::PropertyAccess(
+                        boa_ast::expression::access::PropertyAccess::Simple(p2),
+                    ) = binary.rhs().flatten()
+                    && let boa_ast::expression::access::PropertyAccessField::Const(id2) = p2.field()
+                    && let Some((_, o1_op)) = self.try_local_reg(p1.target())
+                    && let Some((_, o2_op)) = self.try_local_reg(p2.target())
+                {
+                    let ic1 = self.push_ic_for_sym(id1.sym());
+                    let ic2 = self.push_ic_for_sym(id2.sym());
+                    let zero = RegisterOperand::from(0u32);
+                    self.bytecode.emit_prop_arith(
+                        kind,
+                        dst.variable(),
+                        o1_op,
+                        ic1.into(),
+                        o2_op,
+                        ic2.into(),
+                        zero,
+                        zero,
+                    );
+                    return;
+                }
                 self.compile_expr_operand(binary.lhs(), |self_, lhs| {
                     self_.compile_binary_relational(op, binary.rhs(), dst, lhs);
                 });
@@ -353,6 +389,20 @@ impl ByteCompiler<'_> {
         dst: &Register,
         lhs: RegisterOperand,
     ) {
+        // For `lhs instanceof GlobalCtor` where `lhs` does not alias `dst`, compile the
+        // non-local RHS identifier directly into `dst` so `GetNameGlobal(dst, ...)` is
+        // immediately followed by `InstanceOf(dst, lhs, dst)` and the VM can fuse
+        // `GetNameGlobal + InstanceOf (+ JumpIfFalse/JumpIfTrue)` without cloning `GlobalCtor`.
+        if op == RelationalOp::InstanceOf
+            && u32::from(lhs) != u32::from(dst.variable())
+            && matches!(rhs_expr.flatten(), Expression::Identifier(_))
+            && self.try_local_reg(rhs_expr).is_none()
+        {
+            self.compile_expr(rhs_expr, dst);
+            self.bytecode
+                .emit_instance_of(dst.variable(), lhs, dst.variable());
+            return;
+        }
         self.compile_expr_operand(rhs_expr, |self_, rhs| {
             let bytecode = &mut self_.bytecode;
             match op {

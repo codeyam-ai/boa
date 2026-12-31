@@ -336,6 +336,21 @@ impl FunctionCompiler {
             compiler.lexical_scope = scopes.function_scope().clone();
         }
 
+        if !self.arrow
+            && !self.r#async
+            && !self.generator
+            && !self.in_with
+            && !self.force_function_scope
+            && !contains_direct_eval
+            && !compiler.code_block_flags.has_function_scope()
+            && parameters.as_ref().is_empty()
+            && scopes.arguments_object_accessed()
+            && let Some(alias) = analyze_virtual_arguments(body, compiler.interner())
+        {
+            compiler.virtual_arguments = true;
+            compiler.virtual_arguments_alias = alias;
+        }
+
         // Taken from:
         //  - 15.9.3 Runtime Semantics: EvaluateAsyncConciseBody: <https://tc39.es/ecma262/#sec-runtime-semantics-evaluateasyncconcisebody>
         //  - 15.8.4 Runtime Semantics: EvaluateAsyncFunctionBody: <https://tc39.es/ecma262/#sec-runtime-semantics-evaluateasyncfunctionbody>
@@ -448,4 +463,328 @@ impl FunctionCompiler {
 
         Gc::new(code)
     }
+}
+
+/// Conservatively determines whether a 0-parameter function body only accesses
+/// `arguments` (and optionally one immutable top-level `var alias = arguments;`
+/// binding) through read-only `.length` and `[expr]` property reads, with no
+/// escaping, mutation, method-call `this` exposure, nested functions, `with`,
+/// `eval`, or `try`.
+///
+/// Returns `Some(alias_sym_opt)` when virtualizing `arguments` is 100% spec-equivalent.
+fn analyze_virtual_arguments(
+    body: &FunctionBody,
+    interner: &Interner,
+) -> Option<Option<boa_interner::Sym>> {
+    use boa_ast::{
+        Declaration, Expression, Statement, StatementListItem,
+        declaration::Binding,
+        expression::{
+            access::{PropertyAccess, PropertyAccessField},
+            operator::{assign::AssignTarget, update::UpdateTarget},
+        },
+        statement::{Switch, iteration::ForLoopInitializer},
+    };
+    use boa_interner::Sym;
+
+    struct Checker<'a> {
+        interner: &'a Interner,
+        alias: Option<Sym>,
+        alias_seen_before_init: bool,
+        alias_inited: bool,
+        saw_arguments_use: bool,
+    }
+
+    impl Checker<'_> {
+        fn is_target_sym(&self, sym: Sym) -> bool {
+            sym == Sym::ARGUMENTS || self.alias == Some(sym)
+        }
+
+        fn is_virtual_access(&self, expr: &Expression) -> bool {
+            if let Expression::PropertyAccess(PropertyAccess::Simple(pa)) = expr.flatten()
+                && let Expression::Identifier(id) = pa.target().flatten()
+                && self.is_target_sym(id.sym())
+            {
+                return true;
+            }
+            false
+        }
+
+        fn check_binding_not_target(&self, binding: &Binding) -> bool {
+            match binding {
+                Binding::Identifier(id) => !self.is_target_sym(id.sym()),
+                Binding::Pattern(_) => false,
+            }
+        }
+
+        fn check_expr(&mut self, expr: &Expression) -> bool {
+            match expr {
+                Expression::Literal(_) | Expression::This(_) | Expression::RegExpLiteral(_) => true,
+                Expression::Parenthesized(p) => self.check_expr(p.expression()),
+                Expression::Identifier(id) => {
+                    // Bare `arguments` or `alias` outside `.length` / `[expr]` escapes it.
+                    if id.sym() == Sym::ARGUMENTS || self.alias == Some(id.sym()) {
+                        return false;
+                    }
+                    true
+                }
+                Expression::PropertyAccess(PropertyAccess::Simple(pa)) => {
+                    if let Expression::Identifier(id) = pa.target().flatten()
+                        && self.is_target_sym(id.sym())
+                    {
+                        if self.alias == Some(id.sym()) && !self.alias_inited {
+                            self.alias_seen_before_init = true;
+                            return false;
+                        }
+                        self.saw_arguments_use = true;
+                        return match pa.field() {
+                            PropertyAccessField::Const(field) => {
+                                self.interner.resolve_expect(field.sym()).utf8() == Some("length")
+                            }
+                            PropertyAccessField::Expr(idx) => self.check_expr(idx),
+                        };
+                    }
+                    self.check_expr(pa.target())
+                        && match pa.field() {
+                            PropertyAccessField::Const(_) => true,
+                            PropertyAccessField::Expr(idx) => self.check_expr(idx),
+                        }
+                }
+                Expression::Unary(u) => {
+                    use boa_ast::expression::operator::unary::UnaryOp;
+                    if u.op() == UnaryOp::Delete {
+                        return false;
+                    }
+                    self.check_expr(u.target())
+                }
+                Expression::Update(u) => match u.target() {
+                    UpdateTarget::Identifier(id) => !self.is_target_sym(id.sym()),
+                    UpdateTarget::PropertyAccess(PropertyAccess::Simple(pa)) => {
+                        if let Expression::Identifier(id) = pa.target().flatten()
+                            && self.is_target_sym(id.sym())
+                        {
+                            return false;
+                        }
+                        self.check_expr(pa.target())
+                            && match pa.field() {
+                                PropertyAccessField::Const(_) => true,
+                                PropertyAccessField::Expr(idx) => self.check_expr(idx),
+                            }
+                    }
+                    UpdateTarget::PropertyAccess(_) => false,
+                },
+                Expression::Binary(b) => self.check_expr(b.lhs()) && self.check_expr(b.rhs()),
+                Expression::Conditional(c) => {
+                    self.check_expr(c.condition())
+                        && self.check_expr(c.if_true())
+                        && self.check_expr(c.if_false())
+                }
+                Expression::Assign(a) => {
+                    let lhs_ok = match a.lhs() {
+                        AssignTarget::Identifier(id) => !self.is_target_sym(id.sym()),
+                        AssignTarget::Access(PropertyAccess::Simple(pa)) => {
+                            if let Expression::Identifier(id) = pa.target().flatten()
+                                && self.is_target_sym(id.sym())
+                            {
+                                return false;
+                            }
+                            self.check_expr(pa.target())
+                                && match pa.field() {
+                                    PropertyAccessField::Const(_) => true,
+                                    PropertyAccessField::Expr(idx) => self.check_expr(idx),
+                                }
+                        }
+                        _ => false,
+                    };
+                    lhs_ok && self.check_expr(a.rhs())
+                }
+                Expression::Call(c) => {
+                    // Reject `arguments[i]()` / `alias[i]()` because the call would pass
+                    // `arguments` as `this` to the callee.
+                    if self.is_virtual_access(c.function()) {
+                        return false;
+                    }
+                    self.check_expr(c.function()) && c.args().iter().all(|a| self.check_expr(a))
+                }
+                Expression::New(n) => {
+                    self.check_expr(n.call().function())
+                        && n.call().args().iter().all(|a| self.check_expr(a))
+                }
+                Expression::ArrayLiteral(a) => a
+                    .as_ref()
+                    .iter()
+                    .all(|e| e.as_ref().is_none_or(|e| self.check_expr(e))),
+                _ => false,
+            }
+        }
+
+        fn check_stmt(&mut self, stmt: &Statement, top_level: bool) -> bool {
+            match stmt {
+                Statement::Empty => true,
+                Statement::Var(var) => {
+                    for v in var.0.as_ref() {
+                        let Binding::Identifier(id) = v.binding() else {
+                            return false;
+                        };
+                        if id.sym() == Sym::ARGUMENTS {
+                            return false;
+                        }
+                        if top_level
+                            && self.alias.is_none()
+                            && !self.alias_inited
+                            && let Some(init) = v.init()
+                            && let Expression::Identifier(rhs) = init.flatten()
+                            && rhs.sym() == Sym::ARGUMENTS
+                        {
+                            self.alias = Some(id.sym());
+                            self.alias_inited = true;
+                            continue;
+                        }
+                        if !self.check_binding_not_target(v.binding()) {
+                            return false;
+                        }
+                        if let Some(init) = v.init()
+                            && !self.check_expr(init)
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                Statement::Expression(e) => self.check_expr(e),
+                Statement::Return(r) => r.target().is_none_or(|e| self.check_expr(e)),
+                Statement::Throw(t) => self.check_expr(t.target()),
+                Statement::Break(_) | Statement::Continue(_) => true,
+                Statement::Block(b) => b
+                    .statement_list()
+                    .statements()
+                    .iter()
+                    .all(|item| self.check_item(item, false)),
+                Statement::If(i) => {
+                    self.check_expr(i.cond())
+                        && self.check_stmt(i.body(), false)
+                        && i.else_node().is_none_or(|e| self.check_stmt(e, false))
+                }
+                Statement::WhileLoop(w) => {
+                    self.check_expr(w.condition()) && self.check_stmt(w.body(), false)
+                }
+                Statement::DoWhileLoop(w) => {
+                    self.check_stmt(w.body(), false) && self.check_expr(w.cond())
+                }
+                Statement::ForLoop(f) => {
+                    let init_ok = match f.init() {
+                        None => true,
+                        Some(ForLoopInitializer::Expression(e)) => self.check_expr(e),
+                        Some(ForLoopInitializer::Var(v)) => v.0.as_ref().iter().all(|decl| {
+                            self.check_binding_not_target(decl.binding())
+                                && decl.init().is_none_or(|e| self.check_expr(e))
+                        }),
+                        Some(ForLoopInitializer::Lexical(lex)) => lex
+                            .declaration()
+                            .variable_list()
+                            .as_ref()
+                            .iter()
+                            .all(|decl| {
+                                self.check_binding_not_target(decl.binding())
+                                    && decl.init().is_none_or(|e| self.check_expr(e))
+                            }),
+                    };
+                    init_ok
+                        && f.condition().is_none_or(|e| self.check_expr(e))
+                        && f.final_expr().is_none_or(|e| self.check_expr(e))
+                        && self.check_stmt(f.body(), false)
+                }
+                Statement::Switch(s) => self.check_switch(s),
+                Statement::Labelled(l) => match l.item() {
+                    boa_ast::statement::LabelledItem::Statement(s) => self.check_stmt(s, false),
+                    boa_ast::statement::LabelledItem::FunctionDeclaration(_) => false,
+                },
+                _ => false,
+            }
+        }
+
+        fn check_switch(&mut self, s: &Switch) -> bool {
+            if !self.check_expr(s.val()) {
+                return false;
+            }
+            for case in s.cases() {
+                if let Some(cond) = case.condition()
+                    && !self.check_expr(cond)
+                {
+                    return false;
+                }
+                if !case
+                    .body()
+                    .statements()
+                    .iter()
+                    .all(|item| self.check_item(item, false))
+                {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn check_item(&mut self, item: &StatementListItem, top_level: bool) -> bool {
+            match item {
+                StatementListItem::Statement(stmt) => self.check_stmt(stmt, top_level),
+                StatementListItem::Declaration(decl) => match decl.as_ref() {
+                    Declaration::Lexical(lex) => lex.variable_list().as_ref().iter().all(|decl| {
+                        self.check_binding_not_target(decl.binding())
+                            && decl.init().is_none_or(|e| self.check_expr(e))
+                    }),
+                    _ => false,
+                },
+            }
+        }
+    }
+
+    let mut checker = Checker {
+        interner,
+        alias: None,
+        alias_seen_before_init: false,
+        alias_inited: false,
+        saw_arguments_use: false,
+    };
+
+    for item in body.statement_list().statements() {
+        if !checker.check_item(item, true) {
+            return None;
+        }
+    }
+
+    if checker.alias_seen_before_init || !checker.saw_arguments_use {
+        return None;
+    }
+
+    // If an alias was discovered after earlier statements, ensure those earlier statements
+    // did not also reference `alias` before its initializer.
+    if let Some(alias_sym) = checker.alias {
+        let mut recheck = Checker {
+            interner,
+            alias: Some(alias_sym),
+            alias_seen_before_init: false,
+            alias_inited: false,
+            saw_arguments_use: false,
+        };
+        for item in body.statement_list().statements() {
+            if let StatementListItem::Statement(stmt) = item
+                && let Statement::Var(var) = stmt.as_ref()
+                && var.0.as_ref().iter().any(|v| {
+                    matches!(v.binding(), Binding::Identifier(id) if id.sym() == alias_sym)
+                        && v.init().is_some_and(|e| {
+                            matches!(e.flatten(), Expression::Identifier(rhs) if rhs.sym() == Sym::ARGUMENTS)
+                        })
+                })
+            {
+                recheck.alias_inited = true;
+                continue;
+            }
+            if !recheck.check_item(item, false) {
+                return None;
+            }
+        }
+    }
+
+    Some(checker.alias)
 }

@@ -606,6 +606,12 @@ pub struct ByteCompiler<'ctx> {
     /// Used to determine if a we emitted a `CreateUnmappedArgumentsObject` opcode
     pub(crate) emitted_mapped_arguments_object_opcode: bool,
 
+    /// When true, this 0-parameter function reads `arguments.length` / `arguments[i]` directly
+    /// from the call frame without allocating a `MappedArguments`/`UnmappedArguments` object.
+    pub(crate) virtual_arguments: bool,
+    /// Optional single immutable `var alias = arguments;` identifier sym folded into virtual arguments.
+    pub(crate) virtual_arguments_alias: Option<Sym>,
+
     pub(crate) interner: &'ctx mut Interner,
     pub(crate) lazy_interner: Option<LazyInterner>,
     spanned_source_text: SpannedSourceText,
@@ -737,6 +743,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             annex_b_function_names: Vec::new(),
             in_with,
             emitted_mapped_arguments_object_opcode: false,
+            virtual_arguments: false,
+            virtual_arguments_alias: None,
 
             global_lexs: Vec::new(),
             global_fns: Vec::new(),
@@ -1783,6 +1791,48 @@ impl<'ctx> ByteCompiler<'ctx> {
             Access::Property { access } => match access {
                 PropertyAccess::Simple(access) => {
                     let mut compiler = self.position_guard(access.field());
+
+                    if compiler.virtual_arguments
+                        && let Expression::Identifier(target_ident) = access.target().flatten()
+                        && (target_ident.sym() == Sym::ARGUMENTS
+                            || compiler.virtual_arguments_alias == Some(target_ident.sym()))
+                    {
+                        let zero = RegisterOperand::from(0u32);
+                        match access.field() {
+                            PropertyAccessField::Const(ident)
+                                if compiler.interner().resolve_expect(ident.sym()).utf8()
+                                    == Some("length") =>
+                            {
+                                compiler.bytecode.emit_prop_arith(
+                                    crate::vm::opcode::PropArith::KIND_GET_ARGUMENTS_LENGTH,
+                                    dst.variable(),
+                                    zero,
+                                    0u32.into(),
+                                    zero,
+                                    0u32.into(),
+                                    zero,
+                                    zero,
+                                );
+                                return;
+                            }
+                            PropertyAccessField::Expr(expr) => {
+                                compiler.compile_expr_operand(expr, |compiler, key_op| {
+                                    compiler.bytecode.emit_prop_arith(
+                                        crate::vm::opcode::PropArith::KIND_GET_ARGUMENT_BY_VAL,
+                                        dst.variable(),
+                                        zero,
+                                        0u32.into(),
+                                        zero,
+                                        0u32.into(),
+                                        key_op,
+                                        zero,
+                                    );
+                                });
+                                return;
+                            }
+                            PropertyAccessField::Const(_) => {}
+                        }
+                    }
 
                     if let PropertyAccessField::Const(ident) = access.field()
                         && matches!(access.target().flatten(), Expression::This(_))
@@ -2895,6 +2945,14 @@ impl<'ctx> ByteCompiler<'ctx> {
         for variable in decl.0.as_ref() {
             match variable.binding() {
                 Binding::Identifier(ident) => {
+                    if self.virtual_arguments
+                        && self.virtual_arguments_alias == Some(ident.sym())
+                        && let Some(expr) = variable.init()
+                        && let Expression::Identifier(rhs_id) = expr.flatten()
+                        && rhs_id.sym() == Sym::ARGUMENTS
+                    {
+                        continue;
+                    }
                     let ident = ident.to_js_string(self.interner());
                     if let Some(expr) = variable.init() {
                         let binding = self.lexical_scope.get_identifier_reference(ident.clone());
@@ -3606,11 +3664,32 @@ impl<'ctx> ByteCompiler<'ctx> {
                 }
             }
             expr => {
-                let value = self.register_allocator.alloc();
-                self.compile_expr(expr, &value);
-                self.push_from_register(&CallFrame::undefined_register());
-                self.push_from_register(&value);
-                self.register_allocator.dealloc(value);
+                if kind == CallKind::New
+                    && !self.in_with
+                    && let Expression::Identifier(ident) = expr
+                {
+                    let name = self.resolve_identifier_expect(*ident);
+                    let binding = self.lexical_scope.get_identifier_reference(name);
+                    if let BindingKind::Global(index) = self.get_binding(&binding) {
+                        let ic_index = self.ic.len() as u32;
+                        let name = self.bindings[index as usize].name().clone();
+                        self.ic.push(InlineCache::new(name));
+                        self.bytecode
+                            .emit_push_global_func(index.into(), ic_index.into());
+                    } else {
+                        let value = self.register_allocator.alloc();
+                        self.compile_expr(expr, &value);
+                        self.push_from_register(&CallFrame::undefined_register());
+                        self.push_from_register(&value);
+                        self.register_allocator.dealloc(value);
+                    }
+                } else {
+                    let value = self.register_allocator.alloc();
+                    self.compile_expr(expr, &value);
+                    self.push_from_register(&CallFrame::undefined_register());
+                    self.push_from_register(&value);
+                    self.register_allocator.dealloc(value);
+                }
             }
         }
 
@@ -4443,6 +4522,363 @@ impl<'ctx> ByteCompiler<'ctx> {
                     }
                 {
                     LeafFastPath::GuardArgStrictEqEnv { arg_idx, bind_idx }
+                } else if param_count == 1
+                    && rem.len() >= 41
+                    && (rem[0] == Opcode::Move as u8 || rem[0] == Opcode::MoveTake as u8)
+                    && rem[9] == Opcode::TypeOf as u8
+                    && rem[14] == Opcode::StoreLiteral as u8
+                    && rem[23] == Opcode::StrictEq as u8
+                    && rem[36] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 5) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 1) == read_u32_at(entry_pc + 10)
+                    && read_u32_at(entry_pc + 24) == read_u32_at(entry_pc + 37)
+                    && {
+                        let r_t = read_u32_at(entry_pc + 1);
+                        let r_s = read_u32_at(entry_pc + 15);
+                        let lhs = read_u32_at(entry_pc + 28);
+                        let rhs = read_u32_at(entry_pc + 32);
+                        (lhs == r_t && rhs == r_s) || (lhs == r_s && rhs == r_t)
+                    }
+                    && let Some(ty) = self
+                        .constants
+                        .get(read_u32_at(entry_pc + 19) as usize)
+                        .and_then(|c| match c {
+                            Constant::String(s) => {
+                                if s == &crate::js_str!("number") {
+                                    Some(0u8)
+                                } else if s == &crate::js_str!("string") {
+                                    Some(1u8)
+                                } else if s == &crate::js_str!("boolean") {
+                                    Some(2u8)
+                                } else if s == &crate::js_str!("undefined") {
+                                    Some(3u8)
+                                } else if s == &crate::js_str!("object") {
+                                    Some(4u8)
+                                } else if s == &crate::js_str!("function") {
+                                    Some(5u8)
+                                } else if s == &crate::js_str!("symbol") {
+                                    Some(6u8)
+                                } else if s == &crate::js_str!("bigint") {
+                                    Some(7u8)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        })
+                {
+                    LeafFastPath::ReturnTypeOfArgEq { ty }
+                } else if param_count >= 2
+                    && rem.len() >= 22
+                    && rem[0] == Opcode::StrictEq as u8
+                    && rem[13] == Opcode::LogicalOr as u8
+                    && {
+                        let r_d = read_u32_at(entry_pc + 1);
+                        let lhs = read_u32_at(entry_pc + 5);
+                        let rhs = read_u32_at(entry_pc + 9);
+                        let p0 = u32::from(param_regs[0]);
+                        let p1 = u32::from(param_regs[1]);
+                        let args_match = (lhs == p0 && rhs == p1) || (lhs == p1 && rhs == p0);
+                        if args_match && read_u32_at(entry_pc + 18) == r_d {
+                            let mut cur = read_u32_at(entry_pc + 14) as usize;
+                            let mut reaches_ret = false;
+                            for _ in 0..8 {
+                                if cur + 5 <= bytes.len()
+                                    && bytes[cur] == Opcode::ReturnValue as u8
+                                    && read_u32_at(cur + 1) == r_d
+                                {
+                                    reaches_ret = true;
+                                    break;
+                                }
+                                if cur + 9 <= bytes.len()
+                                    && bytes[cur] == Opcode::LogicalOr as u8
+                                    && read_u32_at(cur + 5) == r_d
+                                {
+                                    cur = read_u32_at(cur + 1) as usize;
+                                } else {
+                                    break;
+                                }
+                            }
+                            reaches_ret
+                        } else {
+                            false
+                        }
+                    }
+                {
+                    LeafFastPath::ReturnTrueIfArgsStrictEq
+                } else if param_count == 2
+                    && rem.len() >= 94
+                    && rem[0] == Opcode::IncrementLoopIteration as u8
+                    && rem[1] == Opcode::StoreNull as u8
+                    && rem[6] == Opcode::StrictNotEq as u8
+                    && rem[19] == Opcode::JumpIfFalse as u8
+                    && rem[28] == Opcode::GetPropertyByName as u8
+                    && rem[41] == Opcode::GetPropertyByName as u8
+                    && rem[54] == Opcode::StrictEq as u8
+                    && rem[67] == Opcode::JumpIfFalse as u8
+                    && rem[76] == Opcode::GetPropertyByName as u8
+                    && rem[89] == Opcode::ReturnValue as u8
+                    && let Some((key_arg, list_arg, head_ic, key_ic, next_ic, not_found)) = {
+                        let r_null = read_u32_at(entry_pc + 2);
+                        let r_c = read_u32_at(entry_pc + 7);
+                        let ne_l = read_u32_at(entry_pc + 11);
+                        let ne_r = read_u32_at(entry_pc + 15);
+                        let p0 = u32::from(param_regs[0]);
+                        let p1 = u32::from(param_regs[1]);
+                        let list_pair = if ne_l == r_null && ne_r == p1 {
+                            Some((0u8, 1u8, p0, p1))
+                        } else if ne_r == r_null && ne_l == p1 {
+                            Some((0u8, 1u8, p0, p1))
+                        } else if ne_l == r_null && ne_r == p0 {
+                            Some((1u8, 0u8, p1, p0))
+                        } else if ne_r == r_null && ne_l == p0 {
+                            Some((1u8, 0u8, p1, p0))
+                        } else {
+                            None
+                        };
+                        list_pair.and_then(|(key_arg, list_arg, r_o, r_al)| {
+                            let exit_pc = read_u32_at(entry_pc + 20) as usize;
+                            let r_h1 = read_u32_at(entry_pc + 29);
+                            let r_k = read_u32_at(entry_pc + 42);
+                            let r_eq = read_u32_at(entry_pc + 55);
+                            let eq_l = read_u32_at(entry_pc + 59);
+                            let eq_r = read_u32_at(entry_pc + 63);
+                            let skip_pc = read_u32_at(entry_pc + 68) as usize;
+                            let r_ret = read_u32_at(entry_pc + 77);
+                            if read_u32_at(entry_pc + 24) != r_c
+                                || read_u32_at(entry_pc + 33) != r_al
+                                || read_u32_at(entry_pc + 46) != r_h1
+                                || !((eq_l == r_k && eq_r == r_o) || (eq_l == r_o && eq_r == r_k))
+                                || read_u32_at(entry_pc + 72) != r_eq
+                                || read_u32_at(entry_pc + 81) != r_al
+                                || read_u32_at(entry_pc + 90) != r_ret
+                            {
+                                return None;
+                            }
+                            let head_ic = u16::try_from(read_u32_at(entry_pc + 37)).ok()?;
+                            let key_ic = u16::try_from(read_u32_at(entry_pc + 50)).ok()?;
+                            let head_ic2 = read_u32_at(entry_pc + 85) as usize;
+                            if ic.get(head_ic2)?.name != ic.get(usize::from(head_ic))?.name {
+                                return None;
+                            }
+                            let next_ic = if skip_pc + 18 <= bytes.len()
+                                && bytes[skip_pc] == Opcode::GetPropertyByName as u8
+                                && read_u32_at(skip_pc + 1) == r_al
+                                && read_u32_at(skip_pc + 5) == r_al
+                                && bytes[skip_pc + 13] == Opcode::Jump as u8
+                                && read_u32_at(skip_pc + 14) as usize == entry_pc
+                            {
+                                u16::try_from(read_u32_at(skip_pc + 9)).ok()?
+                            } else if skip_pc + 27 <= bytes.len()
+                                && bytes[skip_pc] == Opcode::GetPropertyByName as u8
+                                && read_u32_at(skip_pc + 5) == r_al
+                                && (bytes[skip_pc + 13] == Opcode::Move as u8
+                                    || bytes[skip_pc + 13] == Opcode::MoveTake as u8)
+                                && read_u32_at(skip_pc + 14) == r_al
+                                && read_u32_at(skip_pc + 18) == read_u32_at(skip_pc + 1)
+                                && bytes[skip_pc + 22] == Opcode::Jump as u8
+                                && read_u32_at(skip_pc + 23) as usize == entry_pc
+                            {
+                                u16::try_from(read_u32_at(skip_pc + 9)).ok()?
+                            } else {
+                                return None;
+                            };
+                            if exit_pc + 10 > bytes.len()
+                                || bytes[exit_pc + 5] != Opcode::ReturnValue as u8
+                                || read_u32_at(exit_pc + 1) != read_u32_at(exit_pc + 6)
+                            {
+                                return None;
+                            }
+                            let not_found = if bytes[exit_pc] == Opcode::StoreFalse as u8 {
+                                0u8
+                            } else if bytes[exit_pc] == Opcode::StoreNull as u8 {
+                                1u8
+                            } else if bytes[exit_pc] == Opcode::StoreUndefined as u8 {
+                                2u8
+                            } else {
+                                return None;
+                            };
+                            Some((key_arg, list_arg, head_ic, key_ic, next_ic, not_found))
+                        })
+                    }
+                {
+                    LeafFastPath::AssocListLookup {
+                        key_arg,
+                        list_arg,
+                        head_ic,
+                        key_ic,
+                        next_ic,
+                        not_found,
+                    }
+                } else if param_count == 2
+                    && rem.len() >= 35
+                    && rem[0] == Opcode::GetNameGlobal as u8
+                    && rem[13] == Opcode::InstanceOf as u8
+                    && (rem[26] == Opcode::JumpIfTrue as u8 || rem[26] == Opcode::JumpIfFalse as u8)
+                    && let Some((first_arg, ctor_ic, prop_ic0, prop_ic1)) =
+                        {
+                            let p0 = u32::from(param_regs[0]);
+                            let p1 = u32::from(param_regs[1]);
+                            let is_ret_false = |pos: usize| -> bool {
+                                pos + 10 <= bytes.len()
+                                    && bytes[pos] == Opcode::StoreFalse as u8
+                                    && bytes[pos + 5] == Opcode::ReturnValue as u8
+                                    && read_u32_at(pos + 1) == read_u32_at(pos + 6)
+                            };
+                            let r_i1 = read_u32_at(entry_pc + 1);
+                            let bind1 = read_u32_at(entry_pc + 5) as usize;
+                            let ic1 = read_u32_at(entry_pc + 9);
+                            let lhs1 = read_u32_at(entry_pc + 18);
+                            if read_u32_at(entry_pc + 14) == r_i1
+                                && read_u32_at(entry_pc + 22) == r_i1
+                                && read_u32_at(entry_pc + 31) == r_i1
+                                && bindings.get(bind1).is_some_and(|b| b.is_global())
+                                && (lhs1 == p0 || lhs1 == p1)
+                                && let Ok(ctor_ic_u16) = u16::try_from(ic1)
+                            {
+                                let first_arg = u8::from(lhs1 == p1);
+                                let second_reg = if first_arg == 0 { p1 } else { p0 };
+                                if rem[26] == Opcode::JumpIfTrue as u8 {
+                                    // Pattern A (`one_way_unify1`-style):
+                                    // if (!(arg[first] instanceof C)) { ... }
+                                    // else if (!(arg[second] instanceof C)) return false;
+                                    // else if (arg0.<p> === arg1.<p>) { ... } else return false;
+                                    let e1 = read_u32_at(entry_pc + 27) as usize;
+                                    if e1 + 45 <= bytes.len()
+                                        && bytes[e1] == Opcode::GetNameGlobal as u8
+                                        && bytes[e1 + 13] == Opcode::InstanceOf as u8
+                                        && bytes[e1 + 26] == Opcode::JumpIfTrue as u8
+                                        && is_ret_false(e1 + 35)
+                                    {
+                                        let r_i2 = read_u32_at(e1 + 1);
+                                        let ic2 = read_u32_at(e1 + 9) as usize;
+                                        let e2 = read_u32_at(e1 + 27) as usize;
+                                        if read_u32_at(e1 + 14) == r_i2
+                                        && read_u32_at(e1 + 18) == second_reg
+                                        && read_u32_at(e1 + 22) == r_i2
+                                        && read_u32_at(e1 + 31) == r_i2
+                                        && ic.get(ic2).map(|x| &x.name)
+                                            == ic.get(ic1 as usize).map(|x| &x.name)
+                                        && e2 + 39 <= bytes.len()
+                                        && bytes[e2] == Opcode::PropArith as u8
+                                        && bytes[e2 + 1]
+                                            == crate::vm::opcode::PropArith::KIND_STRICT_EQ_PROPS
+                                        && bytes[e2 + 30] == Opcode::JumpIfFalse as u8
+                                        && read_u32_at(e2 + 2) == read_u32_at(e2 + 35)
+                                        && is_ret_false(read_u32_at(e2 + 31) as usize)
+                                    {
+                                        let o1 = read_u32_at(e2 + 6);
+                                        let pic1 = read_u32_at(e2 + 10);
+                                        let o2 = read_u32_at(e2 + 14);
+                                        let pic2 = read_u32_at(e2 + 18);
+                                        if o1 == p0 && o2 == p1 {
+                                            u16::try_from(pic1).ok().zip(u16::try_from(pic2).ok())
+                                                .map(|(p_ic0, p_ic1)| {
+                                                    (first_arg, ctor_ic_u16, p_ic0, p_ic1)
+                                                })
+                                        } else if o1 == p1 && o2 == p0 {
+                                            u16::try_from(pic2).ok().zip(u16::try_from(pic1).ok())
+                                                .map(|(p_ic0, p_ic1)| {
+                                                    (first_arg, ctor_ic_u16, p_ic0, p_ic1)
+                                                })
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    // Pattern B (`is_term_equal`-style):
+                                    // if (arg[first] instanceof C) {
+                                    //   if (arg[second] instanceof C) {
+                                    //     if ((r1 = arg0.<p>, r2 = arg1.<p>, r1 === r2) !== false) ...
+                                    //     else return false;
+                                    //   } else return false;
+                                    // } else ...
+                                    let e1 = entry_pc + 35;
+                                    if e1 + 101 <= bytes.len()
+                                        && bytes[e1] == Opcode::GetNameGlobal as u8
+                                        && bytes[e1 + 13] == Opcode::InstanceOf as u8
+                                        && bytes[e1 + 26] == Opcode::JumpIfFalse as u8
+                                        && is_ret_false(read_u32_at(e1 + 27) as usize)
+                                    {
+                                        let r_i2 = read_u32_at(e1 + 1);
+                                        let ic2 = read_u32_at(e1 + 9) as usize;
+                                        let e2 = e1 + 35;
+                                        if read_u32_at(e1 + 14) == r_i2
+                                            && read_u32_at(e1 + 18) == second_reg
+                                            && read_u32_at(e1 + 22) == r_i2
+                                            && read_u32_at(e1 + 31) == r_i2
+                                            && ic.get(ic2).map(|x| &x.name)
+                                                == ic.get(ic1 as usize).map(|x| &x.name)
+                                            && bytes[e2] == Opcode::GetPropertyByName as u8
+                                            && bytes[e2 + 13] == Opcode::GetPropertyByName as u8
+                                            && bytes[e2 + 26] == Opcode::StrictEq as u8
+                                            && bytes[e2 + 39] == Opcode::StoreFalse as u8
+                                            && bytes[e2 + 44] == Opcode::StrictNotEq as u8
+                                            && bytes[e2 + 57] == Opcode::JumpIfFalse as u8
+                                            && is_ret_false(read_u32_at(e2 + 58) as usize)
+                                        {
+                                            let r1 = read_u32_at(e2 + 1);
+                                            let o1 = read_u32_at(e2 + 5);
+                                            let pic1 = read_u32_at(e2 + 9);
+                                            let r2 = read_u32_at(e2 + 14);
+                                            let o2 = read_u32_at(e2 + 18);
+                                            let pic2 = read_u32_at(e2 + 22);
+                                            let r_eq = read_u32_at(e2 + 27);
+                                            let eq_l = read_u32_at(e2 + 31);
+                                            let eq_r = read_u32_at(e2 + 35);
+                                            let r_fl = read_u32_at(e2 + 40);
+                                            let r_ne = read_u32_at(e2 + 45);
+                                            let ne_l = read_u32_at(e2 + 49);
+                                            let ne_r = read_u32_at(e2 + 53);
+                                            if ((eq_l == r1 && eq_r == r2)
+                                                || (eq_l == r2 && eq_r == r1))
+                                                && ((ne_l == r_eq && ne_r == r_fl)
+                                                    || (ne_l == r_fl && ne_r == r_eq))
+                                                && read_u32_at(e2 + 62) == r_ne
+                                            {
+                                                if o1 == p0 && o2 == p1 {
+                                                    u16::try_from(pic1)
+                                                        .ok()
+                                                        .zip(u16::try_from(pic2).ok())
+                                                        .map(|(p_ic0, p_ic1)| {
+                                                            (first_arg, ctor_ic_u16, p_ic0, p_ic1)
+                                                        })
+                                                } else if o1 == p1 && o2 == p0 {
+                                                    u16::try_from(pic2)
+                                                        .ok()
+                                                        .zip(u16::try_from(pic1).ok())
+                                                        .map(|(p_ic0, p_ic1)| {
+                                                            (first_arg, ctor_ic_u16, p_ic0, p_ic1)
+                                                        })
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                {
+                    LeafFastPath::GuardPairHeadEq {
+                        first_arg,
+                        ctor_ic,
+                        prop_ic0,
+                        prop_ic1,
+                    }
                 } else {
                     LeafFastPath::None
                 }

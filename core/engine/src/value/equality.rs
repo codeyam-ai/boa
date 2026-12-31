@@ -31,26 +31,22 @@ impl JsValue {
     ///
     /// This method is executed when doing strict equality comparisons with the `===` operator.
     /// For more information, check <https://tc39.es/ecma262/#sec-strict-equality-comparison>.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     #[must_use]
     pub fn strict_equals(&self, other: &Self) -> bool {
-        // Fast path: identical values and int32 pairs need no type dispatch.
+        // Fast path: identical bits, non-float mismatched tags, and int32 pairs need no type dispatch.
         if let Some(equal) = self.0.strict_equals_by_bits(&other.0) {
             return equal;
-        }
-        // Inline fast path for two strings: length mismatch rejects immediately without
-        // entering `#[inline(never)] strict_equals_slow`.
-        if let (Some(a), Some(b)) = (self.as_string(), other.as_string()) {
-            return a.len() == b.len() && a == b;
         }
         self.strict_equals_slow(other)
     }
 
     #[inline(never)]
     fn strict_equals_slow(&self, other: &Self) -> bool {
-        // Zero-clone fast path for two strings (avoids cloning via `variant()` twice).
-        if let (Some(a), Some(b)) = (self.as_string(), other.as_string()) {
-            return a == b;
+        // Zero-clone fast path for two strings (avoids refcount traffic on both strings).
+        if let (Some(a), Some(b)) = (self.0.as_string_borrowed(), other.0.as_string_borrowed()) {
+            return a.len() == b.len() && *a == *b;
         }
         // 1. If Type(x) is different from Type(y), return false.
         if self.get_type() != other.get_type() {

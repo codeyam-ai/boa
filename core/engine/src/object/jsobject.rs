@@ -142,11 +142,68 @@ impl JsObject {
 // implementation of `Debug` for `JsObject` could easily cause stack overflows,
 // so we have to force our users to debug the `JsObject` instead.
 #[allow(missing_debug_implementations)]
-#[derive(Trace, Finalize)]
+#[derive(Finalize)]
 pub(crate) struct VTableObject<T: NativeObject + ?Sized> {
-    #[unsafe_ignore_trace]
     vtable: &'static InternalObjectMethods,
     object: GcRefCell<Object<T>>,
+}
+
+// SAFETY: `vtable` is a `'static` function-pointer table with no GC handles;
+// all GC state resides in `object`.
+unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        self.object.value_has_custom_finalizer()
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        self.object.value_needs_finalize()
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace(&self, tracer: &mut boa_gc::Tracer) {
+        unsafe { self.object.trace(tracer) };
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace_non_roots(&self) {
+        unsafe { self.object.trace_non_roots() };
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn run_finalizer(&self) {
+        Finalize::finalize(self);
+        self.object.run_finalizer();
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn sweep_drop_in_place(&mut self) {
+        // SAFETY: `vtable` is a `'static` reference (no drop); forward directly to `object`.
+        unsafe {
+            self.object.sweep_drop_in_place();
+        }
+    }
 }
 
 impl JsObject {
@@ -332,7 +389,8 @@ impl JsObject {
 
     /// Creates a new object directly with a pre-resolved [`Shape`], pre-populated
     /// property storage, and object data.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn from_shape_storage_and_data<T: NativeObject>(
         shape: super::Shape,
         storage: super::ObjectStorage,

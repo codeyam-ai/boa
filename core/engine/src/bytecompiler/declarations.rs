@@ -982,7 +982,7 @@ impl ByteCompiler<'_> {
         }
 
         if arguments_object_needed {
-            arguments_object_needed = scopes.arguments_object_accessed();
+            arguments_object_needed = scopes.arguments_object_accessed() && !self.virtual_arguments;
         }
 
         // 19-20
