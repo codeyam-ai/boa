@@ -991,3 +991,70 @@ fn prop_key_cache_no_aba_on_temporary_strings_and_holey_array_iter() {
         TestAction::assert_eq("forOfRes[3] === Infinity", true),
     ]);
 }
+
+#[test]
+fn fast_method_ic_generator_and_async_direct_ret() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            // Own-property generator called repeatedly inside a `yield*` loop (ARES-6 Basic pattern).
+            const Ops = {};
+            Ops.Emit = function* (state) {
+                yield state.prefix + this.val;
+            };
+            Ops.Bump = function* (state) {
+                state.count += this.delta;
+            };
+            function* runProgram(stmts, state) {
+                for (let i = 0; i < stmts.length; i++) {
+                    const s = stmts[i];
+                    if (s == null || s.process == null) continue;
+                    yield* s.process(state);
+                }
+            }
+            const stmts = [
+                { process: Ops.Bump, delta: 1 },
+                { process: Ops.Emit, val: 10 },
+                { process: Ops.Bump, delta: 2 },
+                { process: Ops.Emit, val: 20 },
+                { process: Ops.Bump, delta: 3 },
+                { process: Ops.Emit, val: 30 },
+            ];
+            const state = { prefix: "v:", count: 0 };
+            const out = [...runProgram(stmts, state)].join(",");
+
+            // Prototype generator method called repeatedly via CallMethod0/CallMethod1.
+            class ProtoGen {
+                *gen0() { yield 1; yield 2; }
+                *gen1(x) { yield x; yield x + 1; }
+            }
+            const pg = new ProtoGen();
+            let protoSum = 0;
+            for (let i = 0; i < 6; i++) {
+                pg.gen0(); // discarded return
+                for (const v of pg.gen0()) protoSum += v;
+                for (const v of pg.gen1(i)) protoSum += v;
+            }
+
+            // Own-property and prototype async methods called repeatedly via CallMethod1.
+            const asyncObj = {
+                async f(x) { return await Promise.resolve(x * 2); }
+            };
+            class ProtoAsync {
+                async g(x) { return await Promise.resolve(x + 10); }
+            }
+            const pa = new ProtoAsync();
+            let asyncSum = 0;
+            for (let i = 0; i < 6; i++) {
+                asyncObj.f(i).then((v) => { asyncSum += v; });
+                pa.g(i).then((v) => { asyncSum += v; });
+            }
+        "#}),
+        TestAction::inspect_context(|ctx| {
+            ctx.run_jobs().unwrap();
+        }),
+        TestAction::assert_eq("out", js_str!("v:10,v:20,v:30")),
+        TestAction::assert_eq("state.count", JsValue::new(6)),
+        TestAction::assert_eq("protoSum", JsValue::new(54)),
+        TestAction::assert_eq("asyncSum", JsValue::new(105)),
+    ]);
+}

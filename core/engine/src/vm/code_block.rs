@@ -69,7 +69,9 @@ impl CodeBlockFlags {
     pub(crate) const SLOW_CALL_MASK: Self = Self::IS_LAZY
         .union(Self::IS_CLASS_CONSTRUCTOR)
         .union(Self::HAS_BINDING_IDENTIFIER)
-        .union(Self::HAS_FUNCTION_SCOPE);
+        .union(Self::HAS_FUNCTION_SCOPE)
+        .union(Self::IS_ASYNC)
+        .union(Self::IS_GENERATOR);
 
     /// Check if the [`CodeBlock`] has a function scope.
     #[must_use]

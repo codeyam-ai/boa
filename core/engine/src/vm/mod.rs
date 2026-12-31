@@ -1136,8 +1136,15 @@ impl Context {
             return ControlFlow::Break(CompletionRecord::Normal(result));
         }
 
-        self.vm.stack.push(result);
-        self.vm.pop_frame().expect("frame must exist");
+        let popped = self.vm.pop_frame().expect("frame must exist");
+        if popped.direct_ret_dst == CallFrame::DIRECT_RET_STACK {
+            self.vm.stack.push(result);
+        } else if popped.direct_ret_dst == CallFrame::DIRECT_RET_DISCARD {
+            drop(result);
+        } else {
+            let caller_rp = self.vm.frame().rp as usize;
+            self.vm.stack.stack[caller_rp + popped.direct_ret_dst as usize] = result;
+        }
         ControlFlow::Continue(())
     }
 
@@ -1387,7 +1394,9 @@ impl Context {
                         if code_flags.intersects(
                             CodeBlockFlags::IS_LAZY
                                 | CodeBlockFlags::IS_CLASS_CONSTRUCTOR
-                                | CodeBlockFlags::HAS_FUNCTION_SCOPE,
+                                | CodeBlockFlags::HAS_FUNCTION_SCOPE
+                                | CodeBlockFlags::IS_ASYNC
+                                | CodeBlockFlags::IS_GENERATOR,
                         ) || function.realm().addr() as usize != caller_realm_addr
                         {
                             return None;

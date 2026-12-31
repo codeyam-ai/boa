@@ -98,6 +98,7 @@ impl GeneratorContext {
         let mut stack = context.vm.stack.split_off_frame(&frame);
         frame.rp -= frame.fp;
         frame.fp = 0;
+        frame.direct_ret_dst = CallFrame::DIRECT_RET_STACK;
 
         // NOTE: Since we get a pre-built call frame with stack, and we reuse them.
         //       So we don't need to push the registers in subsequent calls.
