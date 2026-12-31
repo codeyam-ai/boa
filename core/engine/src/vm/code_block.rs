@@ -1275,6 +1275,20 @@ impl CodeBlock {
                 let ic2 = &self.ic[u32::from(*prop_ic2) as usize];
                 format!("dst:{dst}, prop_ic1:{ic1}, prop_ic2:{ic2}")
             }
+            Instruction::PropArith {
+                kind,
+                dst,
+                obj1,
+                ic1,
+                obj2,
+                ic2,
+                a,
+                b,
+            } => {
+                format!(
+                    "kind:{kind}, dst:{dst}, obj1:{obj1}, ic1:{ic1}, obj2:{obj2}, ic2:{ic2}, a:{a}, b:{b}"
+                )
+            }
             Instruction::GetPropertyByNameWithThis {
                 dst,
                 receiver,
@@ -1531,7 +1545,6 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved42 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

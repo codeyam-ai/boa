@@ -37,6 +37,41 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_binary(&mut self, binary: &Binary, dst: &Register) {
         match binary.op() {
             BinaryOp::Arithmetic(op) => {
+                // Fused `obj1.p1 op obj2.p2` -> `PropArith(KIND_{SUB,ADD,MUL}_PROPS)` when both
+                // targets are already-initialized local registers (no side effects in target eval).
+                if !self.in_with
+                    && let Some(kind) = match op {
+                        ArithmeticOp::Sub => Some(crate::vm::opcode::PropArith::KIND_SUB_PROPS),
+                        ArithmeticOp::Add => Some(crate::vm::opcode::PropArith::KIND_ADD_PROPS),
+                        ArithmeticOp::Mul => Some(crate::vm::opcode::PropArith::KIND_MUL_PROPS),
+                        _ => None,
+                    }
+                    && let Expression::PropertyAccess(
+                        boa_ast::expression::access::PropertyAccess::Simple(p1),
+                    ) = binary.lhs().flatten()
+                    && let boa_ast::expression::access::PropertyAccessField::Const(id1) = p1.field()
+                    && let Expression::PropertyAccess(
+                        boa_ast::expression::access::PropertyAccess::Simple(p2),
+                    ) = binary.rhs().flatten()
+                    && let boa_ast::expression::access::PropertyAccessField::Const(id2) = p2.field()
+                    && let Some((_, o1_op)) = self.try_local_reg(p1.target())
+                    && let Some((_, o2_op)) = self.try_local_reg(p2.target())
+                {
+                    let ic1 = self.push_ic_for_sym(id1.sym());
+                    let ic2 = self.push_ic_for_sym(id2.sym());
+                    let zero = RegisterOperand::from(0u32);
+                    self.bytecode.emit_prop_arith(
+                        kind,
+                        dst.variable(),
+                        o1_op,
+                        ic1.into(),
+                        o2_op,
+                        ic2.into(),
+                        zero,
+                        zero,
+                    );
+                    return;
+                }
                 // Fused `c + (a * b)` -> `AddMul(dst, c, a, b)`
                 // Fused `(a * b) + c` -> `MulAdd(dst, a, b, c)`
                 // Fused `c - (a * b)` -> `SubMul(dst, c, a, b)`

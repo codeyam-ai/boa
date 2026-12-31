@@ -1058,3 +1058,146 @@ fn fast_method_ic_generator_and_async_direct_ret() {
         TestAction::assert_eq("asyncSum", JsValue::new(105)),
     ]);
 }
+
+#[test]
+fn prop_arith_and_fast_math_f64_deopts_preserve_semantics() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function Body(x, y, z, vx, vy, vz, mass) {
+                this.x = x; this.y = y; this.z = z;
+                this.vx = vx; this.vy = vy; this.vz = vz;
+                this.mass = mass;
+            }
+            function stepPair(a, b, dt) {
+                var dx = a.x - b.x;
+                var dy = a.y - b.y;
+                var dz = a.z - b.z;
+                var dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                var mag = dt / (dist * dist * dist);
+                a.vx -= dx * b.mass * mag;
+                a.vy -= dy * b.mass * mag;
+                a.vz -= dz * b.mass * mag;
+                b.vx += dx * a.mass * mag;
+                b.vy += dy * a.mass * mag;
+                b.vz += dz * a.mass * mag;
+                a.x += dt * a.vx;
+                return dist;
+            }
+            var b1 = new Body(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0);
+            var b2 = new Body(3.0, 4.0, 0.0, 1.0, -1.0, 0.5, 4.0);
+            var d0 = stepPair(b1, b2, 0.1);
+            var d1 = stepPair(b1, b2, 0.1);
+            var warmOk = d0 === 5 && d1 > 0 && Number.isFinite(b1.x) && Number.isFinite(b2.vx);
+
+            // Aliasing `obj1 === obj2` (`body.x += dt * body.vx`) and self-referencing diff
+            var selfBody = new Body(1.5, 2.5, 3.5, 0.5, 1.5, -0.5, 1.0);
+            function advanceSelf(body, dt) {
+                body.x += dt * body.vx;
+                body.y += dt * body.vy;
+                body.z += dt * body.vz;
+            }
+            for (var i = 0; i < 4; i++) advanceSelf(selfBody, 2.0);
+            var aliasOk = selfBody.x === 5.5 && selfBody.y === 14.5 && selfBody.z === -0.5;
+
+            // Getter/setter deopts & evaluation order on PropArith compound assign
+            var order = [];
+            function runCompound(o1, o2, scale, factor) {
+                o1.v -= scale * o2.m * factor;
+            }
+            var plain1 = { v: 10.5 }, plain2 = { m: 2.0 };
+            runCompound(plain1, plain2, 1.5, 2.0); // 10.5 - 6 = 4.5
+            runCompound(plain1, plain2, 1.5, 2.0); // 4.5 - 6 = -1.5
+            var accObj1 = {
+                _v: 20,
+                get v() { order.push("get1"); return this._v; },
+                set v(x) { order.push("set1:" + x); this._v = x; }
+            };
+            var accObj2 = {
+                get m() { order.push("get2"); return 3; }
+            };
+            runCompound(accObj1, accObj2, { valueOf() { order.push("valA"); return 2; } }, { valueOf() { order.push("valB"); return 4; } });
+            var orderOk = plain1.v === -1.5 && accObj1._v === -4
+                && order.join(",") === "get1,get2,valA,valB,set1:-4";
+
+            // Non-writable strict-mode throw on PropArith compound write
+            function strictCompound(o, a) {
+                "use strict";
+                o.x += a;
+            }
+            var mutObj = { x: 1.5 };
+            strictCompound(mutObj, 2.5);
+            strictCompound(mutObj, 1.0);
+            var roObj = {};
+            Object.defineProperty(roObj, "x", { value: 5.0, writable: false });
+            var strictThrew = false;
+            try { strictCompound(roObj, 1.0); } catch (e) { strictThrew = e instanceof TypeError; }
+
+            // Array.length += 1 must keep exotic Array length semantics (excluded from PropArith)
+            var arrLen = [1, 2, 3];
+            function bumpLen(a, d) { a.length += d; }
+            bumpLen(arrLen, 2);
+            bumpLen(arrLen, -4);
+            var arrLenOk = arrLen.length === 1 && arrLen[0] === 1 && !(1 in arrLen);
+
+            // Prototype object mutation invalidates child IC
+            var protoBase = { k: 10.0 };
+            var child = Object.create(protoBase);
+            function readChild(c) { return c.k; }
+            function addProto(p, d) { p.k += d; }
+            var beforeProto = readChild(child) + readChild(child);
+            addProto(protoBase, 5.5);
+            addProto(protoBase, 4.5);
+            var afterProto = readChild(child);
+            var protoInvalidOk = beforeProto === 20 && afterProto === 20;
+
+            // `this.prop[idx]` with dense array, holey array + proto fallthrough, string, ReturnThisPropAt
+            function Holder(items) { this.items = items; }
+            Holder.prototype.at = function (i) { return this.items[i]; };
+            Holder.prototype.getAt = function (i) { var r = this.items[i]; return r; };
+            var hDense = new Holder([10, 20, 30]);
+            var hHoley = new Holder([1, , 3]);
+            var hStr = new Holder("abc");
+            Object.defineProperty(Array.prototype, "1", { value: 99, configurable: true });
+            var holeVal = hHoley.getAt(1);
+            delete Array.prototype[1];
+            var thisPropByValOk = hDense.at(2) === 30 && hDense.at(2) === 30
+                && hDense.getAt(1) === 20 && holeVal === 99 && hHoley.getAt(1) === undefined
+                && hStr.getAt(1) === "b";
+
+            // Math.sqrt(x*x + y*y + z*z) and unary Math.* fast path + deopts (overwrite, valueOf, shadow)
+            function norm3(dx, dy, dz) { return Math.sqrt(dx * dx + dy * dy + dz * dz); }
+            function unaryAbs(x) { return Math.abs(x); }
+            var n1 = norm3(3.0, 4.0, 0.0);
+            var n2 = norm3(1.0, 2.0, 2.0);
+            var aNeg0 = Object.is(unaryAbs(-0.0), 0.0) && Object.is(Math.sqrt(-0.0), -0.0);
+            // valueOf mutating Math.sqrt must still call the ORIGINAL Math.sqrt captured before args!
+            var origSqrt = Math.sqrt;
+            var customCalled = 0;
+            var evilX = { valueOf() { Math.sqrt = function () { customCalled++; return -999; }; return 3; } };
+            var evilRes = norm3(evilX, 4, 0);
+            var afterMutRes = norm3(3.0, 4.0, 0.0);
+            Math.sqrt = origSqrt;
+            var mathDeoptOk = n1 === 5 && n2 === 3 && aNeg0 && evilRes === 5 && afterMutRes === -999 && customCalled === 1;
+
+            // AddMul / SubMul with i32 overflow, f64, and -0.0
+            function fmaAdd(acc, a, b) { return acc + a * b; }
+            function fmaSub(acc, a, b) { return acc - a * b; }
+            var fmaOk = fmaAdd(1.5, 2.0, 3.0) === 7.5
+                && fmaSub(10.5, 2.0, 3.0) === 4.5
+                && fmaAdd(2147483647, 1, 1) === 2147483648
+                && fmaSub(-2147483648, 1, 1) === -2147483649
+                && Object.is(fmaAdd(-0.0, 0.0, -0.0), -0.0);
+        "#}),
+        TestAction::assert_eq("warmOk", true),
+        TestAction::assert_eq("aliasOk", true),
+        TestAction::assert_eq("orderOk", true),
+        TestAction::assert_eq("strictThrew", true),
+        TestAction::assert_eq("mutObj.x", JsValue::new(5.0)),
+        TestAction::assert_eq("roObj.x", JsValue::new(5.0)),
+        TestAction::assert_eq("arrLenOk", true),
+        TestAction::assert_eq("protoInvalidOk", true),
+        TestAction::assert_eq("thisPropByValOk", true),
+        TestAction::assert_eq("mathDeoptOk", true),
+        TestAction::assert_eq("fmaOk", true),
+    ]);
+}

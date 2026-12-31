@@ -483,6 +483,9 @@ impl NanBoxedValue {
 impl Clone for NanBoxedValue {
     #[inline(always)]
     fn clone(&self) -> Self {
+        #[cfg(target_pointer_width = "32")]
+        let half = self.half;
+        let ptr = self.ptr;
         let bits = self.value();
         if bits::is_pointer(bits) {
             if (bits & bits::MASK_KIND) == bits::MASK_OBJECT {
@@ -496,8 +499,8 @@ impl Clone for NanBoxedValue {
 
         Self {
             #[cfg(target_pointer_width = "32")]
-            half: self.half,
-            ptr: self.ptr,
+            half,
+            ptr,
         }
     }
 }

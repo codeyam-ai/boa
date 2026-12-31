@@ -1146,7 +1146,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         self.bytecode.emit_push_this_method_by_name(ic_index.into());
     }
 
-    fn push_ic_for_sym(&mut self, ident: Sym) -> u32 {
+    pub(crate) fn push_ic_for_sym(&mut self, ident: Sym) -> u32 {
         let ic_index = self.ic.len() as u32;
         let name_index = self.get_or_insert_name(ident);
         let Constant::String(ref name) = self.constants[name_index as usize].clone() else {
@@ -1813,6 +1813,27 @@ impl<'ctx> ByteCompiler<'ctx> {
                             });
                         }
                         PropertyAccessField::Expr(expr) => {
+                            if !compiler.in_with
+                                && let Expression::PropertyAccess(PropertyAccess::Simple(inner)) =
+                                    access.target().flatten()
+                                && let PropertyAccessField::Const(ident1) = inner.field()
+                                && matches!(inner.target().flatten(), Expression::This(_))
+                                && let Some((_, key_op)) = compiler.try_local_reg(expr)
+                            {
+                                let ic1 = compiler.push_ic_for_sym(ident1.sym());
+                                let zero = RegisterOperand::from(0u32);
+                                compiler.bytecode.emit_prop_arith(
+                                    crate::vm::opcode::PropArith::KIND_THIS_PROP_BY_VAL,
+                                    dst.variable(),
+                                    zero,
+                                    ic1.into(),
+                                    zero,
+                                    0u32.into(),
+                                    key_op,
+                                    zero,
+                                );
+                                return;
+                            }
                             let local_target = compiler.try_local_reg(access.target());
                             let can_borrow_target = local_target.is_some_and(|(sym_opt, _)| {
                                 sym_opt.is_none_or(|sym| !Self::expr_mutates_sym(expr, sym))
@@ -3320,6 +3341,101 @@ impl<'ctx> ByteCompiler<'ctx> {
             Callable::New(new) => (new.call(), CallKind::New),
         };
 
+        // Fused `Math.<unary>(x*x + y*y + z*z)` and `Math.<unary>(x)` -> `PropArith`
+        // (zero-refcount global+method lookup with exact spec-order fallback on any miss).
+        if kind == CallKind::Call
+            && !self.in_with
+            && call.args().len() == 1
+            && let CallResultDest::Register(dst_reg) = dst
+            && let Expression::PropertyAccess(PropertyAccess::Simple(simple)) =
+                call.function().flatten()
+            && let PropertyAccessField::Const(method_ident) = simple.field()
+            && let Expression::Identifier(global_ident) = simple.target().flatten()
+            && self.interner().resolve_expect(global_ident.sym()).utf8() == Some("Math")
+        {
+            let global_name = self.resolve_identifier_expect(*global_ident);
+            let global_binding = self.lexical_scope.get_identifier_reference(global_name);
+            if let BindingKind::Global(bind_idx) = self.get_binding(&global_binding) {
+                let arg0 = call.args()[0].flatten();
+                let mut sumsq3: Option<(RegisterOperand, RegisterOperand, RegisterOperand)> = None;
+                if let Expression::Binary(add2) = arg0
+                    && add2.op()
+                        == BinaryOp::Arithmetic(
+                            boa_ast::expression::operator::binary::ArithmeticOp::Add,
+                        )
+                    && let Expression::Binary(add1) = add2.lhs().flatten()
+                    && add1.op()
+                        == BinaryOp::Arithmetic(
+                            boa_ast::expression::operator::binary::ArithmeticOp::Add,
+                        )
+                    && let Expression::Binary(mx) = add1.lhs().flatten()
+                    && mx.op()
+                        == BinaryOp::Arithmetic(
+                            boa_ast::expression::operator::binary::ArithmeticOp::Mul,
+                        )
+                    && let Expression::Binary(my) = add1.rhs().flatten()
+                    && my.op()
+                        == BinaryOp::Arithmetic(
+                            boa_ast::expression::operator::binary::ArithmeticOp::Mul,
+                        )
+                    && let Expression::Binary(mz) = add2.rhs().flatten()
+                    && mz.op()
+                        == BinaryOp::Arithmetic(
+                            boa_ast::expression::operator::binary::ArithmeticOp::Mul,
+                        )
+                    && let Some((_, x1)) = self.try_local_reg(mx.lhs())
+                    && let Some((_, x2)) = self.try_local_reg(mx.rhs())
+                    && u32::from(x1) == u32::from(x2)
+                    && let Some((_, y1)) = self.try_local_reg(my.lhs())
+                    && let Some((_, y2)) = self.try_local_reg(my.rhs())
+                    && u32::from(y1) == u32::from(y2)
+                    && let Some((_, z1)) = self.try_local_reg(mz.lhs())
+                    && let Some((_, z2)) = self.try_local_reg(mz.rhs())
+                    && u32::from(z1) == u32::from(z2)
+                {
+                    sumsq3 = Some((x1, y1, z1));
+                }
+
+                if let Some((rx, ry, rz)) = sumsq3 {
+                    let mut compiler = self.position_guard(call);
+                    let global_ic = compiler.ic.len() as u32;
+                    let gname = compiler.bindings[bind_idx as usize].name().clone();
+                    compiler.ic.push(InlineCache::new(gname));
+                    let prop_ic = compiler.push_ic_for_sym(method_ident.sym());
+                    compiler.bytecode.emit_prop_arith(
+                        crate::vm::opcode::PropArith::KIND_CALL_GLOBAL_SUMSQ3,
+                        dst_reg.variable(),
+                        rx,
+                        global_ic.into(),
+                        ry,
+                        prop_ic.into(),
+                        rz,
+                        RegisterOperand::from(bind_idx),
+                    );
+                    return;
+                }
+                if let Some((_, a_op)) = self.try_local_reg(arg0) {
+                    let mut compiler = self.position_guard(call);
+                    let global_ic = compiler.ic.len() as u32;
+                    let gname = compiler.bindings[bind_idx as usize].name().clone();
+                    compiler.ic.push(InlineCache::new(gname));
+                    let prop_ic = compiler.push_ic_for_sym(method_ident.sym());
+                    let zero = RegisterOperand::from(0u32);
+                    compiler.bytecode.emit_prop_arith(
+                        crate::vm::opcode::PropArith::KIND_CALL_GLOBAL_1,
+                        dst_reg.variable(),
+                        zero,
+                        global_ic.into(),
+                        zero,
+                        prop_ic.into(),
+                        a_op,
+                        RegisterOperand::from(bind_idx),
+                    );
+                    return;
+                }
+            }
+        }
+
         // Direct register-based method calls for 0..=2 side-effect-free arguments
         // (`this.p.m()`, `this.p.m(a)`, `this.m(...)`, `obj.m(...)`).
         if kind == CallKind::Call
@@ -3726,6 +3842,16 @@ impl<'ctx> ByteCompiler<'ctx> {
                     && self.this_mode != ThisMode::Lexical
                 {
                     LeafFastPath::ReturnThisPropLength(read_u32_at(entry_pc + 5))
+                } else if param_count == 1
+                    && rem.len() >= 35
+                    && rem[0] == Opcode::PropArith as u8
+                    && rem[1] == crate::vm::opcode::PropArith::KIND_THIS_PROP_BY_VAL
+                    && rem[30] == Opcode::ReturnValue as u8
+                    && read_u32_at(entry_pc + 22) == u32::from(param_regs[0])
+                    && read_u32_at(entry_pc + 2) == read_u32_at(entry_pc + 31)
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    LeafFastPath::ReturnThisPropAt(read_u32_at(entry_pc + 10))
                 } else if param_count == 1
                     && rem.len() >= 31
                     && rem[0] == Opcode::GetThisPropertyByName as u8
@@ -4217,7 +4343,8 @@ impl<'ctx> ByteCompiler<'ctx> {
                             Some((read_u32_at(off1 + 1), 0i8, off1 + 5))
                         } else if off1 + 5 <= bytes.len() && bytes[off1] == Opcode::StoreOne as u8 {
                             Some((read_u32_at(off1 + 1), 1i8, off1 + 5))
-                        } else if off1 + 6 <= bytes.len() && bytes[off1] == Opcode::StoreInt8 as u8 {
+                        } else if off1 + 6 <= bytes.len() && bytes[off1] == Opcode::StoreInt8 as u8
+                        {
                             Some((read_u32_at(off1 + 1), bytes[off1 + 5] as i8, off1 + 6))
                         } else {
                             None
@@ -4285,8 +4412,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                                 None
                             };
                             let arg_opt = other.and_then(|r| {
-                                (0..param_count)
-                                    .find(|&i| u32::from(param_regs[i as usize]) == r)
+                                (0..param_count).find(|&i| u32::from(param_regs[i as usize]) == r)
                             });
                             if arg_opt.is_some() {
                                 let mut cur = read_u32_at(entry_pc + 23) as usize;

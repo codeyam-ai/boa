@@ -539,6 +539,42 @@ pub(crate) fn rewrite_last_use_moves(
             Instruction::GetThisProperty2 { dst, .. } => {
                 finish_uses_and_defs!(dst);
             }
+            Instruction::PropArith {
+                kind,
+                dst,
+                obj1,
+                obj2,
+                a,
+                b,
+                ..
+            } => match kind {
+                0..=2 => {
+                    push_uses!(obj1, obj2);
+                    finish_uses_and_defs!(dst);
+                }
+                3..=4 => {
+                    push_uses!(obj1, a, obj2);
+                }
+                5..=6 => {
+                    push_uses!(obj1, a, obj2, b);
+                }
+                7..=8 => {
+                    push_uses!(obj1, a);
+                }
+                9 => {
+                    push_uses!(a);
+                    finish_uses_and_defs!(dst);
+                }
+                10 => {
+                    push_uses!(obj1, obj2, a);
+                    finish_uses_and_defs!(dst);
+                }
+                11 => {
+                    push_uses!(a);
+                    finish_uses_and_defs!(dst);
+                }
+                _ => {}
+            },
             Instruction::ConcatToString { dst, values } => {
                 for v in &values {
                     regs.push(u32::from(*v));
@@ -871,8 +907,6 @@ pub(crate) fn rewrite_last_use_moves(
             | Instruction::PushGlobalFunc { .. }
             | Instruction::PushThisMethodByName { .. }
             | Instruction::UpdateThisPropI8 { .. } => {}
-
-            Instruction::Reserved42 => unreachable!("Reserved opcodes are unreachable"),
         }
 
         let use_len = if def_len > 0 {

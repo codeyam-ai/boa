@@ -247,6 +247,7 @@ impl CodeBlock {
                 | Instruction::CallThisPropMethod1 { .. }
                 | Instruction::CallThisPropMethod1Take { .. }
                 | Instruction::GetThisProperty2 { .. }
+                | Instruction::PropArith { .. }
                 | Instruction::UpdateThisPropI8 { .. }
                 | Instruction::GetPropertyByValue { .. }
                 | Instruction::GetPropertyByValuePush { .. }
@@ -430,8 +431,7 @@ impl CodeBlock {
                 Instruction::Return | Instruction::ReturnValue { .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::Red);
                 }
-                Instruction::Reserved42
-                | Instruction::Reserved43
+                Instruction::Reserved43
                 | Instruction::Reserved44
                 | Instruction::Reserved45
                 | Instruction::Reserved46

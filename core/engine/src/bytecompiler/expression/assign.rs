@@ -167,6 +167,101 @@ impl ByteCompiler<'_> {
             }
         }
 
+        // Fused compound property assignment `obj1.p1 +=/-= rhs` in statement position when all
+        // object/factor operands are already-initialized local registers (exact spec order).
+        if !self.in_with
+            && matches!(assign.op(), AssignOp::Add | AssignOp::Sub)
+            && let Ok(Access::Property {
+                access: PropertyAccess::Simple(prop_access),
+            }) = Access::from_assign_target(assign.lhs())
+            && let PropertyAccessField::Const(dst_ident) = prop_access.field()
+            && self.interner().resolve_expect(dst_ident.sym()).utf8() != Some("length")
+            && let Some((_, o1_op)) = self.try_local_reg(prop_access.target())
+        {
+            use crate::vm::opcode::{PropArith, RegisterOperand};
+            let is_add = assign.op() == AssignOp::Add;
+            let zero = RegisterOperand::from(0u32);
+            let rhs_flat = assign.rhs().flatten();
+            // Pattern A: `obj1.p1 +=/-= (a * obj2.p2) * b`
+            if let Expression::Binary(outer) = rhs_flat
+                && outer.op() == BinaryOp::Arithmetic(ArithmeticOp::Mul)
+                && let Expression::Binary(inner) = outer.lhs().flatten()
+                && inner.op() == BinaryOp::Arithmetic(ArithmeticOp::Mul)
+                && let Expression::PropertyAccess(PropertyAccess::Simple(p2)) =
+                    inner.rhs().flatten()
+                && let PropertyAccessField::Const(src_ident) = p2.field()
+                && let Some((_, a_op)) = self.try_local_reg(inner.lhs())
+                && let Some((_, o2_op)) = self.try_local_reg(p2.target())
+                && let Some((_, b_op)) = self.try_local_reg(outer.rhs())
+            {
+                let mut compiler = self.position_guard(assign);
+                let ic1 = compiler.push_ic_for_sym(dst_ident.sym());
+                let ic2 = compiler.push_ic_for_sym(src_ident.sym());
+                compiler.bytecode.emit_prop_arith(
+                    if is_add {
+                        PropArith::KIND_ADD_MUL2_PROP
+                    } else {
+                        PropArith::KIND_SUB_MUL2_PROP
+                    },
+                    zero,
+                    o1_op,
+                    ic1.into(),
+                    o2_op,
+                    ic2.into(),
+                    a_op,
+                    b_op,
+                );
+                return;
+            }
+            // Pattern B: `obj1.p1 +=/-= a * obj2.p2`
+            if let Expression::Binary(mul) = rhs_flat
+                && mul.op() == BinaryOp::Arithmetic(ArithmeticOp::Mul)
+                && let Expression::PropertyAccess(PropertyAccess::Simple(p2)) = mul.rhs().flatten()
+                && let PropertyAccessField::Const(src_ident) = p2.field()
+                && let Some((_, a_op)) = self.try_local_reg(mul.lhs())
+                && let Some((_, o2_op)) = self.try_local_reg(p2.target())
+            {
+                let mut compiler = self.position_guard(assign);
+                let ic1 = compiler.push_ic_for_sym(dst_ident.sym());
+                let ic2 = compiler.push_ic_for_sym(src_ident.sym());
+                compiler.bytecode.emit_prop_arith(
+                    if is_add {
+                        PropArith::KIND_ADD_MUL1_PROP
+                    } else {
+                        PropArith::KIND_SUB_MUL1_PROP
+                    },
+                    zero,
+                    o1_op,
+                    ic1.into(),
+                    o2_op,
+                    ic2.into(),
+                    a_op,
+                    zero,
+                );
+                return;
+            }
+            // Pattern C: `obj1.p1 +=/-= a`
+            if let Some((_, a_op)) = self.try_local_reg(rhs_flat) {
+                let mut compiler = self.position_guard(assign);
+                let ic1 = compiler.push_ic_for_sym(dst_ident.sym());
+                compiler.bytecode.emit_prop_arith(
+                    if is_add {
+                        PropArith::KIND_ADD_PROP
+                    } else {
+                        PropArith::KIND_SUB_PROP
+                    },
+                    zero,
+                    o1_op,
+                    ic1.into(),
+                    zero,
+                    0u32.into(),
+                    a_op,
+                    zero,
+                );
+                return;
+            }
+        }
+
         // Direct property assignment `obj.prop = rhs` and `arr[idx] = rhs` in statement position:
         // avoids copying local object/index/value registers into temporaries (and Gc ref-count
         // churn on `obj`/`arr`) when evaluation order is provably preserved.

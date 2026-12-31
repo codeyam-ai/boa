@@ -77,6 +77,7 @@ pub type FastNativeSliceFn = fn(&[JsValue], &mut Context) -> JsResult<JsValue>;
 #[derive(Clone, Copy)]
 pub(crate) enum FastNativeDispatch {
     Fn0(FastNativeFn0),
+    F64_1(fn(f64) -> f64),
     I32_1(FastNativeFn1I32),
     Str1(FastNativeFn1Str),
     I32Bool(FastNativeFn2I32Bool),
@@ -108,6 +109,7 @@ impl FastNativeDispatch {
         }
         match self {
             Self::Fn0(f) => f(),
+            Self::F64_1(f) => Some(Ok(JsValue::new(f(a0?.as_number_cheap()?)))),
             Self::I32_1(f) => f(exact_i32(a0?)?),
             Self::Str1(f) => f(&a0?.as_string()?),
             Self::I32Bool(f) => {
@@ -323,6 +325,18 @@ impl NativeFunction {
         }
     }
 
+    /// Creates a `NativeFunction` with a 1-arg `f64 -> f64` pure numeric fast path and a general
+    /// fallback (used by unary `Math.*` builtins).
+    #[inline]
+    pub(crate) fn from_fast_f64_1(fast: fn(f64) -> f64, fallback: NativeFunctionPointer) -> Self {
+        Self {
+            inner: Inner::FastNative {
+                fast: FastNativeDispatch::F64_1(fast),
+                fallback,
+            },
+        }
+    }
+
     /// Creates a `NativeFunction` with a 1-arg `i32` unboxed fast path and a general fallback.
     #[inline]
     pub fn from_fast_i32_1(fast: FastNativeFn1I32, fallback: NativeFunctionPointer) -> Self {
@@ -418,19 +432,24 @@ impl NativeFunction {
         }
     }
 
-    /// Returns the raw function pointer if this `NativeFunction` is a plain function pointer.
+    /// Returns the raw function pointer if this `NativeFunction` wraps a plain or fast-dispatched
+    /// function pointer.
     #[inline]
     pub(crate) const fn as_fn_ptr(&self) -> Option<NativeFunctionPointer> {
         match self.inner {
-            Inner::PointerFn(f) => Some(f),
-            Inner::FastNative { .. } | Inner::Closure(_) => None,
+            Inner::PointerFn(f) | Inner::FastNative { fallback: f, .. } => Some(f),
+            Inner::Closure(_) => None,
         }
     }
 
     /// Returns `true` if this `NativeFunction` wraps the exact function pointer `function`.
     #[inline]
     pub(crate) fn is_fn_ptr(&self, function: NativeFunctionPointer) -> bool {
-        matches!(self.inner, Inner::PointerFn(ptr) if std::ptr::fn_addr_eq(ptr, function))
+        matches!(
+            self.inner,
+            Inner::PointerFn(ptr) | Inner::FastNative { fallback: ptr, .. }
+                if std::ptr::fn_addr_eq(ptr, function)
+        )
     }
 
     /// Creates a `NativeFunction` from a function returning a [`Future`]-like.

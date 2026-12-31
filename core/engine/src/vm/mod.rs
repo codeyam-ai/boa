@@ -47,8 +47,8 @@ pub(crate) use code_block::{GlobalFunctionBinding, create_function_object_fast_w
 mod call_frame;
 mod code_block;
 mod completion_record;
-pub(crate) mod inline_cache;
 pub(crate) mod graph_walk;
+pub(crate) mod inline_cache;
 pub(crate) mod int_expr;
 mod runtime_limits;
 
@@ -228,7 +228,15 @@ pub struct Vm {
 
     /// Direct-mapped cache of `(epoch, shape_addr) -> enumerable own keys` for `FastForIn`.
     pub(crate) for_in_keys_cache: std::cell::RefCell<
-        Option<Box<[(u64, usize, crate::builtins::object::for_in_iterator::CachedShapeKeys)]>>,
+        Option<
+            Box<
+                [(
+                    u64,
+                    usize,
+                    crate::builtins::object::for_in_iterator::CachedShapeKeys,
+                )],
+            >,
+        >,
     >,
 
     /// Epoch-keyed cache for `%Object.prototype%` having no descriptor keys
@@ -1672,8 +1680,7 @@ impl Context {
                                 arg_val, ctx,
                             );
                         }
-                        let full =
-                            crate::builtins::OrdinaryObject::fast_to_string(arg_val, ctx)?;
+                        let full = crate::builtins::OrdinaryObject::fast_to_string(arg_val, ctx)?;
                         let s = full.as_string()?;
                         let len = s.len() as i64;
                         let i0 = i64::from(start);
@@ -4715,7 +4722,8 @@ impl Context {
                         if std::ptr::fn_addr_eq(fn_ptr, fn_proto_call) {
                             if std::ptr::fn_addr_eq(obj_ref.vtable().__call__, native_call)
                                 && let Some(nf) = obj_ref
-                                    .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                                    .downcast_ref::<crate::native_function::NativeFunctionObject>(
+                                )
                                 && nf.constructor.is_none()
                                 && let Some(target_ptr) = nf.f.as_fn_ptr()
                             {
@@ -6890,8 +6898,7 @@ impl Context {
                                     &mut crate::object::internal_methods::InternalMethodCallContext<
                                         '_,
                                     >,
-                                )
-                                    -> JsResult<
+                                ) -> JsResult<
                                     crate::object::internal_methods::CallValue,
                                 > = crate::native_function::native_function_call;
                                 let proto_addr = if std::ptr::fn_addr_eq(
@@ -7554,8 +7561,7 @@ impl Context {
                                         == Opcode::IteratorNext as u8
                                     && unsafe { *bytes_ptr.add(pc + 2) }
                                         == Opcode::IteratorDone as u8
-                                    && unsafe { *bytes_ptr.add(pc + 7) }
-                                        == Opcode::JumpIfTrue as u8
+                                    && unsafe { *bytes_ptr.add(pc + 7) } == Opcode::JumpIfTrue as u8
                                     && unsafe { *bytes_ptr.add(pc + 16) }
                                         == Opcode::IteratorValue as u8
                                     && read_u32!(bytes_ptr, pc + 3) == read_u32!(bytes_ptr, pc + 12)
@@ -7614,7 +7620,11 @@ impl Context {
                                                 let dst = read_u32!(bytes_ptr, pc + 17) as usize;
                                                 unsafe {
                                                     write_reg_cold(
-                                                        self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                                        self.vm
+                                                            .stack
+                                                            .stack
+                                                            .as_mut_ptr()
+                                                            .add(rp + dst),
                                                         val,
                                                     );
                                                 }
@@ -8036,14 +8046,12 @@ impl Context {
                                 // and `%Function.prototype%` `UniqueShape::lookup` when `fn` is an
                                 // `OrdinaryFunction` inheriting directly from `%Function.prototype%`.
                                 if !is_this
-                                    && unsafe { (&(*code_block_ptr).ic).get_unchecked(ic_idx) }
-                                        .name
+                                    && unsafe { (&(*code_block_ptr).ic).get_unchecked(ic_idx) }.name
                                         == crate::js_str!("call")
                                 {
                                     let fast_call_opt = {
-                                        let obj_val = unsafe {
-                                            self.vm.stack.stack.get_unchecked(obj_slot)
-                                        };
+                                        let obj_val =
+                                            unsafe { self.vm.stack.stack.get_unchecked(obj_slot) };
                                         obj_val.as_object_borrowed().and_then(|obj_ref| {
                                             let ordinary_call: fn(
                                                 &JsObject,
@@ -8753,12 +8761,8 @@ impl Context {
                                 }
                                 let frame = ctx.vm.frame();
                                 let global_env = frame.realm.environment();
-                                let clean_env = fast_env_is_clean(
-                                    cur_is_fast,
-                                    cur_env_ptr,
-                                    frame,
-                                    global_env,
-                                );
+                                let clean_env =
+                                    fast_env_is_clean(cur_is_fast, cur_env_ptr, frame, global_env);
                                 if !clean_env {
                                     return None;
                                 }
@@ -9200,6 +9204,322 @@ impl Context {
                                 continue;
                             }
                         }
+                        Opcode::PropArith => {
+                            let kind = unsafe { *bytes_ptr.add(pc + 1) };
+                            let ic1_idx = read_u32!(bytes_ptr, pc + 10) as usize;
+                            let stack = &mut self.vm.stack.stack;
+                            if kind <= opcode::PropArith::KIND_MUL_PROPS {
+                                let dst = read_u32!(bytes_ptr, pc + 2) as usize;
+                                let obj1_r = read_u32!(bytes_ptr, pc + 6) as usize;
+                                let obj2_r = read_u32!(bytes_ptr, pc + 14) as usize;
+                                let ic2_idx = read_u32!(bytes_ptr, pc + 18) as usize;
+                                let (o1_val, o2_val) = unsafe {
+                                    (
+                                        stack.get_unchecked(rp + obj1_r),
+                                        stack.get_unchecked(rp + obj2_r),
+                                    )
+                                };
+                                if let (Some(o1_ref), Some(o2_ref)) =
+                                    (o1_val.as_object_borrowed(), o2_val.as_object_borrowed())
+                                {
+                                    let ic1 =
+                                        unsafe { (&(*code_block_ptr).ic).get_unchecked(ic1_idx) };
+                                    let ic2 =
+                                        unsafe { (&(*code_block_ptr).ic).get_unchecked(ic2_idx) };
+                                    let o1 = unsafe { o1_ref.as_ref_fast() };
+                                    let o2 = unsafe { o2_ref.as_ref_fast() };
+                                    if let Some(s1) = ic1
+                                        .lookup_own_data_slot(o1.shape().to_addr_usize(), ic_epoch)
+                                        && let Some(s2) = ic2.lookup_own_data_slot(
+                                            o2.shape().to_addr_usize(),
+                                            ic_epoch,
+                                        )
+                                    {
+                                        let v1 =
+                                            unsafe { o1.properties().storage.get_unchecked(s1) };
+                                        let v2 =
+                                            unsafe { o2.properties().storage.get_unchecked(s2) };
+                                        let res_opt = if let (Some(f1), Some(f2)) =
+                                            (v1.as_float64_raw(), v2.as_float64_raw())
+                                        {
+                                            Some(JsValue::new(match kind {
+                                                0 => f1 - f2,
+                                                1 => f1 + f2,
+                                                _ => f1 * f2,
+                                            }))
+                                        } else {
+                                            match kind {
+                                                0 => v1.sub_fast(v2),
+                                                1 => v1.add_fast(v2),
+                                                _ => v1.mul_fast(v2),
+                                            }
+                                        };
+                                        if let Some(res) = res_opt {
+                                            drop(o1_ref);
+                                            drop(o2_ref);
+                                            unsafe {
+                                                write_reg_cold(
+                                                    stack.as_mut_ptr().add(rp + dst),
+                                                    res,
+                                                );
+                                            }
+                                            pc += 30;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            } else if kind <= opcode::PropArith::KIND_SUB_PROP {
+                                let obj1_r = read_u32!(bytes_ptr, pc + 6) as usize;
+                                let a_r = read_u32!(bytes_ptr, pc + 22) as usize;
+                                let stack_ptr = stack.as_ptr();
+                                if let Some(af) =
+                                    unsafe { (&*stack_ptr.add(rp + a_r)).as_float64_raw() }
+                                {
+                                    let delta_opt = if kind >= opcode::PropArith::KIND_ADD_PROP {
+                                        Some(af)
+                                    } else {
+                                        let obj2_r = read_u32!(bytes_ptr, pc + 14) as usize;
+                                        let ic2_idx = read_u32!(bytes_ptr, pc + 18) as usize;
+                                        if let Some(o2_ref) = unsafe {
+                                            (&*stack_ptr.add(rp + obj2_r)).as_object_borrowed()
+                                        } {
+                                            let ic2 = unsafe {
+                                                (&(*code_block_ptr).ic).get_unchecked(ic2_idx)
+                                            };
+                                            let o2 = unsafe { o2_ref.as_ref_fast() };
+                                            if let Some(s2) = ic2.lookup_own_data_slot(
+                                                o2.shape().to_addr_usize(),
+                                                ic_epoch,
+                                            ) && let Some(v2f) =
+                                                unsafe { o2.properties().storage.get_unchecked(s2) }
+                                                    .as_float64_raw()
+                                            {
+                                                let p1 = af * v2f;
+                                                if kind <= opcode::PropArith::KIND_SUB_MUL1_PROP {
+                                                    Some(p1)
+                                                } else {
+                                                    let b_r =
+                                                        read_u32!(bytes_ptr, pc + 26) as usize;
+                                                    unsafe {
+                                                        (&*stack_ptr.add(rp + b_r)).as_float64_raw()
+                                                    }
+                                                    .map(|bf| p1 * bf)
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(delta) = delta_opt
+                                        && let Some(o1_ref) = unsafe {
+                                            (&*stack_ptr.add(rp + obj1_r)).as_object_borrowed()
+                                        }
+                                    {
+                                        let ic1 = unsafe {
+                                            (&(*code_block_ptr).ic).get_unchecked(ic1_idx)
+                                        };
+                                        let o1_mut = unsafe { o1_ref.as_mut_fast() };
+                                        if let Some(s1) = ic1.lookup_own_writable_slot(
+                                            o1_mut.shape().to_addr_usize(),
+                                            ic_epoch,
+                                        ) && !o1_mut.is_prototype.get()
+                                        {
+                                            let slot_mut = unsafe {
+                                                o1_mut.properties.storage.get_unchecked_mut(s1)
+                                            };
+                                            if let Some(old_f) = slot_mut.as_float64_raw() {
+                                                let new_f = if (kind & 1) != 0 {
+                                                    old_f + delta
+                                                } else {
+                                                    old_f - delta
+                                                };
+                                                let old_val = std::mem::replace(
+                                                    slot_mut,
+                                                    JsValue::new(new_f),
+                                                );
+                                                std::mem::forget(old_val);
+                                                pc += 30;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if kind == opcode::PropArith::KIND_THIS_PROP_BY_VAL
+                                && flags.contains(CallFrameFlags::THIS_VALUE_CACHED)
+                            {
+                                let dst = read_u32!(bytes_ptr, pc + 2) as usize;
+                                let a_r = read_u32!(bytes_ptr, pc + 22) as usize;
+                                if let Some(idx_i32) =
+                                    unsafe { stack.get_unchecked(rp + a_r).as_integer32_raw() }
+                                    && idx_i32 >= 0
+                                    && let Some(this_ref) = unsafe {
+                                        stack.get_unchecked(this_slot).as_object_borrowed()
+                                    }
+                                {
+                                    let ic1 =
+                                        unsafe { (&(*code_block_ptr).ic).get_unchecked(ic1_idx) };
+                                    let this_obj = unsafe { this_ref.as_ref_fast() };
+                                    if let Some(s1) = ic1.lookup_own_data_slot(
+                                        this_obj.shape().to_addr_usize(),
+                                        ic_epoch,
+                                    ) && let Some(arr_ref) = unsafe {
+                                        this_obj
+                                            .properties()
+                                            .storage
+                                            .get_unchecked(s1)
+                                            .as_object_borrowed()
+                                    } && arr_ref.is_array()
+                                    {
+                                        let arr_obj = unsafe { arr_ref.as_ref_fast() };
+                                        let elem_opt = arr_obj
+                                            .properties()
+                                            .get_fast_indexed_property(idx_i32 as u32, false);
+                                        if let Some(elem) = elem_opt {
+                                            drop(arr_ref);
+                                            drop(this_ref);
+                                            unsafe {
+                                                write_reg_cold(
+                                                    stack.as_mut_ptr().add(rp + dst),
+                                                    elem,
+                                                );
+                                            }
+                                            pc += 30;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            } else if kind >= opcode::PropArith::KIND_CALL_GLOBAL_SUMSQ3 {
+                                #[inline(never)]
+                                #[allow(clippy::too_many_arguments)]
+                                fn exec_prop_arith_global_f64_1(
+                                    ctx: &mut Context,
+                                    code_block_ptr: *const CodeBlock,
+                                    bytes_ptr: *const u8,
+                                    pc: usize,
+                                    rp: usize,
+                                    kind: u8,
+                                    ic1_idx: usize,
+                                    ic_epoch: u64,
+                                    caller_realm_addr: usize,
+                                    cur_is_fast: bool,
+                                    cur_env_ptr: *const EnvironmentStack,
+                                ) -> bool {
+                                    let frame = ctx.vm.frame();
+                                    let global_env = frame.realm.environment();
+                                    if !fast_env_is_clean(
+                                        cur_is_fast,
+                                        cur_env_ptr,
+                                        frame,
+                                        global_env,
+                                    ) {
+                                        return false;
+                                    }
+                                    let bind_idx = read_u32!(bytes_ptr, pc + 26) as usize;
+                                    if !unsafe {
+                                        (&(*code_block_ptr).bindings).get_unchecked(bind_idx)
+                                    }
+                                    .is_global()
+                                    {
+                                        return false;
+                                    }
+                                    let ic1 =
+                                        unsafe { (&(*code_block_ptr).ic).get_unchecked(ic1_idx) };
+                                    if !ic1.is_absent_from_global_lexical(&frame.realm) {
+                                        return false;
+                                    }
+                                    let ic2_idx = read_u32!(bytes_ptr, pc + 18) as usize;
+                                    let ic2 =
+                                        unsafe { (&(*code_block_ptr).ic).get_unchecked(ic2_idx) };
+                                    let global_obj = frame.realm.global_object();
+                                    let f_opt = {
+                                        let g_borrowed = unsafe { global_obj.as_ref_fast() };
+                                        ic1.lookup_own_data_slot(
+                                            g_borrowed.shape().to_addr_usize(),
+                                            ic_epoch,
+                                        )
+                                        .and_then(|gs| {
+                                            let target = unsafe {
+                                                g_borrowed.properties().storage.get_unchecked(gs)
+                                            };
+                                            let t_ref = target.as_object_borrowed()?;
+                                            let t_obj = unsafe { t_ref.as_ref_fast() };
+                                            let ps = ic2.lookup_own_data_slot(
+                                                t_obj.shape().to_addr_usize(),
+                                                ic_epoch,
+                                            )?;
+                                            let fn_val = unsafe {
+                                                t_obj.properties().storage.get_unchecked(ps)
+                                            };
+                                            match extract_fast_native(fn_val, caller_realm_addr)? {
+                                                crate::native_function::FastNativeDispatch::F64_1(
+                                                    f,
+                                                ) => Some(f),
+                                                _ => None,
+                                            }
+                                        })
+                                    };
+                                    let Some(f) = f_opt else {
+                                        return false;
+                                    };
+                                    let dst = read_u32!(bytes_ptr, pc + 2) as usize;
+                                    let a_r = read_u32!(bytes_ptr, pc + 22) as usize;
+                                    let stack = &mut ctx.vm.stack.stack;
+                                    let arg_f =
+                                        if kind == opcode::PropArith::KIND_CALL_GLOBAL_SUMSQ3 {
+                                            let x_r = read_u32!(bytes_ptr, pc + 6) as usize;
+                                            let y_r = read_u32!(bytes_ptr, pc + 14) as usize;
+                                            let Some(xf) = (unsafe {
+                                                stack.get_unchecked(rp + x_r).as_float64_raw()
+                                            }) else {
+                                                return false;
+                                            };
+                                            let Some(yf) = (unsafe {
+                                                stack.get_unchecked(rp + y_r).as_float64_raw()
+                                            }) else {
+                                                return false;
+                                            };
+                                            let Some(zf) = (unsafe {
+                                                stack.get_unchecked(rp + a_r).as_float64_raw()
+                                            }) else {
+                                                return false;
+                                            };
+                                            (xf * xf + yf * yf) + zf * zf
+                                        } else {
+                                            let Some(af) = (unsafe {
+                                                stack.get_unchecked(rp + a_r).as_number_cheap()
+                                            }) else {
+                                                return false;
+                                            };
+                                            af
+                                        };
+                                    unsafe {
+                                        write_reg_cold(
+                                            stack.as_mut_ptr().add(rp + dst),
+                                            JsValue::new(f(arg_f)),
+                                        );
+                                    }
+                                    true
+                                }
+                                if exec_prop_arith_global_f64_1(
+                                    self,
+                                    code_block_ptr,
+                                    bytes_ptr,
+                                    pc,
+                                    rp,
+                                    kind,
+                                    ic1_idx,
+                                    ic_epoch,
+                                    caller_realm_addr,
+                                    cur_is_fast,
+                                    cur_env_ptr,
+                                ) {
+                                    pc += 30;
+                                    continue;
+                                }
+                            }
+                        }
                         Opcode::GetThisProperty2 => {
                             if flags.contains(CallFrameFlags::THIS_VALUE_CACHED)
                                 && let Some(obj_ref) = unsafe {
@@ -9484,7 +9804,7 @@ impl Context {
                                         unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
                                     if let Some(obj_ref) = base_ref.as_object_borrowed() {
                                         if obj_ref.is_array() {
-                                            let borrowed = obj_ref.borrow();
+                                            let borrowed = unsafe { obj_ref.as_ref_fast() };
                                             match borrowed
                                                 .properties()
                                                 .get_fast_indexed_property(idx, false)
@@ -9569,7 +9889,11 @@ impl Context {
                             } else if let Some(s) =
                                 unsafe { self.vm.stack.stack.get_unchecked(rp + key_r).as_string() }
                                 && let Some(obj_ref) = unsafe {
-                                    self.vm.stack.stack.get_unchecked(rp + obj_r).as_object_borrowed()
+                                    self.vm
+                                        .stack
+                                        .stack
+                                        .get_unchecked(rp + obj_r)
+                                        .as_object_borrowed()
                                 }
                                 && std::ptr::fn_addr_eq(
                                     obj_ref.vtable().__get__,
@@ -9609,7 +9933,9 @@ impl Context {
                                         }
                                     };
                                     #[cfg(feature = "jsvalue-enum")]
-                                    let cache_hit: Option<JsValue> = None;
+                                    let cache_hit: Option<
+                                        JsValue,
+                                    > = None;
                                     if cache_hit.is_some() {
                                         cache_hit
                                     } else if let Some(idx) =
@@ -9739,7 +10065,7 @@ impl Context {
                                         unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
                                     if let Some(obj_ref) = base_ref.as_object_borrowed() {
                                         if obj_ref.is_array() {
-                                            let borrowed = obj_ref.borrow();
+                                            let borrowed = unsafe { obj_ref.as_ref_fast() };
                                             match borrowed
                                                 .properties()
                                                 .get_fast_indexed_property(idx, false)
@@ -10231,16 +10557,15 @@ impl Context {
                                 if cb.leaf_fast_path != LeafFastPath::None {
                                     let a0_opt = (call_args >= 1).then_some(base + 2);
                                     let a1_opt = (call_args >= 2).then_some(base + 3);
-                                    let leaf_opt = if let Some(res) =
-                                        try_exec_leaf_free_or_closure(
-                                            cb_ptr,
-                                            callee_env_ptr,
-                                            a0_opt,
-                                            a1_opt,
-                                            caller_realm_addr,
-                                            ic_epoch,
-                                            self,
-                                        ) {
+                                    let leaf_opt = if let Some(res) = try_exec_leaf_free_or_closure(
+                                        cb_ptr,
+                                        callee_env_ptr,
+                                        a0_opt,
+                                        a1_opt,
+                                        caller_realm_addr,
+                                        ic_epoch,
+                                        self,
+                                    ) {
                                         Some(res)
                                     } else if callee_env_ptr.is_null() {
                                         let mut ep = ic_epoch;
@@ -10358,7 +10683,8 @@ impl Context {
                                         ic_epoch = boa_gc::collection_epoch();
                                         match res {
                                             Ok(val) => {
-                                                let rd = peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
+                                                let rd =
+                                                    peek_ret_dst!(bytes_ptr, bytes_len, next_pc);
                                                 if rd < RET_DISCARD {
                                                     unsafe {
                                                         write_reg_cold(
@@ -10425,7 +10751,8 @@ impl Context {
                                         }
                                     }
                                 }
-                                if callee_env_ptr.is_null() && cb.int_expr.is_some()
+                                if callee_env_ptr.is_null()
+                                    && cb.int_expr.is_some()
                                     && let Some(res) = int_expr::eval_int_expr_js(
                                         cb,
                                         unsafe {
@@ -10705,10 +11032,11 @@ impl Context {
                                     if !is_fn_proto_call {
                                         return None;
                                     }
-                                    let (cb_ptr, callee_env_ptr) = extract_fast_ordinary_or_closure(
-                                        unsafe { ctx.vm.stack.stack.get_unchecked(base) },
-                                        caller_realm_addr,
-                                    )?;
+                                    let (cb_ptr, callee_env_ptr) =
+                                        extract_fast_ordinary_or_closure(
+                                            unsafe { ctx.vm.stack.stack.get_unchecked(base) },
+                                            caller_realm_addr,
+                                        )?;
                                     let cb = unsafe { &*cb_ptr };
                                     let fwd_args = call_args.saturating_sub(1);
                                     if cb.leaf_fast_path != LeafFastPath::None {
@@ -10872,8 +11200,8 @@ impl Context {
                                         cb_ptr,
                                         callee_env_ptr,
                                     )) => {
-                                        let allow_tail =
-                                            cur_is_fast && !flags.contains(CallFrameFlags::CONSTRUCT);
+                                        let allow_tail = cur_is_fast
+                                            && !flags.contains(CallFrameFlags::CONSTRUCT);
                                         let callee_ret_dst = peek_ret_dst_tail!(
                                             bytes_ptr, bytes_len, next_pc, allow_tail
                                         );
@@ -10894,8 +11222,9 @@ impl Context {
                                                 });
                                             }
                                         } else {
-                                            let caller =
-                                                unsafe { self.vm.frames.last_mut().unwrap_unchecked() };
+                                            let caller = unsafe {
+                                                self.vm.frames.last_mut().unwrap_unchecked()
+                                            };
                                             caller.pc = next_pc as u32;
                                             caller.loop_iteration_count = loop_iter;
                                             cur_is_fast = true;
@@ -11593,9 +11922,8 @@ impl Context {
                                 {
                                     return false;
                                 }
-                                let val = unsafe {
-                                    ctx.vm.stack.stack.get_unchecked(val_slot).clone()
-                                };
+                                let val =
+                                    unsafe { ctx.vm.stack.stack.get_unchecked(val_slot).clone() };
                                 let mut obj_mut = obj_ref.borrow_mut();
                                 let key = crate::property::PropertyKey::String(name_str);
                                 let attrs = SlotAttributes::WRITABLE
@@ -11690,9 +12018,9 @@ impl Context {
                         }
                         Opcode::CreateForInIterator => {
                             let val_r = read_u32!(bytes_ptr, pc + 1) as usize;
-                            if let Some(obj) = unsafe {
-                                self.vm.stack.stack.get_unchecked(rp + val_r).as_object()
-                            } {
+                            if let Some(obj) =
+                                unsafe { self.vm.stack.stack.get_unchecked(rp + val_r).as_object() }
+                            {
                                 if cur_is_fast {
                                     let fast_depth = (fast_frames.len() + 1) as u16;
                                     let record = crate::builtins::object::for_in_iterator::ForInIterator::create_for_in_record(
@@ -11762,11 +12090,8 @@ impl Context {
                                     continue;
                                 }
                                 let arr_stepped = {
-                                    let mut it_opt = self
-                                        .vm
-                                        .frames
-                                        .last_mut()
-                                        .and_then(|f| f.iterators.pop());
+                                    let mut it_opt =
+                                        self.vm.frames.last_mut().and_then(|f| f.iterators.pop());
                                     if let Some(mut it) = it_opt.take() {
                                         let res = it.try_step_fast_array_inline(self);
                                         unsafe {
@@ -11888,11 +12213,8 @@ impl Context {
                                     });
                                 if can_fast_pop {
                                     let called = read_u32!(bytes_ptr, pc + 5) as usize;
-                                    if let Some(mut it) = self
-                                        .vm
-                                        .frames
-                                        .last_mut()
-                                        .and_then(|f| f.iterators.pop())
+                                    if let Some(mut it) =
+                                        self.vm.frames.last_mut().and_then(|f| f.iterators.pop())
                                     {
                                         it.recycle_fast_for_in(&self.vm);
                                     }
@@ -12051,9 +12373,7 @@ impl Context {
                                 unsafe { obj_ref.as_ref_fast().shape().to_addr_usize() };
                             // Ultra-fast shortcut for `t.hasOwnProperty(s)` inside `for (var s in t)`
                             // when `FastForIn` already populated `prop_key_cache` with `clean_for_hop`.
-                            if req.is_call_method1
-                                && ic.name == crate::js_str!("hasOwnProperty")
-                            {
+                            if req.is_call_method1 && ic.name == crate::js_str!("hasOwnProperty") {
                                 let c = self.vm.prop_key_cache.get();
                                 if c.clean_for_hop
                                     && c.shape_addr == shape_addr
@@ -12075,39 +12395,38 @@ impl Context {
                                     );
                                 }
                             }
-                            if let Some((cb_ptr, proto_val_raw, callee_env_ptr, own_func_slot)) =
-                                ic.lookup_fast_method(shape_addr, ic_epoch, caller_realm_addr)
-                                    .map(|(cb, bits)| (cb, bits, std::ptr::null(), usize::MAX))
-                                    .or_else(|| {
-                                        let slot_idx =
-                                            ic.lookup_own_data_slot(shape_addr, ic_epoch)?;
-                                        let method_val = unsafe {
-                                            obj_ref
-                                                .as_ref_fast()
-                                                .properties()
-                                                .storage
-                                                .get_unchecked(slot_idx)
-                                        };
-                                        let (cb_ptr, env_ptr) = extract_fast_ordinary_or_closure(
-                                            method_val,
-                                            caller_realm_addr,
-                                        )?;
-                                        if env_ptr.is_null() {
-                                            Some((
-                                                cb_ptr,
-                                                method_val.to_raw_bits(),
-                                                std::ptr::null(),
-                                                usize::MAX,
-                                            ))
-                                        } else {
-                                            Some((
-                                                cb_ptr,
-                                                crate::value::RawJsValueBits::EMPTY,
-                                                env_ptr,
-                                                slot_idx,
-                                            ))
-                                        }
-                                    })
+                            if let Some((cb_ptr, proto_val_raw, callee_env_ptr, own_func_slot)) = ic
+                                .lookup_fast_method(shape_addr, ic_epoch, caller_realm_addr)
+                                .map(|(cb, bits)| (cb, bits, std::ptr::null(), usize::MAX))
+                                .or_else(|| {
+                                    let slot_idx = ic.lookup_own_data_slot(shape_addr, ic_epoch)?;
+                                    let method_val = unsafe {
+                                        obj_ref
+                                            .as_ref_fast()
+                                            .properties()
+                                            .storage
+                                            .get_unchecked(slot_idx)
+                                    };
+                                    let (cb_ptr, env_ptr) = extract_fast_ordinary_or_closure(
+                                        method_val,
+                                        caller_realm_addr,
+                                    )?;
+                                    if env_ptr.is_null() {
+                                        Some((
+                                            cb_ptr,
+                                            method_val.to_raw_bits(),
+                                            std::ptr::null(),
+                                            usize::MAX,
+                                        ))
+                                    } else {
+                                        Some((
+                                            cb_ptr,
+                                            crate::value::RawJsValueBits::EMPTY,
+                                            env_ptr,
+                                            slot_idx,
+                                        ))
+                                    }
+                                })
                             {
                                 if unsafe {
                                     (*cb_ptr)
@@ -12159,20 +12478,12 @@ impl Context {
                                     let mut call_args_vec = Vec::with_capacity(req.argc as usize);
                                     if req.argc >= 1 {
                                         call_args_vec.push(unsafe {
-                                            self.vm
-                                                .stack
-                                                .stack
-                                                .get_unchecked(req.arg0_idx)
-                                                .clone()
+                                            self.vm.stack.stack.get_unchecked(req.arg0_idx).clone()
                                         });
                                     }
                                     if req.argc >= 2 {
                                         call_args_vec.push(unsafe {
-                                            self.vm
-                                                .stack
-                                                .stack
-                                                .get_unchecked(req.arg1_idx)
-                                                .clone()
+                                            self.vm.stack.stack.get_unchecked(req.arg1_idx).clone()
                                         });
                                     }
                                     if let Some(res) = graph_walk::try_exec_for_in_graph_walk(
@@ -12213,16 +12524,15 @@ impl Context {
                                 if unsafe { (*cb_ptr).leaf_fast_path } != LeafFastPath::None {
                                     let a0_opt = (req.argc >= 1).then_some(req.arg0_idx);
                                     let a1_opt = (req.argc >= 2).then_some(req.arg1_idx);
-                                    let leaf_opt = if let Some(res) =
-                                        try_exec_leaf_free_or_closure(
-                                            cb_ptr,
-                                            callee_env_ptr,
-                                            a0_opt,
-                                            a1_opt,
-                                            caller_realm_addr,
-                                            ic_epoch,
-                                            self,
-                                        ) {
+                                    let leaf_opt = if let Some(res) = try_exec_leaf_free_or_closure(
+                                        cb_ptr,
+                                        callee_env_ptr,
+                                        a0_opt,
+                                        a1_opt,
+                                        caller_realm_addr,
+                                        ic_epoch,
+                                        self,
+                                    ) {
                                         Some(res)
                                     } else if callee_env_ptr.is_null() {
                                         let mut ep = ic_epoch;
@@ -12457,7 +12767,8 @@ impl Context {
                                             (len + i0).max(0)
                                         } else {
                                             i0.min(len)
-                                        } as usize;
+                                        }
+                                            as usize;
                                         let to = if i1 < 0 {
                                             (len + i1).max(0)
                                         } else {

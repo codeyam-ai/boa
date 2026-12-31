@@ -4,9 +4,11 @@ use crate::{Context, vm::opcode::Operation};
 ///
 /// Operation:
 ///  - Panics, this should be unreachable.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Reserved;
 
+#[allow(dead_code)]
 impl Reserved {
     #[inline(always)]
     pub(crate) fn operation((): (), _: &mut Context) {

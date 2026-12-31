@@ -681,6 +681,20 @@ impl JsValue {
     // Returns `Some(result)` if both operands are numeric, `None` otherwise
     // (caller should fall back to the full method with type coercion).
 
+    /// Returns the raw `Float64` payload if this value is tagged as a float (single tag check,
+    /// without converting `Integer32`).
+    #[inline(always)]
+    pub(crate) fn as_float64_raw(&self) -> Option<f64> {
+        self.0.as_float64()
+    }
+
+    /// Returns the raw `Integer32` payload if this value is tagged as an `i32` (single tag check,
+    /// without running a float-to-`i32` conversion check).
+    #[inline(always)]
+    pub(crate) fn as_integer32_raw(&self) -> Option<i32> {
+        self.0.as_integer32()
+    }
+
     /// Converts the value to a number if possible, using fast bit operations. This is
     /// used for the fast operations to allow mixed i32/f64 values.
     #[inline(always)]

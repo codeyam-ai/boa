@@ -650,6 +650,39 @@ impl<T> BuiltInBuilder<'_, T> {
         self
     }
 
+    /// Adds a static 1-argument `f64 -> f64` fast-dispatched method with a general fallback.
+    pub(crate) fn static_method_fast_f64_1<B>(
+        self,
+        fast: fn(f64) -> f64,
+        fallback: NativeFunctionPointer,
+        binding: B,
+    ) -> Self
+    where
+        B: Into<FunctionBinding>,
+    {
+        let binding = binding.into();
+        let function = BuiltInBuilder::callable(self.realm, fallback)
+            .name(binding.name)
+            .length(1)
+            .build();
+        {
+            let mut nf = function
+                .downcast_mut::<NativeFunctionObject>()
+                .expect("Builtin must be a function object");
+            nf.f = NativeFunction::from_fast_f64_1(fast, fallback);
+        }
+
+        self.object.insert(
+            binding.binding,
+            PropertyDescriptor::builder()
+                .value(function)
+                .writable(true)
+                .enumerable(false)
+                .configurable(true),
+        );
+        self
+    }
+
     /// Adds a new static data property to the builtin object.
     pub(crate) fn static_property<K, V>(self, key: K, value: V, attribute: Attribute) -> Self
     where

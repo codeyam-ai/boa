@@ -89,6 +89,7 @@ pub(crate) use meta::*;
 #[doc(inline)]
 pub(crate) use new::*;
 #[doc(inline)]
+#[allow(unused_imports)]
 pub(crate) use nop::*;
 #[doc(inline)]
 pub(crate) use object::*;
@@ -2415,8 +2416,17 @@ generate_opcodes! {
         dst: RegisterOperand,
         src: RegisterOperand
     },
-    /// Reserved [`Opcode`].
-    Reserved42 => Reserved,
+    /// Fused property arithmetic and indexed read superinstruction dispatched by `kind: u8`.
+    PropArith {
+        kind: u8,
+        dst: RegisterOperand,
+        obj1: RegisterOperand,
+        ic1: IndexOperand,
+        obj2: RegisterOperand,
+        ic2: IndexOperand,
+        a: RegisterOperand,
+        b: RegisterOperand
+    },
     /// Register-based 1-argument method call `dst = object.<ic>(arg)` for hot collection methods.
     CallMethod1 {
         dst: RegisterOperand,

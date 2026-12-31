@@ -73,20 +73,21 @@ implement_bin_ops!(InstanceOf, instance_of, "Binary `instanceof` operator.");
 
 /// Fast numeric `(a * b) + acc` preserving IEEE-754 rounding (`(a * b) + acc`, non-FMA)
 /// and `Integer32` preservation when all three inputs are `i32` without overflow.
-#[inline]
+#[inline(always)]
 pub(crate) fn add_mul_fast(acc: &JsValue, a: &JsValue, b: &JsValue) -> Option<JsValue> {
-    if let Some(ci) = acc.as_i32() {
-        return add_mul_fast_i32_acc(ci, a, b);
+    if let Some(cf) = acc.as_float64_raw()
+        && let Some(af) = a.as_float64_raw()
+        && let Some(bf) = b.as_float64_raw()
+    {
+        return Some(JsValue::new((af * bf) + cf));
     }
-    let cf = acc.as_number_cheap()?;
-    let af = a.as_number_cheap()?;
-    let bf = b.as_number_cheap()?;
-    Some(JsValue::new((af * bf) + cf))
+    add_mul_fast_mixed(acc, a, b)
 }
 
 #[inline(never)]
-fn add_mul_fast_i32_acc(ci: i32, a: &JsValue, b: &JsValue) -> Option<JsValue> {
-    if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32())
+fn add_mul_fast_mixed(acc: &JsValue, a: &JsValue, b: &JsValue) -> Option<JsValue> {
+    if let Some(ci) = acc.as_integer32_raw()
+        && let (Some(ai), Some(bi)) = (a.as_integer32_raw(), b.as_integer32_raw())
         && let Some(prod) = ai
             .checked_mul(bi)
             .filter(|v| *v != 0 || i32::min(ai, bi) >= 0)
@@ -94,26 +95,28 @@ fn add_mul_fast_i32_acc(ci: i32, a: &JsValue, b: &JsValue) -> Option<JsValue> {
     {
         return Some(JsValue::new(sum));
     }
-    let af = a.as_number_cheap()?;
-    let bf = b.as_number_cheap()?;
-    Some(JsValue::new((af * bf) + f64::from(ci)))
-}
-
-/// Fast numeric `acc - (a * b)` preserving IEEE-754 rounding and `Integer32` preservation.
-#[inline]
-pub(crate) fn sub_mul_fast(acc: &JsValue, a: &JsValue, b: &JsValue) -> Option<JsValue> {
-    if let Some(ci) = acc.as_i32() {
-        return sub_mul_fast_i32_acc(ci, a, b);
-    }
     let cf = acc.as_number_cheap()?;
     let af = a.as_number_cheap()?;
     let bf = b.as_number_cheap()?;
-    Some(JsValue::new(cf - (af * bf)))
+    Some(JsValue::new((af * bf) + cf))
+}
+
+/// Fast numeric `acc - (a * b)` preserving IEEE-754 rounding and `Integer32` preservation.
+#[inline(always)]
+pub(crate) fn sub_mul_fast(acc: &JsValue, a: &JsValue, b: &JsValue) -> Option<JsValue> {
+    if let Some(cf) = acc.as_float64_raw()
+        && let Some(af) = a.as_float64_raw()
+        && let Some(bf) = b.as_float64_raw()
+    {
+        return Some(JsValue::new(cf - (af * bf)));
+    }
+    sub_mul_fast_mixed(acc, a, b)
 }
 
 #[inline(never)]
-fn sub_mul_fast_i32_acc(ci: i32, a: &JsValue, b: &JsValue) -> Option<JsValue> {
-    if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32())
+fn sub_mul_fast_mixed(acc: &JsValue, a: &JsValue, b: &JsValue) -> Option<JsValue> {
+    if let Some(ci) = acc.as_integer32_raw()
+        && let (Some(ai), Some(bi)) = (a.as_integer32_raw(), b.as_integer32_raw())
         && let Some(prod) = ai
             .checked_mul(bi)
             .filter(|v| *v != 0 || i32::min(ai, bi) >= 0)
@@ -121,9 +124,10 @@ fn sub_mul_fast_i32_acc(ci: i32, a: &JsValue, b: &JsValue) -> Option<JsValue> {
     {
         return Some(JsValue::new(diff));
     }
+    let cf = acc.as_number_cheap()?;
     let af = a.as_number_cheap()?;
     let bf = b.as_number_cheap()?;
-    Some(JsValue::new(f64::from(ci) - (af * bf)))
+    Some(JsValue::new(cf - (af * bf)))
 }
 
 /// `AddMul` computes `dst = acc + (a * b)` in one VM instruction.

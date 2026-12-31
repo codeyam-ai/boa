@@ -11,7 +11,7 @@ use crate::{
 };
 use boa_macros::js_str;
 
-fn set_by_name_value(
+pub(crate) fn set_by_name_value(
     value: JsValue,
     value_object: &JsValue,
     receiver: &JsValue,
@@ -552,8 +552,7 @@ impl SetPropertyByValue {
                             if object_borrowed.shape().to_addr_usize() == default_array_shape
                                 && object_borrowed.properties().indexed_properties.dense_len()
                                     == Some(idx as usize)
-                                && object_borrowed.properties().storage[0].as_i32()
-                                    == Some(idx_i32)
+                                && object_borrowed.properties().storage[0].as_i32() == Some(idx_i32)
                                 && let Some(new_len) = idx.checked_add(1)
                                 && crate::builtins::Array::array_proto_chain_has_no_indices(context)
                                 && object_borrowed
@@ -602,11 +601,8 @@ impl SetPropertyByValue {
                             return Ok(());
                         }
                     } else if object_borrowed.extensible {
-                        let obj_proto = context
-                            .intrinsics()
-                            .constructors()
-                            .object()
-                            .prototype_ref();
+                        let obj_proto =
+                            context.intrinsics().constructors().object().prototype_ref();
                         let proto_clean = object_borrowed.shape().with_prototype(|p| match p {
                             None => true,
                             Some(p) if crate::JsObject::equals(p, obj_proto) => {
@@ -915,5 +911,178 @@ impl SetFunctionName {
 impl Operation for SetFunctionName {
     const NAME: &'static str = "SetFunctionName";
     const INSTRUCTION: &'static str = "INST - SetFunctionName";
+    const COST: u8 = 4;
+}
+
+/// `PropArith` implements fused property arithmetic and `this.prop[idx]` reads
+/// dispatched by `kind`:
+/// - `0`: `dst = obj1.<ic1> - obj2.<ic2>`
+/// - `1`: `dst = obj1.<ic1> + obj2.<ic2>`
+/// - `2`: `dst = obj1.<ic1> * obj2.<ic2>`
+/// - `3`: `obj1.<ic1> += a * obj2.<ic2>`
+/// - `4`: `obj1.<ic1> -= a * obj2.<ic2>`
+/// - `5`: `obj1.<ic1> += (a * obj2.<ic2>) * b`
+/// - `6`: `obj1.<ic1> -= (a * obj2.<ic2>) * b`
+/// - `7`: `obj1.<ic1> += a`
+/// - `8`: `obj1.<ic1> -= a`
+/// - `9`: `dst = this.<ic1>[a]`
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PropArith;
+
+impl PropArith {
+    pub(crate) const KIND_SUB_PROPS: u8 = 0;
+    pub(crate) const KIND_ADD_PROPS: u8 = 1;
+    pub(crate) const KIND_MUL_PROPS: u8 = 2;
+    pub(crate) const KIND_ADD_MUL1_PROP: u8 = 3;
+    pub(crate) const KIND_SUB_MUL1_PROP: u8 = 4;
+    pub(crate) const KIND_ADD_MUL2_PROP: u8 = 5;
+    pub(crate) const KIND_SUB_MUL2_PROP: u8 = 6;
+    pub(crate) const KIND_ADD_PROP: u8 = 7;
+    pub(crate) const KIND_SUB_PROP: u8 = 8;
+    pub(crate) const KIND_THIS_PROP_BY_VAL: u8 = 9;
+    pub(crate) const KIND_CALL_GLOBAL_SUMSQ3: u8 = 10;
+    pub(crate) const KIND_CALL_GLOBAL_1: u8 = 11;
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn operation(
+        (kind, dst, obj1, ic1, obj2, ic2, a, b): (
+            u8,
+            RegisterOperand,
+            RegisterOperand,
+            IndexOperand,
+            RegisterOperand,
+            IndexOperand,
+            RegisterOperand,
+            RegisterOperand,
+        ),
+        context: &mut Context,
+    ) -> JsResult<()> {
+        match kind {
+            Self::KIND_SUB_PROPS | Self::KIND_ADD_PROPS | Self::KIND_MUL_PROPS => {
+                let o1 = context.vm.get_register(obj1.into()).clone();
+                let v1 = crate::vm::opcode::get_by_name_value::<false>(&o1, &o1, ic1, context)?;
+                let o2 = context.vm.get_register(obj2.into()).clone();
+                let v2 = crate::vm::opcode::get_by_name_value::<false>(&o2, &o2, ic2, context)?;
+                let res = match kind {
+                    Self::KIND_SUB_PROPS => v1.sub(&v2, context)?,
+                    Self::KIND_ADD_PROPS => v1.add(&v2, context)?,
+                    _ => v1.mul(&v2, context)?,
+                };
+                context.vm.set_register(dst.into(), res);
+                Ok(())
+            }
+            Self::KIND_ADD_MUL1_PROP | Self::KIND_SUB_MUL1_PROP => {
+                let o1 = context.vm.get_register(obj1.into()).clone();
+                let old = crate::vm::opcode::get_by_name_value::<false>(&o1, &o1, ic1, context)?;
+                let av = context.vm.get_register(a.into()).clone();
+                let o2 = context.vm.get_register(obj2.into()).clone();
+                let v2 = crate::vm::opcode::get_by_name_value::<false>(&o2, &o2, ic2, context)?;
+                let prod = av.mul(&v2, context)?;
+                let res = if kind == Self::KIND_ADD_MUL1_PROP {
+                    old.add(&prod, context)?
+                } else {
+                    old.sub(&prod, context)?
+                };
+                set_by_name_value(res, &o1, &o1, ic1, context)
+            }
+            Self::KIND_ADD_MUL2_PROP | Self::KIND_SUB_MUL2_PROP => {
+                let o1 = context.vm.get_register(obj1.into()).clone();
+                let old = crate::vm::opcode::get_by_name_value::<false>(&o1, &o1, ic1, context)?;
+                let av = context.vm.get_register(a.into()).clone();
+                let o2 = context.vm.get_register(obj2.into()).clone();
+                let v2 = crate::vm::opcode::get_by_name_value::<false>(&o2, &o2, ic2, context)?;
+                let p1 = av.mul(&v2, context)?;
+                let bv = context.vm.get_register(b.into()).clone();
+                let p2 = p1.mul(&bv, context)?;
+                let res = if kind == Self::KIND_ADD_MUL2_PROP {
+                    old.add(&p2, context)?
+                } else {
+                    old.sub(&p2, context)?
+                };
+                set_by_name_value(res, &o1, &o1, ic1, context)
+            }
+            Self::KIND_ADD_PROP | Self::KIND_SUB_PROP => {
+                let o1 = context.vm.get_register(obj1.into()).clone();
+                let old = crate::vm::opcode::get_by_name_value::<false>(&o1, &o1, ic1, context)?;
+                let av = context.vm.get_register(a.into()).clone();
+                let res = if kind == Self::KIND_ADD_PROP {
+                    old.add(&av, context)?
+                } else {
+                    old.sub(&av, context)?
+                };
+                set_by_name_value(res, &o1, &o1, ic1, context)
+            }
+            Self::KIND_THIS_PROP_BY_VAL => {
+                let this = crate::vm::opcode::This::resolve_value(context)?;
+                let container =
+                    crate::vm::opcode::get_by_name_value::<false>(&this, &this, ic1, context)?;
+                let key = context.vm.get_register(a.into()).clone();
+                let object = container.base_class(context)?;
+                let pk = key.to_property_key(context)?;
+                if let PropertyKey::Index(index) = &pk
+                    && let Some(string) = container.as_string()
+                {
+                    let value = string
+                        .code_unit_at(index.get() as usize)
+                        .map_or_else(JsValue::undefined, |ch| {
+                            crate::js_string!([ch].as_slice()).into()
+                        });
+                    context.vm.set_register(dst.into(), value);
+                    return Ok(());
+                }
+                if let PropertyKey::String(s) = &pk
+                    && *s == boa_string::StaticJsStrings::LENGTH
+                    && let Some(string) = container.as_string()
+                {
+                    context.vm.set_register(dst.into(), string.len().into());
+                    return Ok(());
+                }
+                let result = object.__get__(
+                    &pk,
+                    container,
+                    &mut InternalMethodPropertyContext::new(context),
+                )?;
+                context.vm.set_register(dst.into(), result);
+                Ok(())
+            }
+            Self::KIND_CALL_GLOBAL_SUMSQ3 | Self::KIND_CALL_GLOBAL_1 => {
+                let bind_idx = IndexOperand::from(u32::from(b));
+                let global_val = crate::vm::opcode::get_name_global_value(bind_idx, ic1, context)?;
+                let func = crate::vm::opcode::get_by_name_value::<false>(
+                    &global_val,
+                    &global_val,
+                    ic2,
+                    context,
+                )?;
+                let arg = if kind == Self::KIND_CALL_GLOBAL_SUMSQ3 {
+                    let vx = context.vm.get_register(obj1.into()).clone();
+                    let xx = vx.mul(&vx, context)?;
+                    let vy = context.vm.get_register(obj2.into()).clone();
+                    let yy = vy.mul(&vy, context)?;
+                    let sum2 = xx.add(&yy, context)?;
+                    let vz = context.vm.get_register(a.into()).clone();
+                    let zz = vz.mul(&vz, context)?;
+                    sum2.add(&zz, context)?
+                } else {
+                    context.vm.get_register(a.into()).clone()
+                };
+                let Some(callable) = func.as_callable() else {
+                    return Err(JsNativeError::typ()
+                        .with_message("not a callable function")
+                        .into());
+                };
+                let res = callable.call(&global_val, &[arg], context)?;
+                context.vm.set_register(dst.into(), res);
+                Ok(())
+            }
+            _ => unreachable!("invalid PropArith kind {kind}"),
+        }
+    }
+}
+
+impl Operation for PropArith {
+    const NAME: &'static str = "PropArith";
+    const INSTRUCTION: &'static str = "INST - PropArith";
     const COST: u8 = 4;
 }
