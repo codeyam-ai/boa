@@ -1119,9 +1119,12 @@ fn prop_arith_and_fast_math_f64_deopts_preserve_semantics() {
             var orderOk = plain1.v === -1.5 && accObj1._v === -4
                 && order.join(",") === "get1,get2,valA,valB,set1:-4";
 
-            // Non-writable strict-mode throw on PropArith compound write
+            // Non-writable strict-mode throw and sloppy-mode ignore on PropArith compound write
             function strictCompound(o, a) {
                 "use strict";
+                o.x += a;
+            }
+            function sloppyCompound(o, a) {
                 o.x += a;
             }
             var mutObj = { x: 1.5 };
@@ -1131,6 +1134,16 @@ fn prop_arith_and_fast_math_f64_deopts_preserve_semantics() {
             Object.defineProperty(roObj, "x", { value: 5.0, writable: false });
             var strictThrew = false;
             try { strictCompound(roObj, 1.0); } catch (e) { strictThrew = e instanceof TypeError; }
+            sloppyCompound(roObj, 1.0);
+
+            // Inherited prototype data property compound write must shadow on child, not mutate prototype
+            var shadowProto = { p: 10.0 };
+            var shadowChild = Object.create(shadowProto);
+            sloppyCompound(shadowChild, 0.0);
+            function incP(o, d) { o.p += d; }
+            incP(shadowChild, 3.0);
+            var shadowOk = shadowProto.p === 10.0 && shadowChild.p === 13.0
+                && Object.prototype.hasOwnProperty.call(shadowChild, "p");
 
             // Array.length += 1 must keep exotic Array length semantics (excluded from PropArith)
             var arrLen = [1, 2, 3];
@@ -1192,6 +1205,7 @@ fn prop_arith_and_fast_math_f64_deopts_preserve_semantics() {
         TestAction::assert_eq("aliasOk", true),
         TestAction::assert_eq("orderOk", true),
         TestAction::assert_eq("strictThrew", true),
+        TestAction::assert_eq("shadowOk", true),
         TestAction::assert_eq("mutObj.x", JsValue::new(5.0)),
         TestAction::assert_eq("roObj.x", JsValue::new(5.0)),
         TestAction::assert_eq("arrLenOk", true),

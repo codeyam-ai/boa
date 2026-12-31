@@ -4754,8 +4754,12 @@ fn array_exotic_define_own_property(
         // 2. If P is "length", then
         PropertyKey::String(s) if s == &StaticJsStrings::LENGTH => {
             // a. Return ? ArraySetLength(A, Desc).
-
-            array_set_length(obj, desc, context)
+            let res = array_set_length(obj, desc, context);
+            context
+                .slot()
+                .attributes
+                .insert(crate::object::shape::slot::SlotAttributes::NOT_CACHEABLE);
+            res
         }
         // 3. Else if P is an array index, then
         PropertyKey::Index(index) => {

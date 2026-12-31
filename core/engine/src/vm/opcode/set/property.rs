@@ -943,6 +943,26 @@ impl PropArith {
     pub(crate) const KIND_CALL_GLOBAL_SUMSQ3: u8 = 10;
     pub(crate) const KIND_CALL_GLOBAL_1: u8 = 11;
 
+    /// Reads `value_object.<ic.name>` without populating `ic`, so compound
+    /// read-modify-write sites (`PropArith`) never pollute their write IC with
+    /// non-writable, getter-only, or prototype data entries.
+    fn get_by_name_uncached(
+        value_object: &JsValue,
+        index: IndexOperand,
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let object = value_object.to_object(context)?;
+        let name: PropertyKey = context.vm.frame().code_block().ic[usize::from(index)]
+            .name
+            .clone()
+            .into();
+        object.__get__(
+            &name,
+            value_object.clone(),
+            &mut InternalMethodPropertyContext::new(context),
+        )
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn operation(
@@ -974,7 +994,7 @@ impl PropArith {
             }
             Self::KIND_ADD_MUL1_PROP | Self::KIND_SUB_MUL1_PROP => {
                 let o1 = context.vm.get_register(obj1.into()).clone();
-                let old = crate::vm::opcode::get_by_name_value::<false>(&o1, &o1, ic1, context)?;
+                let old = Self::get_by_name_uncached(&o1, ic1, context)?;
                 let av = context.vm.get_register(a.into()).clone();
                 let o2 = context.vm.get_register(obj2.into()).clone();
                 let v2 = crate::vm::opcode::get_by_name_value::<false>(&o2, &o2, ic2, context)?;
@@ -988,7 +1008,7 @@ impl PropArith {
             }
             Self::KIND_ADD_MUL2_PROP | Self::KIND_SUB_MUL2_PROP => {
                 let o1 = context.vm.get_register(obj1.into()).clone();
-                let old = crate::vm::opcode::get_by_name_value::<false>(&o1, &o1, ic1, context)?;
+                let old = Self::get_by_name_uncached(&o1, ic1, context)?;
                 let av = context.vm.get_register(a.into()).clone();
                 let o2 = context.vm.get_register(obj2.into()).clone();
                 let v2 = crate::vm::opcode::get_by_name_value::<false>(&o2, &o2, ic2, context)?;
@@ -1004,7 +1024,7 @@ impl PropArith {
             }
             Self::KIND_ADD_PROP | Self::KIND_SUB_PROP => {
                 let o1 = context.vm.get_register(obj1.into()).clone();
-                let old = crate::vm::opcode::get_by_name_value::<false>(&o1, &o1, ic1, context)?;
+                let old = Self::get_by_name_uncached(&o1, ic1, context)?;
                 let av = context.vm.get_register(a.into()).clone();
                 let res = if kind == Self::KIND_ADD_PROP {
                     old.add(&av, context)?
