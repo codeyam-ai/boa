@@ -947,3 +947,47 @@ fn cheaper_js_calls_edge_cases() {
         TestAction::assert_eq("evalOrderSideEffect", JsValue::new(0)),
     ]);
 }
+
+#[test]
+fn prop_key_cache_no_aba_on_temporary_strings_and_holey_array_iter() {
+    run_test_actions([
+        // 1. Freshly allocated temporary string keys must never ABA-collide in `prop_key_cache`.
+        TestAction::run(indoc! {r#"
+            const colors = { __r: 102, __g: 51, __b: 153 };
+            const rules = {
+                style: "Style",
+                media: "Media",
+                supports: "Supports",
+                "counter-style": "CounterStyle",
+                keyframes: "Keyframes",
+            };
+            let abaOk = true;
+            for (let iter = 0; iter < 50; iter++) {
+                const rgb = ["r", "g", "b"].map((ch) => colors["__" + ch]).join(",");
+                if (rgb !== "102,51,153") abaOk = false;
+                const got = ["style", "media", "supports", "counter-style", "keyframes"]
+                    .map((k) => rules[(k + "_x").slice(0, -2)])
+                    .join("|");
+                if (got !== "Style|Media|Supports|CounterStyle|Keyframes") abaOk = false;
+            }
+        "#}),
+        TestAction::assert_eq("abaOk", true),
+        // 2. Holey arrays preserve non-hole values in `Array.from` and `for..of`.
+        TestAction::run(indoc! {r#"
+            const holey = [0, "foo", , Infinity];
+            const fromRes = Array.from(holey);
+            const forOfRes = [];
+            for (const v of holey) forOfRes.push(v);
+        "#}),
+        TestAction::assert_eq("fromRes.length", JsValue::new(4)),
+        TestAction::assert_eq("fromRes[0]", JsValue::new(0)),
+        TestAction::assert_eq("fromRes[1]", js_str!("foo")),
+        TestAction::assert_eq("fromRes[2] === undefined", true),
+        TestAction::assert_eq("fromRes[3] === Infinity", true),
+        TestAction::assert_eq("forOfRes.length", JsValue::new(4)),
+        TestAction::assert_eq("forOfRes[0]", JsValue::new(0)),
+        TestAction::assert_eq("forOfRes[1]", js_str!("foo")),
+        TestAction::assert_eq("forOfRes[2] === undefined", true),
+        TestAction::assert_eq("forOfRes[3] === Infinity", true),
+    ]);
+}

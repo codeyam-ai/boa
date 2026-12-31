@@ -418,17 +418,20 @@ impl FastForIn {
                 let slot_opt = *slot_opt;
                 let clean_for_hop = self.clean_hop_proto && !self.keys.0;
                 self.index += 1;
-                let k_val = JsValue::new(k);
+                let k_val = JsValue::new(k.clone());
                 #[cfg(not(feature = "jsvalue-enum"))]
                 if let Some((slot_idx, attrs)) = slot_opt {
-                    context.vm.prop_key_cache.set(crate::vm::PropKeyCacheEntry {
-                        epoch: cur_epoch,
-                        shape_addr: self.shape_addr,
-                        key_bits: k_val.to_raw_bits(),
-                        slot_index: slot_idx,
-                        attrs,
-                        clean_for_hop,
-                    });
+                    context.vm.prop_key_cache.set(
+                        crate::vm::PropKeyCacheEntry {
+                            epoch: cur_epoch,
+                            shape_addr: self.shape_addr,
+                            key_bits: k_val.to_raw_bits(),
+                            slot_index: slot_idx,
+                            attrs,
+                            clean_for_hop,
+                        },
+                        k,
+                    );
                 }
                 self.current = k_val;
                 return Ok(false);
@@ -535,7 +538,7 @@ impl FastForIn {
     pub(crate) fn try_step_fast_inline_value(
         &mut self,
         cur_epoch: u64,
-        cache: &std::cell::Cell<crate::vm::PropKeyCacheEntry>,
+        cache: &crate::vm::PropKeyCache,
     ) -> Option<Option<JsValue>> {
         if self.proto_fallback.is_some() || self.epoch != cur_epoch {
             return None;
@@ -594,23 +597,29 @@ impl FastForIn {
         self.index += 1;
         #[cfg(not(feature = "jsvalue-enum"))]
         if let Some((slot_idx, attrs)) = slot_opt {
-            cache.set(crate::vm::PropKeyCacheEntry {
-                epoch: cur_epoch,
-                shape_addr: self.shape_addr,
-                key_bits: k_val.to_raw_bits(),
-                slot_index: slot_idx,
-                attrs,
-                clean_for_hop,
-            });
+            cache.set(
+                crate::vm::PropKeyCacheEntry {
+                    epoch: cur_epoch,
+                    shape_addr: self.shape_addr,
+                    key_bits: k_val.to_raw_bits(),
+                    slot_index: slot_idx,
+                    attrs,
+                    clean_for_hop,
+                },
+                k.clone(),
+            );
         } else if clean_for_hop && self.had_indexed && self.dense_indexed_len != u32::MAX {
-            cache.set(crate::vm::PropKeyCacheEntry {
-                epoch: cur_epoch,
-                shape_addr: self.shape_addr,
-                key_bits: k_val.to_raw_bits(),
-                slot_index: u32::MAX,
-                attrs: crate::object::shape::slot::SlotAttributes::empty(),
-                clean_for_hop: true,
-            });
+            cache.set(
+                crate::vm::PropKeyCacheEntry {
+                    epoch: cur_epoch,
+                    shape_addr: self.shape_addr,
+                    key_bits: k_val.to_raw_bits(),
+                    slot_index: u32::MAX,
+                    attrs: crate::object::shape::slot::SlotAttributes::empty(),
+                    clean_for_hop: true,
+                },
+                k.clone(),
+            );
         }
         let _ = cache;
         Some(Some(k_val))
@@ -624,7 +633,7 @@ impl FastForIn {
     pub(crate) fn try_step_fast_inline(
         &mut self,
         cur_epoch: u64,
-        cache: &std::cell::Cell<crate::vm::PropKeyCacheEntry>,
+        cache: &crate::vm::PropKeyCache,
     ) -> Option<bool> {
         if self.proto_fallback.is_some() || self.epoch != cur_epoch {
             return None;
@@ -684,26 +693,32 @@ impl FastForIn {
         let slot_opt = *slot_opt;
         let clean_for_hop = self.clean_hop_proto && !self.keys.0;
         self.index += 1;
-        let k_val = JsValue::new(k);
+        let k_val = JsValue::new(k.clone());
         #[cfg(not(feature = "jsvalue-enum"))]
         if let Some((slot_idx, attrs)) = slot_opt {
-            cache.set(crate::vm::PropKeyCacheEntry {
-                epoch: cur_epoch,
-                shape_addr: self.shape_addr,
-                key_bits: k_val.to_raw_bits(),
-                slot_index: slot_idx,
-                attrs,
-                clean_for_hop,
-            });
+            cache.set(
+                crate::vm::PropKeyCacheEntry {
+                    epoch: cur_epoch,
+                    shape_addr: self.shape_addr,
+                    key_bits: k_val.to_raw_bits(),
+                    slot_index: slot_idx,
+                    attrs,
+                    clean_for_hop,
+                },
+                k,
+            );
         } else if clean_for_hop && self.had_indexed && self.dense_indexed_len != u32::MAX {
-            cache.set(crate::vm::PropKeyCacheEntry {
-                epoch: cur_epoch,
-                shape_addr: self.shape_addr,
-                key_bits: k_val.to_raw_bits(),
-                slot_index: u32::MAX,
-                attrs: crate::object::shape::slot::SlotAttributes::empty(),
-                clean_for_hop: true,
-            });
+            cache.set(
+                crate::vm::PropKeyCacheEntry {
+                    epoch: cur_epoch,
+                    shape_addr: self.shape_addr,
+                    key_bits: k_val.to_raw_bits(),
+                    slot_index: u32::MAX,
+                    attrs: crate::object::shape::slot::SlotAttributes::empty(),
+                    clean_for_hop: true,
+                },
+                k,
+            );
         }
         let _ = cache;
         self.current = k_val;

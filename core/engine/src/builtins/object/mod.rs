@@ -1529,14 +1529,17 @@ impl OrdinaryObject {
                 let shape = borrowed.shape();
                 if let Some(slot) = shape.lookup(&PropertyKey::String(s.clone())) {
                     #[cfg(not(feature = "jsvalue-enum"))]
-                    vm.prop_key_cache.set(crate::vm::PropKeyCacheEntry {
-                        epoch: boa_gc::collection_epoch(),
-                        shape_addr: shape.to_addr_usize(),
-                        key_bits: key.to_raw_bits(),
-                        slot_index: slot.index,
-                        attrs: slot.attributes,
-                        clean_for_hop: false,
-                    });
+                    vm.prop_key_cache.set(
+                        crate::vm::PropKeyCacheEntry {
+                            epoch: boa_gc::collection_epoch(),
+                            shape_addr: shape.to_addr_usize(),
+                            key_bits: key.to_raw_bits(),
+                            slot_index: slot.index,
+                            attrs: slot.attributes,
+                            clean_for_hop: false,
+                        },
+                        s.clone(),
+                    );
                     return Some(true);
                 }
                 return Some(false);

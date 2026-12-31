@@ -98,6 +98,39 @@ impl PropKeyCacheEntry {
     };
 }
 
+/// 1-entry cache wrapper pairing [`PropKeyCacheEntry`] with an owned [`JsString`]
+/// keepalive so the cached string's heap address cannot be freed and reused by a
+/// different string while referenced by `key_bits`.
+#[derive(Debug)]
+pub(crate) struct PropKeyCache {
+    entry: std::cell::Cell<PropKeyCacheEntry>,
+    #[cfg(not(feature = "jsvalue-enum"))]
+    keepalive: std::cell::RefCell<Option<JsString>>,
+}
+
+impl PropKeyCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entry: std::cell::Cell::new(PropKeyCacheEntry::EMPTY),
+            #[cfg(not(feature = "jsvalue-enum"))]
+            keepalive: std::cell::RefCell::new(None),
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn get(&self) -> PropKeyCacheEntry {
+        self.entry.get()
+    }
+
+    #[cfg(not(feature = "jsvalue-enum"))]
+    #[inline]
+    pub(crate) fn set(&self, entry: PropKeyCacheEntry, key: JsString) {
+        *self.keepalive.borrow_mut() = Some(key);
+        self.entry.set(entry);
+    }
+}
+
 /// Virtual Machine.
 #[derive(Debug)]
 pub struct Vm {
@@ -212,7 +245,7 @@ pub struct Vm {
     pub(crate) skip_graph_clone_once: bool,
 
     /// 1-entry cache for dynamic `(shape, string_key)` own-property lookups (`for..in` + `hasOwnProperty` + `obj[k]`).
-    pub(crate) prop_key_cache: std::cell::Cell<PropKeyCacheEntry>,
+    pub(crate) prop_key_cache: PropKeyCache,
 
     #[cfg(feature = "trace")]
     pub(crate) trace: bool,
@@ -615,7 +648,7 @@ impl Vm {
             obj_proto_no_desc_val: std::cell::Cell::new(false),
             graph_walk_id_cache: std::cell::RefCell::new(None),
             skip_graph_clone_once: false,
-            prop_key_cache: std::cell::Cell::new(PropKeyCacheEntry::EMPTY),
+            prop_key_cache: PropKeyCache::new(),
             #[cfg(feature = "trace")]
             trace: false,
             #[cfg(feature = "trace")]
@@ -9581,20 +9614,23 @@ impl Context {
                                             ))
                                             .and_then(|slot| {
                                                 #[cfg(not(feature = "jsvalue-enum"))]
-                                                self.vm.prop_key_cache.set(PropKeyCacheEntry {
-                                                    epoch: ic_epoch,
-                                                    shape_addr,
-                                                    key_bits: unsafe {
-                                                        self.vm
-                                                            .stack
-                                                            .stack
-                                                            .get_unchecked(rp + key_r)
-                                                            .to_raw_bits()
+                                                self.vm.prop_key_cache.set(
+                                                    PropKeyCacheEntry {
+                                                        epoch: ic_epoch,
+                                                        shape_addr,
+                                                        key_bits: unsafe {
+                                                            self.vm
+                                                                .stack
+                                                                .stack
+                                                                .get_unchecked(rp + key_r)
+                                                                .to_raw_bits()
+                                                        },
+                                                        slot_index: slot.index,
+                                                        attrs: slot.attributes,
+                                                        clean_for_hop: false,
                                                     },
-                                                    slot_index: slot.index,
-                                                    attrs: slot.attributes,
-                                                    clean_for_hop: false,
-                                                });
+                                                    s.clone(),
+                                                );
                                                 (!slot.attributes.is_accessor_descriptor()).then(
                                                     || {
                                                         borrowed.properties().storage

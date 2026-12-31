@@ -137,6 +137,9 @@ fn find_group_name_close(cps: &[CodePoint], start: usize) -> Option<usize> {
 /// `(?:\i_1\i_2...\i_k)` concatenations. Returns `pattern` unchanged when no
 /// capturing group name appears more than once.
 pub(crate) fn rewrite_duplicate_named_backrefs(pattern: Vec<u32>, unicode_sets: bool) -> Vec<u32> {
+    if !pattern.windows(3).any(|w| w == [0x5C, 0x6B, 0x3C]) {
+        return pattern;
+    }
     let named_groups = collect_named_group_indices(&pattern, unicode_sets);
     if !named_groups.values().any(|indices| indices.len() > 1) {
         return pattern;

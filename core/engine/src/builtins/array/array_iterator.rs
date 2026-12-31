@@ -135,10 +135,10 @@ impl ArrayIterator {
             return Some(Some(val));
         }
         if Array::array_proto_chain_has_no_indices(context)
-            && props.get_fast_indexed_property(idx, true).is_some()
+            && let Some(val) = props.get_fast_indexed_property(idx, true)
         {
             self.next_index = index + 1;
-            return Some(Some(JsValue::undefined()));
+            return Some(Some(val));
         }
         None
     }

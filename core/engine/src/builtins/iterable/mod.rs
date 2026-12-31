@@ -526,11 +526,11 @@ impl IteratorRecord {
             return Some(Some(val));
         }
         if crate::builtins::Array::array_proto_chain_has_no_indices(context)
-            && props.get_fast_indexed_property(idx, true).is_some()
+            && let Some(val) = props.get_fast_indexed_property(idx, true)
         {
             self.fast_array_idx = idx + 1;
             self.done = false;
-            return Some(Some(JsValue::undefined()));
+            return Some(Some(val));
         }
         None
     }
@@ -609,7 +609,7 @@ impl IteratorRecord {
     pub(crate) fn try_step_fast_for_in_inline_value(
         &mut self,
         cur_epoch: u64,
-        cache: &std::cell::Cell<crate::vm::PropKeyCacheEntry>,
+        cache: &crate::vm::PropKeyCache,
     ) -> Option<Option<JsValue>> {
         let res = self
             .for_in
@@ -624,7 +624,7 @@ impl IteratorRecord {
     pub(crate) fn try_step_fast_for_in_inline(
         &mut self,
         cur_epoch: u64,
-        cache: &std::cell::Cell<crate::vm::PropKeyCacheEntry>,
+        cache: &crate::vm::PropKeyCache,
     ) -> Option<bool> {
         let done = self.for_in.as_mut()?.try_step_fast_inline(cur_epoch, cache)?;
         self.done = done;
