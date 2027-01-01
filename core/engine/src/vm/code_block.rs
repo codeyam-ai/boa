@@ -532,6 +532,10 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) int_loops: Option<Box<[super::int_loop::IntLoop]>>,
 
+    /// Lazily compiled quickened OO register-IR program for hot OO loop/method execution.
+    #[unsafe_ignore_trace]
+    pub(crate) oo_ir: RefCell<Option<Option<std::rc::Rc<super::oo_ir::OoProgram>>>>,
+
     /// Optional precompiled generic recursive `for..in` graph walker or ID-minter plan.
     #[unsafe_ignore_trace]
     pub(crate) graph_walk: Option<Box<super::graph_walk::GraphWalkMeta>>,
@@ -631,6 +635,7 @@ impl CodeBlock {
             int_expr: None,
             numeric_loops: None,
             int_loops: None,
+            oo_ir: RefCell::new(None),
             graph_walk: None,
             leaf_ctor: LeafCtorFastPath::default(),
             this_mode: ThisMode::Global,

@@ -54,6 +54,7 @@ pub(crate) mod inline_cache;
 pub(crate) mod int_expr;
 pub(crate) mod int_loop;
 pub(crate) mod numeric_loop;
+pub(crate) mod oo_ir;
 mod runtime_limits;
 
 pub(crate) mod opcode;
@@ -8596,6 +8597,70 @@ impl Context {
                                     ) {
                                         pc = next_pc;
                                         continue;
+                                    }
+                                }
+                                #[cfg(not(feature = "jsvalue-enum"))]
+                                if target < pc
+                                    && flags.contains(CallFrameFlags::THIS_VALUE_CACHED)
+                                    && (!cur_is_fast || cur_env_ptr.is_null())
+                                {
+                                    match oo_ir::try_exec_oo_loop(
+                                        self,
+                                        code_block_ptr,
+                                        pc as u32,
+                                        this_slot,
+                                        rp,
+                                        &mut loop_iter,
+                                        cur_is_fast,
+                                        base_frame_depth
+                                            + fast_frames.len()
+                                            + usize::from(cur_is_fast),
+                                        recursion_limit,
+                                        caller_realm_addr,
+                                        ic_epoch,
+                                    ) {
+                                        oo_ir::OoOutcome::Skip => {}
+                                        oo_ir::OoOutcome::Completed(next_pc) => {
+                                            pc = next_pc;
+                                            continue;
+                                        }
+                                        oo_ir::OoOutcome::Bailout(bail) => {
+                                            if cur_is_fast {
+                                                materialize_fast_frames(
+                                                    &mut self.vm,
+                                                    &mut fast_frames,
+                                                    FastFrame {
+                                                        fp: fp as u32,
+                                                        this_slot: this_slot as u32,
+                                                        rp: rp as u32,
+                                                        arg_count: arg_count as u32,
+                                                        pc: bail.base_pc,
+                                                        ret_dst,
+                                                        loop_iteration_count: loop_iter,
+                                                        flags,
+                                                        code_block: code_block_ptr,
+                                                        func_bits: cur_func_bits,
+                                                        env_ptr: cur_env_ptr,
+                                                    },
+                                                    &mut fast_locators,
+                                                    &mut fast_iterators,
+                                                );
+                                            } else {
+                                                if !fast_locators.is_empty() {
+                                                    flush_fast_locators(
+                                                        &mut self.vm,
+                                                        &mut fast_locators,
+                                                    );
+                                                }
+                                                let f0 = unsafe {
+                                                    self.vm.frames.last_mut().unwrap_unchecked()
+                                                };
+                                                f0.pc = bail.base_pc;
+                                                f0.loop_iteration_count = loop_iter;
+                                            }
+                                            oo_ir::materialize_nested_frames(self, bail);
+                                            continue 'reload_frame;
+                                        }
                                     }
                                 }
                                 if target < bytes_len

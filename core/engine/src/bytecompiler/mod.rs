@@ -6054,6 +6054,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             int_expr,
             numeric_loops,
             int_loops,
+            oo_ir: std::cell::RefCell::new(None),
             graph_walk: self.graph_walk,
             leaf_ctor,
             this_mode: self.this_mode,

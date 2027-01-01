@@ -2226,3 +2226,277 @@ fn numeric_loop_dot4x4_pack4_proven_bounds_and_typed_array_edge_cases() {
         TestAction::assert_eq("decOobOk", true),
     ]);
 }
+
+#[test]
+fn oo_ir_micro_vm_semantics_and_bailouts() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            var MASK_HELD = 4;
+            var MASK_SUSP = 2;
+            var MASK_RUN = 0;
+            var MASK_NOT_HELD = ~MASK_HELD;
+
+            function Node(id, state, task, link) {
+                this.id = id;
+                this.state = state;
+                this.task = task;
+                this.link = link;
+                this.queue = null;
+                this.label = "node-" + id;
+            }
+            Node.prototype.isHeldOrSuspended = function () {
+                return (this.state & MASK_HELD) != 0 || this.state == MASK_SUSP;
+            };
+            Node.prototype.markAsHeld = function () {
+                this.state = this.state | MASK_HELD;
+            };
+            Node.prototype.markAsNotHeld = function () {
+                this.state = this.state & MASK_NOT_HELD;
+            };
+            Node.prototype.markAsSuspended = function () {
+                this.state = this.state | MASK_SUSP;
+            };
+            Node.prototype.run = function () {
+                return this.task.step(this);
+            };
+
+            function T1(s) { this.s = s; this.n = 0; }
+            T1.prototype.step = function (node) {
+                this.n = this.n + 1;
+                if (this.n >= 4) return this.s.holdCurrent();
+                return this.s.suspendCurrent();
+            };
+            function T2(s) { this.s = s; this.n = 0; this.arr = [10, 20, 30, 40]; }
+            T2.prototype.step = function (node) {
+                var idx = this.n & 3;
+                this.arr[idx] = this.arr[idx] + 1;
+                this.n = this.n + 1;
+                return node.link;
+            };
+            function T3(s) { this.s = s; this.v = 0; }
+            T3.prototype.step = function (node) {
+                this.v = this.v + 2;
+                return this.s.releaseNext(node);
+            };
+            function T4(s) { this.s = s; this.last = ""; }
+            T4.prototype.step = function (node) {
+                var prev = node.label;
+                // Overwrite non-object string property while aliased in local register (`prev`).
+                node.label = "step-" + this.last.length;
+                this.last = prev;
+                return node.link;
+            };
+            function T5(s) { this.s = s; this.k = 0; }
+            T5.prototype.step = function (node) {
+                this.k = this.k + 1;
+                return node.link;
+            };
+
+            function Sched() {
+                this.list = null;
+                this.currentTcb = null;
+                this.currentId = 0;
+                this.holdCount = 0;
+                this.visited = 0;
+            }
+            Sched.prototype.holdCurrent = function () {
+                this.holdCount++;
+                this.currentTcb.markAsHeld();
+                return this.currentTcb.link;
+            };
+            Sched.prototype.suspendCurrent = function () {
+                this.currentTcb.markAsSuspended();
+                return this.currentTcb;
+            };
+            Sched.prototype.releaseNext = function (node) {
+                if (node.link != null) node.link.markAsNotHeld();
+                return node.link;
+            };
+            Sched.prototype.schedule = function () {
+                this.currentTcb = this.list;
+                while (this.currentTcb != null) {
+                    if (this.currentTcb.isHeldOrSuspended()) {
+                        this.currentTcb = this.currentTcb.link;
+                    } else {
+                        this.currentId = this.currentTcb.id;
+                        this.visited++;
+                        this.currentTcb = this.currentTcb.run();
+                    }
+                }
+            };
+
+            // 1. Polymorphic 5-shape dispatch (>4 PIC entries) + tail calls + OoLeaf + deferred string drops.
+            var sched = new Sched();
+            var t1 = new T1(sched), t2 = new T2(sched), t3 = new T3(sched), t4 = new T4(sched), t5 = new T5(sched);
+            var n5 = new Node(5, MASK_RUN, t5, null);
+            var n4 = new Node(4, MASK_RUN, t4, n5);
+            var n3 = new Node(3, MASK_RUN, t3, n4);
+            var n2 = new Node(2, MASK_RUN, t2, n3);
+            var n1 = new Node(1, MASK_RUN, t1, n2);
+            sched.list = n1;
+            for (var r = 0; r < 6; r++) {
+                n1.state = MASK_RUN; n2.state = MASK_RUN; n3.state = MASK_RUN; n4.state = MASK_RUN; n5.state = MASK_RUN;
+                sched.schedule();
+            }
+            var polyOk = sched.holdCount === 3 && t2.n === 6 && t2.arr[0] === 12 && t3.v === 12 && t4.last.length > 0 && t5.k === 6;
+
+            // 2. Reassigned global var observed immediately inside warmed OoProgram/OoLeaf.
+            n1.state = 8;
+            MASK_HELD = 8;
+            var vBefore = sched.visited;
+            n2.state = MASK_SUSP; n3.state = MASK_SUSP; n4.state = MASK_SUSP; n5.state = MASK_SUSP;
+            sched.schedule();
+            var globalReassignOk = sched.visited === vBefore;
+            MASK_HELD = 4;
+
+            // 3. Prototype mutation invalidates CallQuickCache immediately.
+            var patchedCalls = 0;
+            var origStep = T5.prototype.step;
+            T5.prototype.step = function (node) { patchedCalls++; return node.link; };
+            n5.state = MASK_RUN;
+            sched.schedule();
+            T5.prototype.step = origStep;
+            var protoMutOk = patchedCalls === 1;
+
+            // 4. Getter/setter & prototype write bailout preserve exact semantics.
+            var getterHits = 0;
+            var getterNode = new Node(9, MASK_RUN, t5, null);
+            Object.defineProperty(getterNode, "state", {
+                get: function () { getterHits++; return MASK_HELD; },
+                configurable: true,
+            });
+            sched.list = getterNode;
+            sched.schedule();
+            var getterOk = getterHits >= 1;
+
+            // 5. Dense array hole/OOB & i32 overflow bailout cleanly.
+            var ovfTask = {
+                x: 2147483647,
+                arr: [1, , 3],
+                step: function (node) {
+                    this.x = this.x + 1;
+                    this.oob = this.arr[1];
+                    return node.link;
+                }
+            };
+            var ovfNode = new Node(10, MASK_RUN, ovfTask, null);
+            sched.list = ovfNode;
+            sched.schedule();
+            var ovfOk = ovfTask.x === 2147483648 && ovfTask.oob === undefined;
+
+            // 6. Error.stack preserves caller frames across tail calls on deep bailout/throw.
+            function ThrowTask() {}
+            ThrowTask.prototype.step = function innerThrowStep(node) {
+                throw new Error("oo_ir_boom");
+            };
+            var errStack = "";
+            var throwNode = new Node(11, MASK_RUN, new ThrowTask(), null);
+            sched.list = throwNode;
+            try {
+                sched.schedule();
+            } catch (e) {
+                errStack = String(e.stack);
+            }
+            var stackOk = errStack.indexOf("innerThrowStep") !== -1;
+        "#}),
+        TestAction::assert_eq("polyOk", true),
+        TestAction::assert_eq("globalReassignOk", true),
+        TestAction::assert_eq("protoMutOk", true),
+        TestAction::assert_eq("getterOk", true),
+        TestAction::assert_eq("ovfOk", true),
+        TestAction::assert_eq("stackOk", true),
+    ]);
+}
+
+#[test]
+fn oo_ir_runtime_limits_and_interrupt_hook() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    // 1. loop_iteration_limit enforced inside OoProgram loop.
+    {
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(200);
+        let res = ctx.eval(Source::from_bytes(indoc! {r#"
+            function Box() { this.c = 0; }
+            Box.prototype.bump = function () { this.c = this.c + 1; return this.c; };
+            Box.prototype.spin = function () {
+                while (this.c >= 0) { this.bump(); }
+            };
+            new Box().spin();
+        "#}));
+        assert!(res.is_err(), "expected loop_iteration_limit error");
+    }
+
+    // 2. recursion_limit enforced across nested OoProgram method calls.
+    {
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_recursion_limit(20);
+        let res = ctx.eval(Source::from_bytes(indoc! {r#"
+            function Rec() { this.n = 0; }
+            Rec.prototype.down = function (k) {
+                if (k <= 0) return 0;
+                return this.down(k - 1);
+            };
+            Rec.prototype.go = function () {
+                var s = 0;
+                while (this.n < 3) {
+                    this.n++;
+                    s += this.down(50);
+                }
+                return s;
+            };
+            new Rec().go();
+        "#}));
+        assert!(res.is_err(), "expected recursion_limit error");
+    }
+
+    // 3. interrupt_hook stops an infinite OoProgram loop.
+    {
+        let mut ctx = Context::default();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_c = Arc::clone(&ticks);
+        ctx.set_interrupt_hook(Some(std::rc::Rc::new(move || {
+            ticks_c.fetch_add(1, Ordering::Relaxed) >= 2
+        })));
+        let res = ctx.eval(Source::from_bytes(indoc! {r#"
+            function Spin() { this.x = 0; }
+            Spin.prototype.inc = function () { this.x = (this.x + 1) & 1023; };
+            Spin.prototype.loop = function () {
+                while (this.x >= 0) { this.inc(); }
+            };
+            new Spin().loop();
+        "#}));
+        assert!(res.is_err(), "expected interrupt_hook termination");
+        assert!(ticks.load(Ordering::Relaxed) >= 2);
+    }
+
+    // 4. Global lexical shadowing (`let`) in a subsequent script overrides global var.
+    {
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes(indoc! {r#"
+            globalThis.G_FLAG = 1;
+            function Holder() { this.v = 0; }
+            Holder.prototype.readG = function () { return (this.v & G_FLAG) != 0 || this.v == G_FLAG; };
+            Holder.prototype.run = function () {
+                var n = 0;
+                var i = 0;
+                while (i < 5) {
+                    if (this.readG()) n++;
+                    i++;
+                }
+                return n;
+            };
+            var h = new Holder();
+            h.v = 1;
+        "#}))
+            .unwrap();
+        let before = ctx.eval(Source::from_bytes("h.run()")).unwrap();
+        assert_eq!(before.as_i32(), Some(5));
+        ctx.eval(Source::from_bytes("let G_FLAG = 4;")).unwrap();
+        let after = ctx.eval(Source::from_bytes("h.run()")).unwrap();
+        assert_eq!(after.as_i32(), Some(0));
+    }
+}
