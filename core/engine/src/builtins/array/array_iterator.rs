@@ -152,21 +152,33 @@ impl ArrayIterator {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-%arrayiteratorprototype%.next
     pub(crate) fn next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        let object = this.as_object();
-        let mut array_iterator = object
-            .as_ref()
-            .and_then(JsObject::downcast_mut::<Self>)
-            .ok_or_else(|| JsNativeError::typ().with_message("`this` is not an ArrayIterator"))?;
-        let index = array_iterator.next_index;
-        if array_iterator.done {
-            return Ok(create_iter_result_object(
-                JsValue::undefined(),
-                true,
-                context,
-            ));
-        }
+        let Some(object) = this.as_object() else {
+            return Err(JsNativeError::typ()
+                .with_message("`this` is not an ArrayIterator")
+                .into());
+        };
+        // 3-6. Read internal slots and drop the borrow before invoking user code
+        // (`LengthOfArrayLike` / `Get`) so re-entrant calls to `iterator.next()`
+        // do not panic on a double borrow.
+        let (array, index, kind) = {
+            let array_iterator = object.downcast_ref::<Self>().ok_or_else(|| {
+                JsNativeError::typ().with_message("`this` is not an ArrayIterator")
+            })?;
+            if array_iterator.done {
+                return Ok(create_iter_result_object(
+                    JsValue::undefined(),
+                    true,
+                    context,
+                ));
+            }
+            (
+                array_iterator.array.clone(),
+                array_iterator.next_index,
+                array_iterator.kind,
+            )
+        };
 
-        let len = if let Some(f) = array_iterator.array.downcast_ref::<TypedArray>() {
+        let len = if let Some(f) = array.downcast_ref::<TypedArray>() {
             let buf = f.viewed_array_buffer().as_buffer();
             let Some(buf) = buf
                 .bytes(std::sync::atomic::Ordering::SeqCst)
@@ -179,26 +191,32 @@ impl ArrayIterator {
 
             f.array_length(buf.len())
         } else {
-            array_iterator.array.length_of_array_like(context)?
+            array.length_of_array_like(context)?
         };
 
         if index >= len {
-            array_iterator.done = true;
+            if let Some(mut array_iterator) = object.downcast_mut::<Self>() {
+                array_iterator.done = true;
+            }
             return Ok(create_iter_result_object(
                 JsValue::undefined(),
                 true,
                 context,
             ));
         }
-        array_iterator.next_index = index + 1;
-        match array_iterator.kind {
+
+        if let Some(mut array_iterator) = object.downcast_mut::<Self>() {
+            array_iterator.next_index = index + 1;
+        }
+
+        match kind {
             PropertyNameKind::Key => Ok(create_iter_result_object(index.into(), false, context)),
             PropertyNameKind::Value => {
-                let element_value = array_iterator.array.get(index, context)?;
+                let element_value = array.get(index, context)?;
                 Ok(create_iter_result_object(element_value, false, context))
             }
             PropertyNameKind::KeyAndValue => {
-                let element_value = array_iterator.array.get(index, context)?;
+                let element_value = array.get(index, context)?;
                 let result = Array::create_array_from_list([index.into(), element_value], context);
                 Ok(create_iter_result_object(result.into(), false, context))
             }

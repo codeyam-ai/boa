@@ -1016,3 +1016,25 @@ fn array_sort_length_at_most_one_does_not_access_index_zero() {
         result === obj && lengthReadCount === 1 && accessCount === 0
     "#})]);
 }
+
+#[test]
+fn array_iterator_next_reads_index_before_length_reentrantly() {
+    run_test_actions([TestAction::assert(indoc! {r#"
+        let iterator;
+        let nested = false;
+        let nestedKey;
+        const arrayLike = {
+            get length() {
+                if (!nested) {
+                    nested = true;
+                    nestedKey = iterator.next().value;
+                }
+                return 2;
+            },
+        };
+        iterator = Array.prototype.keys.call(arrayLike);
+        const outerKey = iterator.next().value;
+        const nextKey = iterator.next().value;
+        nestedKey === 0 && outerKey === 0 && nextKey === 1
+    "#})]);
+}

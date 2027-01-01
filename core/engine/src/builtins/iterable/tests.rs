@@ -502,3 +502,37 @@ fn iterator_includes_errors() {
         ),
     ]);
 }
+
+#[test]
+fn async_iterator_prototype_async_dispose() {
+    run_test_actions([
+        TestAction::run(
+            "async function* gen() {}
+             const AsyncIteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf(gen.prototype));
+             let returnCalled = false;
+             let argCount = -1;
+             let resolved = false;
+             let rejectedGetter = false;
+             const iter = Object.create(AsyncIteratorPrototype);
+             iter.return = async function() {
+                 returnCalled = true;
+                 argCount = arguments.length;
+                 return { done: true };
+             };
+             iter[Symbol.asyncDispose]().then(v => { resolved = (v === undefined); });
+             const bad = { get return() { throw new RangeError('boom'); } };
+             AsyncIteratorPrototype[Symbol.asyncDispose].call(bad).catch(e => {
+                 rejectedGetter = e instanceof RangeError;
+             });",
+        ),
+        TestAction::inspect_context(|ctx| {
+            ctx.run_jobs().expect("jobs run");
+        }),
+        TestAction::assert_eq(
+            "AsyncIteratorPrototype[Symbol.asyncDispose].name",
+            js_str!("[Symbol.asyncDispose]"),
+        ),
+        TestAction::assert_eq("AsyncIteratorPrototype[Symbol.asyncDispose].length", 0),
+        TestAction::assert("returnCalled && argCount === 0 && resolved && rejectedGetter"),
+    ]);
+}
