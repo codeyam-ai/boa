@@ -1788,3 +1788,148 @@ fn dense_array_closure_binding_clamp_and_branch_numeric_loops_preserve_semantics
         TestAction::assert_eq("negZeroOk", true),
     ]);
 }
+
+#[test]
+fn flat_int_expr_and_large_int_loop_preserve_semantics() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            var chrsz = 8;
+            function safe_add(x, y) {
+                return ((x & 0xffffffff) + (y & 0xffffffff)) & 0xffffffff;
+            }
+            function bit_rol(num, cnt) {
+                return (num << cnt) | (num >>> (32 - cnt));
+            }
+            function md5_cmn(q, a, b, x, s, t) {
+                return safe_add(bit_rol(safe_add(safe_add(a, q), safe_add(x, t)), s), b);
+            }
+            function md5_ff(a, b, c, d, x, s, t) {
+                return md5_cmn((b & c) | ((~b) & d), a, b, x, s, t);
+            }
+            function md5_gg(a, b, c, d, x, s, t) {
+                return md5_cmn((b & d) | (c & (~d)), a, b, x, s, t);
+            }
+            function md5_hh(a, b, c, d, x, s, t) {
+                return md5_cmn(b ^ c ^ d, a, b, x, s, t);
+            }
+            function md5_ii(a, b, c, d, x, s, t) {
+                return md5_cmn(c ^ (b | (~d)), a, b, x, s, t);
+            }
+
+            // 1. Large unrolled IntLoop (>16 call sites, ArrLen, transitive FlatIntExpr, HoleyDenseI32 bailout)
+            function unrolled_mix(x) {
+                var a = 1732584193, b = -271733879, c = -1732584194, d = 271733878;
+                for (var i = 0; i < x.length; i += 16) {
+                    var olda = a, oldb = b, oldc = c, oldd = d;
+                    a = md5_ff(a, b, c, d, x[i + 0], 7, -680876936);
+                    d = md5_ff(d, a, b, c, x[i + 1], 12, -389564586);
+                    c = md5_ff(c, d, a, b, x[i + 2], 17, 606105819);
+                    b = md5_ff(b, c, d, a, x[i + 3], 22, -1044525330);
+                    a = md5_gg(a, b, c, d, x[i + 4], 5, -165796510);
+                    d = md5_gg(d, a, b, c, x[i + 5], 9, -1069501632);
+                    c = md5_gg(c, d, a, b, x[i + 6], 14, 643717713);
+                    b = md5_gg(b, c, d, a, x[i + 7], 20, -373897302);
+                    a = md5_hh(a, b, c, d, x[i + 8], 4, -378558);
+                    d = md5_hh(d, a, b, c, x[i + 9], 11, -2022574463);
+                    c = md5_hh(c, d, a, b, x[i + 10], 16, 1839030562);
+                    b = md5_hh(b, c, d, a, x[i + 11], 23, -35309556);
+                    a = md5_ii(a, b, c, d, x[i + 12], 6, -198630844);
+                    d = md5_ii(d, a, b, c, x[i + 13], 10, 1126891415);
+                    c = md5_ii(c, d, a, b, x[i + 14], 15, -1416354905);
+                    b = md5_ii(b, c, d, a, x[i + 15], 21, -57434055);
+                    a = safe_add(a, olda);
+                    b = safe_add(b, oldb);
+                    c = safe_add(c, oldc);
+                    d = safe_add(d, oldd);
+                }
+                return [a, b, c, d];
+            }
+            var data = [];
+            for (var k = 0; k < 64; k++) data[k] = (k + 1) * 17;
+            // Add a holey tail block like core_md5 padding
+            data[64] = 128;
+            data[78] = 2048;
+            var r1 = unrolled_mix(data);
+            var r2 = unrolled_mix(data);
+            var loopParityOk = r1[0] === r2[0] && r1[1] === r2[1] && r1[2] === r2[2] && r1[3] === r2[3];
+
+            // 2. Transitive callee reassignment invalidates CachedFlatIntExpr & IntLoop
+            var origSafeAdd = safe_add;
+            var origRol = bit_rol;
+            safe_add = function (x, y) { return (x - y) | 0; };
+            var rSub = unrolled_mix(data);
+            var directSub = md5_ff(1, 2, 3, 4, 5, 7, 9);
+            safe_add = origSafeAdd;
+            bit_rol = function (n, c) { return (n ^ c) | 0; };
+            var rXor = unrolled_mix(data);
+            bit_rol = origRol;
+            var rRestored = unrolled_mix(data);
+            var reassignOk = rSub[0] !== r1[0]
+                && rXor[0] !== r1[0]
+                && rRestored[0] === r1[0]
+                && directSub === ((((1 - ((2 & 3) | ((~2) & 4))) - (5 - 9)) << 7 | (((1 - ((2 & 3) | ((~2) & 4))) - (5 - 9)) >>> 25)) - 2);
+
+            // 3. Arity edge cases, arguments object, and safe_add i32 boundary
+            var tooFew = md5_ff(1, 2, 3);
+            var tooMany = md5_ff(1, 2, 3, 4, 5, 7, -680876936, 999, 1000);
+            var exact7 = md5_ff(1, 2, 3, 4, 5, 7, -680876936);
+            function usesArgs(x, y) { return arguments.length + x + y; }
+            var arityOk = typeof tooFew === "number"
+                && tooMany === exact7
+                && usesArgs(10, 20, 30) === 33
+                && safe_add(0x7fffffff, 1) === -2147483648;
+
+            // 4. Buffered ArrView append + exact sync on mid-loop bailout & ArrLen tracking
+            function pack_and_bail(str, step) {
+                var bin = Array();
+                var mask = (1 << step) - 1;
+                for (var i = 0; i < str.length * step; i += step) {
+                    bin[i >> 5] |= (str.charCodeAt(i / step) & mask) << (i % 32);
+                }
+                return bin;
+            }
+            var longStr = "abcdefghijklmnopqrstuvwxyz012345".repeat(20);
+            var p8 = pack_and_bail(longStr, 8);
+            var p8Again = pack_and_bail(longStr, 8);
+            // Force bailout mid-append via i32 overflow
+            function grow_then_overflow(n) {
+                var a = [];
+                var v = 2147483640;
+                for (var i = 0; i < n; i++) {
+                    a[i] = v;
+                    v = v + 2;
+                }
+                return a;
+            }
+            var ov = grow_then_overflow(16);
+            var appendBailOk = p8.length === longStr.length / 4
+                && p8[0] === p8Again[0]
+                && p8[p8.length - 1] === p8Again[p8Again.length - 1]
+                && ov.length === 16
+                && ov[0] === 2147483640
+                && ov[4] === 2147483648
+                && ov[15] === 2147483670;
+
+            // 5. DivExact & ModPos power-of-2 vs non-power-of-2 & non-exact bailout
+            function divModMix(n, d, m) {
+                var arr = [];
+                for (var i = 0; i < n; i++) {
+                    arr[i] = ((i * d) / d) + (i % m);
+                }
+                return arr;
+            }
+            var pow2 = divModMix(20, 8, 16);
+            var nonPow2 = divModMix(20, 3, 5);
+            var divModOk = pow2.length === 20 && pow2[19] === 19 + 3
+                && nonPow2.length === 20 && nonPow2[19] === 19 + 4;
+        "#}),
+        TestAction::assert_eq("loopParityOk", true),
+        TestAction::assert_eq("reassignOk", true),
+        TestAction::assert_eq("arityOk", true),
+        TestAction::assert_eq("appendBailOk", true),
+        TestAction::assert_eq("divModOk", true),
+        // 6. Global lexical declaration in a later script invalidates CachedFlatIntExpr
+        TestAction::run("let safe_add_shadow_check = 1;"),
+        TestAction::assert_eq("md5_ff(1, 2, 3, 4, 5, 7, -680876936) === exact7", true),
+    ]);
+}

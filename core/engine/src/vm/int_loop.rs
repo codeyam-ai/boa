@@ -17,7 +17,7 @@
 //! any out-of-bounds access, hole, overflow, loop-iteration limit, or interrupt
 //! safepoint.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use boa_ast::scope::BindingLocator;
 use boa_string::JsStrVariant;
@@ -29,7 +29,7 @@ use crate::{
     vm::{
         CodeBlock, Handler,
         inline_cache::InlineCache,
-        int_expr::{self, IntExprFastKind, IntExprProgram},
+        int_expr::{self, FlatIntExpr, IntExprFastKind, IntExprProgram, IntGlobalEnv},
         opcode::{Bytecode, Instruction, InstructionIterator},
     },
 };
@@ -47,14 +47,17 @@ const MAX_STRS: usize = 2;
 /// Maximum distinct read-only global `i32` bindings in a single [`IntLoop`].
 const MAX_GLOBALS: usize = 8;
 
-/// Maximum distinct pure `IntExprProgram` global call sites in a single [`IntLoop`].
-const MAX_CALL_SITES: usize = 16;
+/// Maximum distinct global `IntExprProgram` callees validated at loop entry.
+const MAX_CALL_TARGETS: usize = 16;
+
+/// Maximum global `IntExprProgram` call sites in a single [`IntLoop`].
+const MAX_CALL_SITES: usize = 128;
 
 /// Maximum arguments to a global `IntExprProgram` call inside an [`IntLoop`].
 const MAX_CALL_ARGS: usize = 7;
 
 /// Maximum bytecode instructions in a single recognized loop body.
-const MAX_BODY_OPS: usize = 160;
+const MAX_BODY_OPS: usize = 1536;
 
 /// Maximum basic blocks in a single recognized loop body.
 const MAX_BLOCKS: usize = 32;
@@ -79,10 +82,10 @@ pub(crate) enum IntLoopKind {
     TopJump,
 }
 
-/// Out-of-line metadata for a global `IntExprProgram` call inside an [`IntLoop`].
+/// Out-of-line metadata for a global `IntExprProgram` call site inside an [`IntLoop`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IntLoopCallSite {
-    pub(crate) ic_idx: u32,
+    pub(crate) target: u8,
     pub(crate) argc: u8,
     pub(crate) args: [u8; MAX_CALL_ARGS],
 }
@@ -218,6 +221,11 @@ pub(crate) enum IntLoopOp {
         idx: u8,
         val: u8,
     },
+    /// `dst = arr.length` (cached JS array length, kept in sync on append).
+    ArrLen {
+        dst: u8,
+        arr: u8,
+    },
     /// `dst = str.length` (cached at loop entry).
     StrLen {
         dst: u8,
@@ -306,6 +314,7 @@ pub(crate) struct IntLoop {
     pub(crate) str_vm_regs: Box<[u32]>,
     pub(crate) uses_char_code_at: bool,
     pub(crate) globals: Box<[IntLoopGlobal]>,
+    pub(crate) call_targets: Box<[u32]>,
     pub(crate) call_sites: Box<[IntLoopCallSite]>,
     pub(crate) ops: Box<[IntLoopOp]>,
     pub(crate) bail_meta: Box<[BailMeta]>,
@@ -480,6 +489,7 @@ fn op_written_vm_slot(op: IntLoopOp, scalar_vm_regs: &[u32]) -> Option<u8> {
         | IntLoopOp::UShr { dst, .. }
         | IntLoopOp::LoadArrStrict { dst, .. }
         | IntLoopOp::LoadArrOrZero { dst, .. }
+        | IntLoopOp::ArrLen { dst, .. }
         | IntLoopOp::StrLen { dst, .. }
         | IntLoopOp::StrCharCodeAt { dst, .. }
         | IntLoopOp::CallGlobal { dst, .. } => dst,
@@ -639,6 +649,7 @@ fn compile_single_int_loop(
     // Must actually use at least one array, string, or global IntExpr call to be worthwhile.
     let mut scalar_vm_regs: Vec<u32> = Vec::new();
     let mut globals: Vec<IntLoopGlobal> = Vec::new();
+    let mut call_targets: Vec<u32> = Vec::new();
     let mut call_sites: Vec<IntLoopCallSite> = Vec::new();
     let mut ops: Vec<IntLoopOp> = Vec::new();
     let mut bail_meta: Vec<BailMeta> = Vec::new();
@@ -672,7 +683,12 @@ fn compile_single_int_loop(
         Some(slot)
     };
 
-    let alloc_scratch = |scalar_regs: &mut Vec<u32>| -> Option<u8> {
+    let alloc_scratch = |scalar_regs: &mut Vec<u32>, busy_mask: u64| -> Option<u8> {
+        for (idx, &vm_reg) in scalar_regs.iter().enumerate() {
+            if vm_reg == SCRATCH_VM_REG && (busy_mask >> idx) & 1 == 0 {
+                return Some(idx as u8);
+            }
+        }
         if scalar_regs.len() >= MAX_SCALARS {
             return None;
         }
@@ -759,6 +775,21 @@ fn compile_single_int_loop(
             }};
         }
 
+        macro_rules! scratch_busy_mask {
+            () => {{
+                let mut m = 0u64;
+                for &s in &val_stack {
+                    m |= 1u64 << s;
+                }
+                if let Some(ref g) = expr_guard {
+                    for &s in g.remap.values() {
+                        m |= 1u64 << s;
+                    }
+                }
+                m
+            }};
+        }
+
         macro_rules! write_scalar {
             ($vm_reg:expr, $allow_commit:expr) => {{
                 let r: u32 = $vm_reg;
@@ -771,7 +802,14 @@ fn compile_single_int_loop(
                     {
                         existing
                     } else {
-                        let sc = alloc_scratch(&mut scalar_vm_regs)?;
+                        let mut busy = 0u64;
+                        for &s in &val_stack {
+                            busy |= 1u64 << s;
+                        }
+                        for &s in g.remap.values() {
+                            busy |= 1u64 << s;
+                        }
+                        let sc = alloc_scratch(&mut scalar_vm_regs, busy)?;
                         g.remap.insert(r, sc);
                         sc
                     }
@@ -1125,9 +1163,22 @@ fn compile_single_int_loop(
                 has_useful_work = true;
             }
             Instruction::GetLengthProperty { dst, value, .. } => {
-                let str_slot = str_vm_regs.iter().position(|&r| r == u32::from(value))? as u8;
-                let d = write_scalar!(u32::from(dst), false);
-                emit_op!(IntLoopOp::StrLen { dst: d, str_slot });
+                let vreg = u32::from(value);
+                if let Some(str_slot) = str_vm_regs.iter().position(|&r| r == vreg) {
+                    let d = write_scalar!(u32::from(dst), false);
+                    emit_op!(IntLoopOp::StrLen {
+                        dst: d,
+                        str_slot: str_slot as u8,
+                    });
+                } else if let Some(arr_slot) = arr_vm_regs.iter().position(|&r| r == vreg) {
+                    let d = write_scalar!(u32::from(dst), false);
+                    emit_op!(IntLoopOp::ArrLen {
+                        dst: d,
+                        arr: arr_slot as u8,
+                    });
+                } else {
+                    return None;
+                }
                 has_useful_work = true;
             }
             Instruction::GetPropertyByName {
@@ -1139,9 +1190,22 @@ fn compile_single_int_loop(
                 if ic_entry.name != crate::js_str!("length") {
                     return None;
                 }
-                let str_slot = str_vm_regs.iter().position(|&r| r == u32::from(value))? as u8;
-                let d = write_scalar!(u32::from(dst), false);
-                emit_op!(IntLoopOp::StrLen { dst: d, str_slot });
+                let vreg = u32::from(value);
+                if let Some(str_slot) = str_vm_regs.iter().position(|&r| r == vreg) {
+                    let d = write_scalar!(u32::from(dst), false);
+                    emit_op!(IntLoopOp::StrLen {
+                        dst: d,
+                        str_slot: str_slot as u8,
+                    });
+                } else if let Some(arr_slot) = arr_vm_regs.iter().position(|&r| r == vreg) {
+                    let d = write_scalar!(u32::from(dst), false);
+                    emit_op!(IntLoopOp::ArrLen {
+                        dst: d,
+                        arr: arr_slot as u8,
+                    });
+                } else {
+                    return None;
+                }
                 has_useful_work = true;
             }
             Instruction::PushMethodByName { value, ic_index } => {
@@ -1184,7 +1248,7 @@ fn compile_single_int_loop(
                 let idx_slot = read_scalar!(u32::from(arg));
                 let dst_raw = u32::from(dst);
                 let d = if dst_raw == u32::MAX {
-                    alloc_scratch(&mut scalar_vm_regs)?
+                    alloc_scratch(&mut scalar_vm_regs, scratch_busy_mask!())?
                 } else {
                     write_scalar!(dst_raw, false)
                 };
@@ -1262,14 +1326,14 @@ fn compile_single_int_loop(
                     }
                     Some(None) => {
                         bi += 1;
-                        alloc_scratch(&mut scalar_vm_regs)?
+                        alloc_scratch(&mut scalar_vm_regs, scratch_busy_mask!())?
                     }
                     None => {
                         if call_stack.is_empty() {
                             // Unconsumed value left on VM stack outside any enclosing call.
                             return None;
                         }
-                        let sc = alloc_scratch(&mut scalar_vm_regs)?;
+                        let sc = alloc_scratch(&mut scalar_vm_regs, scratch_busy_mask!())?;
                         val_stack.push(sc);
                         sc
                     }
@@ -1298,6 +1362,20 @@ fn compile_single_int_loop(
                         if argc > MAX_CALL_ARGS || call_sites.len() >= MAX_CALL_SITES {
                             return None;
                         }
+                        let callee_name = &ic.get(ic_idx as usize)?.name;
+                        let target_idx = if let Some(pos) = call_targets
+                            .iter()
+                            .position(|&existing| &ic[existing as usize].name == callee_name)
+                        {
+                            pos as u8
+                        } else {
+                            if call_targets.len() >= MAX_CALL_TARGETS {
+                                return None;
+                            }
+                            let idx = call_targets.len() as u8;
+                            call_targets.push(ic_idx);
+                            idx
+                        };
                         let mut args = [0u8; MAX_CALL_ARGS];
                         for (k, slot_out) in args[..argc].iter_mut().enumerate() {
                             *slot_out = val_stack[arg_start + k];
@@ -1310,7 +1388,7 @@ fn compile_single_int_loop(
                         }
                         let site_idx = call_sites.len() as u8;
                         call_sites.push(IntLoopCallSite {
-                            ic_idx,
+                            target: target_idx,
                             argc: argc as u8,
                             args,
                         });
@@ -1515,6 +1593,7 @@ fn compile_single_int_loop(
         str_vm_regs: str_vm_regs.into_boxed_slice(),
         uses_char_code_at,
         globals: globals.into_boxed_slice(),
+        call_targets: call_targets.into_boxed_slice(),
         call_sites: call_sites.into_boxed_slice(),
         ops: ops.into_boxed_slice(),
         bail_meta: bail_meta.into_boxed_slice(),
@@ -1530,10 +1609,14 @@ struct ArrView {
     vm_reg: u32,
     obj_id: usize,
     is_holey: bool,
+    needs_mut: bool,
     ptr_dense: *mut i32,
     ptr_holey: *const Option<i32>,
     len: usize,
+    cap: usize,
+    synced_len: usize,
     js_len: u32,
+    initial_js_len: u32,
 }
 
 impl ArrView {
@@ -1541,10 +1624,14 @@ impl ArrView {
         vm_reg: 0,
         obj_id: 0,
         is_holey: false,
+        needs_mut: false,
         ptr_dense: std::ptr::null_mut(),
         ptr_holey: std::ptr::null(),
         len: 0,
+        cap: 0,
+        synced_len: 0,
         js_len: 0,
+        initial_js_len: 0,
     };
 
     #[inline(always)]
@@ -1575,7 +1662,7 @@ impl ArrView {
 
     #[cold]
     #[inline(never)]
-    fn push_dense_i32(&mut self, stack: &[JsValue], rp: usize, val: i32) -> bool {
+    fn grow_and_push_dense_i32(&mut self, stack: &[JsValue], rp: usize, val: i32) -> bool {
         // SAFETY: `stack[rp + self.vm_reg]` was validated as an extensible non-prototype
         // default-shape `Array` with `DenseI32` storage, deduplicated across all slots.
         let Some(obj) =
@@ -1585,20 +1672,56 @@ impl ArrView {
         };
         let borrowed = unsafe { obj.as_mut_fast() };
         let props = borrowed.properties_mut();
+        if self.len > self.synced_len
+            && let IndexedProperties::DenseI32(ref mut vec) = props.indexed_properties
+        {
+            unsafe { vec.set_len(self.len) };
+            self.synced_len = self.len;
+        }
         if !props.indexed_properties.push_dense(&JsValue::new(val)) {
             return false;
         }
-        let new_len = self.len + 1;
-        if new_len as u32 > self.js_len {
-            props.storage[0] = (new_len as u32).into();
-            self.js_len = new_len as u32;
-        }
         if let IndexedProperties::DenseI32(ref mut vec) = props.indexed_properties {
+            let new_len = vec.len();
+            if new_len as u32 > self.js_len {
+                self.js_len = new_len as u32;
+            }
+            if self.js_len > self.initial_js_len {
+                props.storage[0] = self.js_len.into();
+                self.initial_js_len = self.js_len;
+            }
             self.ptr_dense = vec.as_mut_ptr();
-            self.len = vec.len();
+            self.len = new_len;
+            self.cap = vec.capacity();
+            self.synced_len = new_len;
             true
         } else {
             false
+        }
+    }
+}
+
+/// Flushes buffered `ThinVec` lengths and JS `Array.length` slots for all mutated arrays.
+#[inline]
+fn sync_written_arrs(unique_arrs: &[ArrView], stack: &[JsValue], rp: usize) {
+    for view in unique_arrs {
+        if !view.needs_mut || (view.len == view.synced_len && view.js_len == view.initial_js_len) {
+            continue;
+        }
+        let Some(obj) =
+            unsafe { stack.get_unchecked(rp + view.vm_reg as usize) }.as_object_borrowed()
+        else {
+            continue;
+        };
+        let borrowed = unsafe { obj.as_mut_fast() };
+        let props = borrowed.properties_mut();
+        if view.len != view.synced_len
+            && let IndexedProperties::DenseI32(ref mut vec) = props.indexed_properties
+        {
+            unsafe { vec.set_len(view.len) };
+        }
+        if view.js_len != view.initial_js_len {
+            props.storage[0] = view.js_len.into();
         }
     }
 }
@@ -1630,19 +1753,26 @@ impl StrView {
     }
 }
 
+/// Dispatch kind for a pre-validated global `IntExprProgram` call target.
+#[derive(Clone, Copy)]
+enum ResolvedCallKind {
+    WrapAdd32,
+    Rotl32,
+    Flat(*const FlatIntExpr),
+    Generic(*const CodeBlock, *const IntExprProgram),
+}
+
 /// Pre-validated global `IntExprProgram` call target resolved once at loop entry.
 #[derive(Clone, Copy)]
 struct ResolvedCall {
-    fast_kind: IntExprFastKind,
-    cb: *const CodeBlock,
-    prog: *const IntExprProgram,
+    kind: ResolvedCallKind,
+    param_count: u8,
 }
 
 impl ResolvedCall {
     const EMPTY: Self = Self {
-        fast_kind: IntExprFastKind::Generic,
-        cb: std::ptr::null(),
-        prog: std::ptr::null(),
+        kind: ResolvedCallKind::WrapAdd32,
+        param_count: 0,
     };
 }
 
@@ -1832,9 +1962,11 @@ pub(crate) fn try_exec_int_loop(
     let ic_epoch = boa_gc::collection_epoch();
 
     // 1. Validate global environment once if the loop reads globals or calls global IntExprs.
-    let needs_globals = !plan.globals.is_empty() || !plan.call_sites.is_empty();
+    let needs_globals = !plan.globals.is_empty() || !plan.call_targets.is_empty();
     let mut global_vals = [0i64; MAX_GLOBALS];
-    let mut resolved_calls = [ResolvedCall::EMPTY; MAX_CALL_SITES];
+    let mut resolved_targets = [ResolvedCall::EMPTY; MAX_CALL_TARGETS];
+    let mut flat_keepalive: [Option<Rc<FlatIntExpr>>; MAX_CALL_TARGETS] =
+        [const { None }; MAX_CALL_TARGETS];
 
     if needs_globals {
         let frame = ctx.vm.frame();
@@ -1859,6 +1991,13 @@ pub(crate) fn try_exec_int_loop(
         let g_obj_ref = unsafe { global_obj.as_ref_fast() };
         let global_shape_addr = g_obj_ref.shape().to_addr_usize();
         let g_storage = &g_obj_ref.properties().storage;
+        let genv = IntGlobalEnv {
+            realm: &frame.realm,
+            caller_realm_addr,
+            global_shape_addr,
+            global_storage: g_storage,
+            ic_epoch,
+        };
 
         for (slot, g) in plan.globals.iter().enumerate() {
             let ic = unsafe { cb.ic.get_unchecked(g.ic_idx as usize) };
@@ -1874,8 +2013,8 @@ pub(crate) fn try_exec_int_loop(
             global_vals[slot] = i64::from(iv);
         }
 
-        for (slot, cs) in plan.call_sites.iter().enumerate() {
-            let ic = unsafe { cb.ic.get_unchecked(cs.ic_idx as usize) };
+        for (slot, &ic_idx) in plan.call_targets.iter().enumerate() {
+            let ic = unsafe { cb.ic.get_unchecked(ic_idx as usize) };
             if !ic.is_absent_from_global_lexical(&frame.realm) {
                 return None;
             }
@@ -1889,15 +2028,31 @@ pub(crate) fn try_exec_int_loop(
                 .or_else(|| int_expr::extract_int_expr_cb(val, caller_realm_addr))?;
             let callee_cb = unsafe { &*callee_cb_ptr };
             let callee_prog = callee_cb.int_expr.as_deref()?;
-            if callee_prog.has_calls || usize::from(cs.argc) < usize::from(callee_prog.param_count)
-            {
+            let kind = if !callee_prog.has_calls {
+                match callee_prog.fast_kind {
+                    IntExprFastKind::WrapAdd32 => ResolvedCallKind::WrapAdd32,
+                    IntExprFastKind::Rotl32 => ResolvedCallKind::Rotl32,
+                    IntExprFastKind::Generic => {
+                        ResolvedCallKind::Generic(callee_cb_ptr, std::ptr::from_ref(callee_prog))
+                    }
+                }
+            } else {
+                let flat_rc = int_expr::resolve_flat_int_expr(callee_cb, callee_prog, &genv)?;
+                let flat_ptr = Rc::as_ptr(&flat_rc);
+                flat_keepalive[slot] = Some(flat_rc);
+                ResolvedCallKind::Flat(flat_ptr)
+            };
+            resolved_targets[slot] = ResolvedCall {
+                kind,
+                param_count: callee_prog.param_count,
+            };
+        }
+
+        for cs in &plan.call_sites {
+            let rc = resolved_targets[cs.target as usize];
+            if cs.argc < rc.param_count {
                 return None;
             }
-            resolved_calls[slot] = ResolvedCall {
-                fast_kind: callee_prog.fast_kind,
-                cb: callee_cb_ptr,
-                prog: std::ptr::from_ref(callee_prog),
-            };
         }
     }
 
@@ -1966,6 +2121,9 @@ pub(crate) fn try_exec_int_loop(
                 if needs_mut && (!obj_ref.extensible || obj_ref.is_prototype.get()) {
                     return None;
                 }
+                if needs_mut {
+                    unique_arrs[existing_idx].needs_mut = true;
+                }
                 arr_slot_map[slot] = existing_idx as u8;
                 continue;
             }
@@ -1986,37 +2144,58 @@ pub(crate) fn try_exec_int_loop(
             let view = if needs_mut {
                 let obj_mut = unsafe { obj.as_mut_fast() };
                 match obj_mut.properties_mut().indexed_properties {
-                    IndexedProperties::DenseI32(ref mut vec) => ArrView {
-                        vm_reg,
-                        obj_id,
-                        is_holey: false,
-                        ptr_dense: vec.as_mut_ptr(),
-                        ptr_holey: std::ptr::null(),
-                        len: vec.len(),
-                        js_len,
-                    },
+                    IndexedProperties::DenseI32(ref mut vec) => {
+                        let len = vec.len();
+                        ArrView {
+                            vm_reg,
+                            obj_id,
+                            is_holey: false,
+                            needs_mut: true,
+                            ptr_dense: vec.as_mut_ptr(),
+                            ptr_holey: std::ptr::null(),
+                            len,
+                            cap: vec.capacity(),
+                            synced_len: len,
+                            js_len,
+                            initial_js_len: js_len,
+                        }
+                    }
                     _ => return None,
                 }
             } else {
                 match obj_ref.properties().indexed_properties {
-                    IndexedProperties::DenseI32(ref vec) => ArrView {
-                        vm_reg,
-                        obj_id,
-                        is_holey: false,
-                        ptr_dense: vec.as_ptr().cast_mut(),
-                        ptr_holey: std::ptr::null(),
-                        len: vec.len(),
-                        js_len,
-                    },
-                    IndexedProperties::HoleyDenseI32(ref h) => ArrView {
-                        vm_reg,
-                        obj_id,
-                        is_holey: true,
-                        ptr_dense: std::ptr::null_mut(),
-                        ptr_holey: h.elements.as_ptr(),
-                        len: h.elements.len(),
-                        js_len,
-                    },
+                    IndexedProperties::DenseI32(ref vec) => {
+                        let len = vec.len();
+                        ArrView {
+                            vm_reg,
+                            obj_id,
+                            is_holey: false,
+                            needs_mut: false,
+                            ptr_dense: vec.as_ptr().cast_mut(),
+                            ptr_holey: std::ptr::null(),
+                            len,
+                            cap: vec.capacity(),
+                            synced_len: len,
+                            js_len,
+                            initial_js_len: js_len,
+                        }
+                    }
+                    IndexedProperties::HoleyDenseI32(ref h) => {
+                        let len = h.elements.len();
+                        ArrView {
+                            vm_reg,
+                            obj_id,
+                            is_holey: true,
+                            needs_mut: false,
+                            ptr_dense: std::ptr::null_mut(),
+                            ptr_holey: h.elements.as_ptr(),
+                            len,
+                            cap: len,
+                            synced_len: len,
+                            js_len,
+                            initial_js_len: js_len,
+                        }
+                    }
                     _ => return None,
                 }
             };
@@ -2049,13 +2228,64 @@ pub(crate) fn try_exec_int_loop(
         regs[slot] = iv;
     }
 
-    // 6. Execute the unboxed integer loop!
+    // 6. Execute the unboxed integer loop, then guarantee written arrays are synced on exit/bailout!
+    let next_pc = if plan.block_starts.len() == 1 {
+        exec_int_loop_body::<true>(
+            plan,
+            &global_vals,
+            &resolved_targets,
+            &str_views,
+            &mut unique_arrs,
+            &arr_slot_map,
+            &mut regs,
+            &mut ctx.vm.stack.stack,
+            rp,
+            loop_iter,
+            max_loop_iter,
+            ctx.interrupt_hook.is_some(),
+        )
+    } else {
+        exec_int_loop_body::<false>(
+            plan,
+            &global_vals,
+            &resolved_targets,
+            &str_views,
+            &mut unique_arrs,
+            &arr_slot_map,
+            &mut regs,
+            &mut ctx.vm.stack.stack,
+            rp,
+            loop_iter,
+            max_loop_iter,
+            ctx.interrupt_hook.is_some(),
+        )
+    };
+    sync_written_arrs(&unique_arrs[..unique_arr_count], &ctx.vm.stack.stack, rp);
+    drop(flat_keepalive);
+    Some(next_pc)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn exec_int_loop_body<const SINGLE_BLOCK: bool>(
+    plan: &IntLoop,
+    global_vals: &[i64; MAX_GLOBALS],
+    resolved_targets: &[ResolvedCall; MAX_CALL_TARGETS],
+    str_views: &[StrView; MAX_STRS],
+    unique_arrs: &mut [ArrView; MAX_ARRS],
+    arr_slot_map: &[u8; MAX_ARRS],
+    regs: &mut [i64; MAX_SCALARS],
+    stack: &mut [JsValue],
+    rp: usize,
+    loop_iter: &mut u64,
+    max_loop_iter: u64,
+    has_interrupt_hook: bool,
+) -> usize {
     let ops = &*plan.ops;
     let ops_len = ops.len();
     let call_sites = &*plan.call_sites;
     let block_written = &*plan.block_written;
     let op_block = &*plan.op_block;
-    let has_interrupt_hook = ctx.interrupt_hook.is_some();
     let chunk_limit = if has_interrupt_hook {
         INTERRUPT_CHUNK_ITERS
     } else {
@@ -2068,8 +2298,8 @@ pub(crate) fn try_exec_int_loop(
     loop {
         if matches!(plan.kind, IntLoopKind::TopJump) {
             if *loop_iter > max_loop_iter {
-                flush_written_registers(plan, &regs, &mut ctx.vm.stack.stack, rp, written_so_far);
-                return Some(plan.header_pc as usize);
+                flush_written_registers(plan, regs, stack, rp, written_so_far);
+                return plan.header_pc as usize;
             }
             *loop_iter = loop_iter.wrapping_add(1);
         }
@@ -2082,22 +2312,24 @@ pub(crate) fn try_exec_int_loop(
                 let meta = unsafe { *plan.bail_meta.get_unchecked($op_idx) };
                 flush_prefix_and_written(
                     plan,
-                    &regs,
-                    &mut ctx.vm.stack.stack,
+                    regs,
+                    stack,
                     rp,
                     written_so_far,
                     cur_block,
                     meta.flush_until_op as usize,
                 );
-                return Some(meta.pc as usize);
+                return meta.pc as usize;
             }};
         }
 
         while ip < ops_len {
-            let b = unsafe { *op_block.get_unchecked(ip) };
-            if b != cur_block {
-                written_so_far |= unsafe { *block_written.get_unchecked(cur_block as usize) };
-                cur_block = b;
+            if !SINGLE_BLOCK {
+                let b = unsafe { *op_block.get_unchecked(ip) };
+                if b != cur_block {
+                    written_so_far |= unsafe { *block_written.get_unchecked(cur_block as usize) };
+                    cur_block = b;
+                }
             }
             match unsafe { *ops.get_unchecked(ip) } {
                 IntLoopOp::ConstI32 { dst, val } => {
@@ -2152,10 +2384,18 @@ pub(crate) fn try_exec_int_loop(
                 IntLoopOp::DivExact { dst, a, b } => {
                     let av = unsafe { rget(rptr, a) };
                     let bv = unsafe { rget(rptr, b) };
-                    if bv == 0 || (av == 0 && bv < 0) || av % bv != 0 {
-                        bail_at!(ip);
-                    }
-                    unsafe { rset(rptr, dst, av / bv) };
+                    let q = if bv > 0 && (bv & (bv - 1)) == 0 && av >= 0 {
+                        if (av & (bv - 1)) != 0 {
+                            bail_at!(ip);
+                        }
+                        av >> bv.trailing_zeros()
+                    } else {
+                        if bv == 0 || (av == 0 && bv < 0) || av % bv != 0 {
+                            bail_at!(ip);
+                        }
+                        av / bv
+                    };
+                    unsafe { rset(rptr, dst, q) };
                     ip += 1;
                 }
                 IntLoopOp::ModPos { dst, a, b } => {
@@ -2164,7 +2404,12 @@ pub(crate) fn try_exec_int_loop(
                     if av < 0 || bv <= 0 {
                         bail_at!(ip);
                     }
-                    unsafe { rset(rptr, dst, av % bv) };
+                    let rem = if (bv & (bv - 1)) == 0 {
+                        av & (bv - 1)
+                    } else {
+                        av % bv
+                    };
+                    unsafe { rset(rptr, dst, rem) };
                     ip += 1;
                 }
                 IntLoopOp::Inc { dst, src } => {
@@ -2285,12 +2530,25 @@ pub(crate) fn try_exec_int_loop(
                     if i < view.len {
                         unsafe { *view.ptr_dense.add(i) = iv };
                     } else if i == view.len {
-                        if !view.push_dense_i32(&ctx.vm.stack.stack, rp, iv) {
+                        if i < view.cap && i < u32::MAX as usize {
+                            unsafe { *view.ptr_dense.add(i) = iv };
+                            let new_len = i + 1;
+                            view.len = new_len;
+                            if new_len as u32 > view.js_len {
+                                view.js_len = new_len as u32;
+                            }
+                        } else if !view.grow_and_push_dense_i32(stack, rp, iv) {
                             bail_at!(ip);
                         }
                     } else {
                         bail_at!(ip);
                     }
+                    ip += 1;
+                }
+                IntLoopOp::ArrLen { dst, arr } => {
+                    let u_idx = unsafe { *arr_slot_map.get_unchecked(arr as usize) } as usize;
+                    let len = i64::from(unsafe { unique_arrs.get_unchecked(u_idx).js_len });
+                    unsafe { rset(rptr, dst, len) };
                     ip += 1;
                 }
                 IntLoopOp::StrLen { dst, str_slot } => {
@@ -2309,28 +2567,41 @@ pub(crate) fn try_exec_int_loop(
                     ip += 1;
                 }
                 IntLoopOp::CallGlobal { dst, site } => {
-                    let rc = unsafe { *resolved_calls.get_unchecked(site as usize) };
                     let cs = unsafe { *call_sites.get_unchecked(site as usize) };
-                    let res = match rc.fast_kind {
-                        IntExprFastKind::WrapAdd32 => {
+                    let rc = unsafe { *resolved_targets.get_unchecked(cs.target as usize) };
+                    let res = match rc.kind {
+                        ResolvedCallKind::WrapAdd32 => {
                             let a0 = unsafe { rget(rptr, cs.args[0]) } as i32;
                             let a1 = unsafe { rget(rptr, cs.args[1]) } as i32;
                             i64::from(a0.wrapping_add(a1))
                         }
-                        IntExprFastKind::Rotl32 => {
+                        ResolvedCallKind::Rotl32 => {
                             let a0 = unsafe { rget(rptr, cs.args[0]) } as i32;
                             let a1 = unsafe { rget(rptr, cs.args[1]) } as u32;
                             i64::from(a0.rotate_left(a1))
                         }
-                        IntExprFastKind::Generic => {
+                        ResolvedCallKind::Flat(flat_ptr) => {
+                            let n = usize::from(cs.argc);
+                            let mut args = [0i64; MAX_CALL_ARGS];
+                            for k in 0..n {
+                                args[k] = unsafe { rget(rptr, *cs.args.get_unchecked(k)) };
+                            }
+                            let Some(v) =
+                                int_expr::eval_flat_int_expr(unsafe { &*flat_ptr }, &args[..n])
+                            else {
+                                bail_at!(ip);
+                            };
+                            v
+                        }
+                        ResolvedCallKind::Generic(cb_ptr, prog_ptr) => {
                             let n = usize::from(cs.argc);
                             let mut args = [0i64; MAX_CALL_ARGS];
                             for k in 0..n {
                                 args[k] = unsafe { rget(rptr, *cs.args.get_unchecked(k)) };
                             }
                             let Some(v) = int_expr::eval_int_expr_no_calls(
-                                unsafe { &*rc.cb },
-                                unsafe { &*rc.prog },
+                                unsafe { &*cb_ptr },
+                                unsafe { &*prog_ptr },
                                 &args[..n],
                             ) else {
                                 bail_at!(ip);
@@ -2415,14 +2686,14 @@ pub(crate) fn try_exec_int_loop(
                     } else {
                         flush_prefix_and_written(
                             plan,
-                            &regs,
-                            &mut ctx.vm.stack.stack,
+                            regs,
+                            stack,
                             rp,
                             written_so_far,
                             cur_block,
                             ip,
                         );
-                        return Some(plan.exit_pc as usize);
+                        return plan.exit_pc as usize;
                     }
                 }
                 IntLoopOp::ExitIfNotLe { lhs, rhs } => {
@@ -2431,14 +2702,14 @@ pub(crate) fn try_exec_int_loop(
                     } else {
                         flush_prefix_and_written(
                             plan,
-                            &regs,
-                            &mut ctx.vm.stack.stack,
+                            regs,
+                            stack,
                             rp,
                             written_so_far,
                             cur_block,
                             ip,
                         );
-                        return Some(plan.exit_pc as usize);
+                        return plan.exit_pc as usize;
                     }
                 }
                 IntLoopOp::ExitIfNotGt { lhs, rhs } => {
@@ -2447,14 +2718,14 @@ pub(crate) fn try_exec_int_loop(
                     } else {
                         flush_prefix_and_written(
                             plan,
-                            &regs,
-                            &mut ctx.vm.stack.stack,
+                            regs,
+                            stack,
                             rp,
                             written_so_far,
                             cur_block,
                             ip,
                         );
-                        return Some(plan.exit_pc as usize);
+                        return plan.exit_pc as usize;
                     }
                 }
                 IntLoopOp::ExitIfNotGe { lhs, rhs } => {
@@ -2463,14 +2734,14 @@ pub(crate) fn try_exec_int_loop(
                     } else {
                         flush_prefix_and_written(
                             plan,
-                            &regs,
-                            &mut ctx.vm.stack.stack,
+                            regs,
+                            stack,
                             rp,
                             written_so_far,
                             cur_block,
                             ip,
                         );
-                        return Some(plan.exit_pc as usize);
+                        return plan.exit_pc as usize;
                     }
                 }
             }
@@ -2483,88 +2754,46 @@ pub(crate) fn try_exec_int_loop(
         match plan.kind {
             IntLoopKind::BottomIncLt { counter, limit } => {
                 if *loop_iter > max_loop_iter || iters_completed >= chunk_limit {
-                    flush_written_registers(
-                        plan,
-                        &regs,
-                        &mut ctx.vm.stack.stack,
-                        rp,
-                        written_so_far,
-                    );
-                    return Some(plan.backedge_pc as usize);
+                    flush_written_registers(plan, regs, stack, rp, written_so_far);
+                    return plan.backedge_pc as usize;
                 }
                 let c = unsafe { rget(rptr, counter) };
                 if c >= i64::from(i32::MAX) {
-                    flush_written_registers(
-                        plan,
-                        &regs,
-                        &mut ctx.vm.stack.stack,
-                        rp,
-                        written_so_far,
-                    );
-                    return Some(plan.backedge_pc as usize);
+                    flush_written_registers(plan, regs, stack, rp, written_so_far);
+                    return plan.backedge_pc as usize;
                 }
                 let next = c + 1;
                 unsafe { rset(rptr, counter, next) };
                 written_so_far |= 1u64 << counter;
                 *loop_iter = loop_iter.wrapping_add(1);
                 if next >= unsafe { rget(rptr, limit) } {
-                    flush_written_registers(
-                        plan,
-                        &regs,
-                        &mut ctx.vm.stack.stack,
-                        rp,
-                        written_so_far,
-                    );
-                    return Some(plan.exit_pc as usize);
+                    flush_written_registers(plan, regs, stack, rp, written_so_far);
+                    return plan.exit_pc as usize;
                 }
             }
             IntLoopKind::BottomIncLe { counter, limit } => {
                 if *loop_iter > max_loop_iter || iters_completed >= chunk_limit {
-                    flush_written_registers(
-                        plan,
-                        &regs,
-                        &mut ctx.vm.stack.stack,
-                        rp,
-                        written_so_far,
-                    );
-                    return Some(plan.backedge_pc as usize);
+                    flush_written_registers(plan, regs, stack, rp, written_so_far);
+                    return plan.backedge_pc as usize;
                 }
                 let c = unsafe { rget(rptr, counter) };
                 if c >= i64::from(i32::MAX) {
-                    flush_written_registers(
-                        plan,
-                        &regs,
-                        &mut ctx.vm.stack.stack,
-                        rp,
-                        written_so_far,
-                    );
-                    return Some(plan.backedge_pc as usize);
+                    flush_written_registers(plan, regs, stack, rp, written_so_far);
+                    return plan.backedge_pc as usize;
                 }
                 let next = c + 1;
                 unsafe { rset(rptr, counter, next) };
                 written_so_far |= 1u64 << counter;
                 *loop_iter = loop_iter.wrapping_add(1);
                 if next > unsafe { rget(rptr, limit) } {
-                    flush_written_registers(
-                        plan,
-                        &regs,
-                        &mut ctx.vm.stack.stack,
-                        rp,
-                        written_so_far,
-                    );
-                    return Some(plan.exit_pc as usize);
+                    flush_written_registers(plan, regs, stack, rp, written_so_far);
+                    return plan.exit_pc as usize;
                 }
             }
             IntLoopKind::TopJump => {
                 if iters_completed >= chunk_limit {
-                    flush_written_registers(
-                        plan,
-                        &regs,
-                        &mut ctx.vm.stack.stack,
-                        rp,
-                        written_so_far,
-                    );
-                    return Some(plan.backedge_pc as usize);
+                    flush_written_registers(plan, regs, stack, rp, written_so_far);
+                    return plan.backedge_pc as usize;
                 }
             }
         }

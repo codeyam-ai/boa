@@ -12,7 +12,7 @@
 //! and `Rotl32`: `(x << c) | (x >>> (32 - c))`) are additionally recognized as single-instruction
 //! [`IntExprFastKind`] kernels that skip even the micro-op dispatch loop.
 
-use std::{collections::HashMap, mem::MaybeUninit};
+use std::{cell::RefCell, collections::HashMap, mem::MaybeUninit, rc::Rc};
 
 use boa_ast::scope::BindingLocator;
 
@@ -37,6 +37,15 @@ const MAX_CALL_DEPTH: u8 = 4;
 
 /// Maximum bytecode operations in a single [`IntExprProgram`].
 const MAX_INT_OPS: usize = 256;
+
+/// Maximum virtual registers for a transitively-inlined [`FlatIntExpr`].
+const MAX_FLAT_REGS: usize = 64;
+
+/// Maximum operations in a transitively-inlined [`FlatIntExpr`].
+const MAX_FLAT_OPS: usize = 128;
+
+/// Maximum distinct global callee dependencies guarded by a [`CachedFlatIntExpr`].
+const MAX_FLAT_DEPS: usize = 16;
 
 /// Strict magnitude bound (`2^50 < 2^53`) ensuring every `i64` matches IEEE-754 `f64` exactly.
 const SAFE_I64_LIMIT: i64 = 1i64 << 50;
@@ -80,6 +89,8 @@ pub(crate) enum IntOp {
     Add { dst: u8, lhs: u8, rhs: u8 },
     AddImm { dst: u8, lhs: u8, rhs: i32 },
     Sub { dst: u8, lhs: u8, rhs: u8 },
+    WrapAdd32 { dst: u8, lhs: u8, rhs: u8 },
+    Rotl32 { dst: u8, lhs: u8, rhs: u8 },
     Jump { target: u16 },
     JumpIfNotLt { target: u16, lhs: u8, rhs: u8 },
     JumpIfNotLe { target: u16, lhs: u8, rhs: u8 },
@@ -94,8 +105,61 @@ pub(crate) enum IntOp {
 
 const _: () = assert!(size_of::<IntOp>() <= 8);
 
-/// Precompiled pure-integer micro-program attached to a [`CodeBlock`].
+/// One validated global-object slot dependency of a [`CachedFlatIntExpr`].
+#[derive(Clone, Copy, Debug)]
+struct FlatCalleeDep {
+    slot_index: u32,
+    expected_obj_id: usize,
+}
+
+/// Call-free, transitively-inlined [`IntExprProgram`] ready for flat unboxed evaluation.
 #[derive(Clone, Debug)]
+pub(crate) struct FlatIntExpr {
+    pub(crate) param_count: u8,
+    pub(crate) ops: Box<[IntOp]>,
+    pub(crate) i64_consts: Box<[i64]>,
+}
+
+/// Epoch- and slot-guarded cache entry holding a transitively-inlined [`FlatIntExpr`].
+#[derive(Debug)]
+struct CachedFlatIntExpr {
+    caller_realm_addr: usize,
+    global_shape_addr: usize,
+    ic_epoch: u64,
+    global_lexical_slots: usize,
+    deps: Box<[FlatCalleeDep]>,
+    flat: Rc<FlatIntExpr>,
+}
+
+impl CachedFlatIntExpr {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn matches(&self, genv: &IntGlobalEnv<'_>) -> bool {
+        if self.caller_realm_addr != genv.caller_realm_addr
+            || self.global_shape_addr != genv.global_shape_addr
+            || self.ic_epoch != genv.ic_epoch
+            || self.global_lexical_slots != genv.realm.global_lexical_slots()
+        {
+            return false;
+        }
+        for dep in &self.deps {
+            let Some(val) = genv.global_storage.get(dep.slot_index as usize) else {
+                return false;
+            };
+            let Some(obj) = val.as_object_borrowed() else {
+                return false;
+            };
+            let obj_id = std::ptr::from_ref(unsafe { obj.as_ref_fast() }) as usize;
+            if obj_id != dep.expected_obj_id {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Precompiled pure-integer micro-program attached to a [`CodeBlock`].
+#[derive(Debug)]
 pub(crate) struct IntExprProgram {
     pub(crate) fast_kind: IntExprFastKind,
     pub(crate) has_calls: bool,
@@ -104,6 +168,22 @@ pub(crate) struct IntExprProgram {
     pub(crate) ops: Box<[IntOp]>,
     pub(crate) call_sites: Box<[IntCallSite]>,
     pub(crate) i64_consts: Box<[i64]>,
+    flat_cache: RefCell<Option<CachedFlatIntExpr>>,
+}
+
+impl Clone for IntExprProgram {
+    fn clone(&self) -> Self {
+        Self {
+            fast_kind: self.fast_kind,
+            has_calls: self.has_calls,
+            param_count: self.param_count,
+            param_regs: self.param_regs,
+            ops: self.ops.clone(),
+            call_sites: self.call_sites.clone(),
+            i64_consts: self.i64_consts.clone(),
+            flat_cache: RefCell::new(None),
+        }
+    }
 }
 
 /// Recognizes single-instruction [`IntExprFastKind`] kernels from a straight-line `ops` slice.
@@ -768,6 +848,7 @@ pub(crate) fn try_compile_int_expr(
         ops: ops.into_boxed_slice(),
         call_sites: call_sites.into_boxed_slice(),
         i64_consts: i64_consts.into_boxed_slice(),
+        flat_cache: RefCell::new(None),
     }))
 }
 
@@ -822,12 +903,12 @@ pub(crate) fn extract_int_expr_cb(
 }
 
 /// Hoisted read-only global lookup context shared across nested [`eval_int_expr_inner`] frames.
-struct IntGlobalEnv<'a> {
-    realm: &'a Realm,
-    caller_realm_addr: usize,
-    global_shape_addr: usize,
-    global_storage: &'a [JsValue],
-    ic_epoch: u64,
+pub(crate) struct IntGlobalEnv<'a> {
+    pub(crate) realm: &'a Realm,
+    pub(crate) caller_realm_addr: usize,
+    pub(crate) global_shape_addr: usize,
+    pub(crate) global_storage: &'a [JsValue],
+    pub(crate) ic_epoch: u64,
 }
 
 #[inline(always)]
@@ -1007,6 +1088,18 @@ fn eval_int_expr_inner(
                 unsafe { write_reg(&mut regs, dst, v) };
                 ip += 1;
             }
+            IntOp::WrapAdd32 { dst, lhs, rhs } => {
+                let v = (unsafe { read_reg(&regs, lhs) } as i32)
+                    .wrapping_add(unsafe { read_reg(&regs, rhs) } as i32);
+                unsafe { write_reg(&mut regs, dst, i64::from(v)) };
+                ip += 1;
+            }
+            IntOp::Rotl32 { dst, lhs, rhs } => {
+                let v = (unsafe { read_reg(&regs, lhs) } as i32)
+                    .rotate_left(unsafe { read_reg(&regs, rhs) } as u32);
+                unsafe { write_reg(&mut regs, dst, i64::from(v)) };
+                ip += 1;
+            }
             IntOp::Jump { target } => {
                 ip = usize::from(target);
             }
@@ -1109,6 +1202,814 @@ fn eval_int_expr_inner(
     }
 }
 
+struct FlattenBuilder {
+    ops: Vec<IntOp>,
+    i64_consts: Vec<i64>,
+    deps: Vec<FlatCalleeDep>,
+    next_reg: usize,
+}
+
+impl FlattenBuilder {
+    fn alloc_reg(&mut self) -> Option<u8> {
+        if self.next_reg >= MAX_FLAT_REGS {
+            return None;
+        }
+        let r = self.next_reg as u8;
+        self.next_reg += 1;
+        Some(r)
+    }
+
+    fn record_dep(&mut self, slot_index: u32, expected_obj_id: usize) -> Option<()> {
+        if let Some(existing) = self.deps.iter().find(|d| d.slot_index == slot_index) {
+            return (existing.expected_obj_id == expected_obj_id).then_some(());
+        }
+        if self.deps.len() >= MAX_FLAT_DEPS {
+            return None;
+        }
+        self.deps.push(FlatCalleeDep {
+            slot_index,
+            expected_obj_id,
+        });
+        Some(())
+    }
+
+    fn push_i64_const(&mut self, val: i64) -> Option<u16> {
+        if let Some(pos) = self.i64_consts.iter().position(|&v| v == val) {
+            return u16::try_from(pos).ok();
+        }
+        let idx = u16::try_from(self.i64_consts.len()).ok()?;
+        self.i64_consts.push(val);
+        Some(idx)
+    }
+}
+
+fn written_regs_mask(ops: &[IntOp]) -> u32 {
+    let mut mask = 0u32;
+    for &op in ops {
+        match op {
+            IntOp::ConstI32 { dst, .. }
+            | IntOp::ConstI64Pool { dst, .. }
+            | IntOp::Move { dst, .. }
+            | IntOp::ToInt32 { dst, .. }
+            | IntOp::BitAnd { dst, .. }
+            | IntOp::BitOr { dst, .. }
+            | IntOp::BitXor { dst, .. }
+            | IntOp::Shl { dst, .. }
+            | IntOp::Shr { dst, .. }
+            | IntOp::UShr { dst, .. }
+            | IntOp::BitAndImm { dst, .. }
+            | IntOp::ShlImm { dst, .. }
+            | IntOp::ShrImm { dst, .. }
+            | IntOp::Add { dst, .. }
+            | IntOp::AddImm { dst, .. }
+            | IntOp::Sub { dst, .. }
+            | IntOp::WrapAdd32 { dst, .. }
+            | IntOp::Rotl32 { dst, .. }
+            | IntOp::CallGlobal { dst, .. } => mask |= 1u32 << dst,
+            IntOp::BitNot { reg } => mask |= 1u32 << reg,
+            IntOp::Jump { .. }
+            | IntOp::JumpIfNotLt { .. }
+            | IntOp::JumpIfNotLe { .. }
+            | IntOp::JumpIfNotGt { .. }
+            | IntOp::JumpIfNotGe { .. }
+            | IntOp::JumpIfNotEq { .. }
+            | IntOp::JumpIfEq { .. }
+            | IntOp::Return { .. }
+            | IntOp::Bail => {}
+        }
+    }
+    mask
+}
+
+/// Attempts to retarget the destination register of `op` from `from_reg` to `to_reg`.
+fn try_retarget_dst(op: &mut IntOp, from_reg: u8, to_reg: u8) -> bool {
+    match op {
+        IntOp::ConstI32 { dst, .. }
+        | IntOp::ConstI64Pool { dst, .. }
+        | IntOp::Move { dst, .. }
+        | IntOp::ToInt32 { dst, .. }
+        | IntOp::BitAnd { dst, .. }
+        | IntOp::BitOr { dst, .. }
+        | IntOp::BitXor { dst, .. }
+        | IntOp::Shl { dst, .. }
+        | IntOp::Shr { dst, .. }
+        | IntOp::UShr { dst, .. }
+        | IntOp::BitAndImm { dst, .. }
+        | IntOp::ShlImm { dst, .. }
+        | IntOp::ShrImm { dst, .. }
+        | IntOp::Add { dst, .. }
+        | IntOp::AddImm { dst, .. }
+        | IntOp::Sub { dst, .. }
+        | IntOp::WrapAdd32 { dst, .. }
+        | IntOp::Rotl32 { dst, .. }
+            if *dst == from_reg =>
+        {
+            *dst = to_reg;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn flatten_int_expr_rec(
+    cb: &CodeBlock,
+    prog: &IntExprProgram,
+    arg_map: &[u8],
+    out_dst: Option<u8>,
+    genv: &IntGlobalEnv<'_>,
+    depth: u8,
+    builder: &mut FlattenBuilder,
+) -> Option<()> {
+    let pcount = usize::from(prog.param_count);
+    if arg_map.len() < pcount {
+        return None;
+    }
+
+    let first_local_reg = builder.next_reg as u8;
+    let mut reg_map = [u8::MAX; MAX_INT_REGS];
+    let written = written_regs_mask(&prog.ops);
+
+    for k in 0..pcount {
+        let pr = usize::from(prog.param_regs[k]);
+        if depth == 0 {
+            reg_map[pr] = arg_map[k];
+        } else if (written & (1u32 << pr)) == 0 {
+            // Read-only parameter in an inlined callee: alias caller's register directly.
+            reg_map[pr] = arg_map[k];
+        } else {
+            // Mutated parameter in an inlined callee: copy into a fresh temp.
+            let fresh = builder.alloc_reg()?;
+            if builder.ops.len() >= MAX_FLAT_OPS {
+                return None;
+            }
+            builder.ops.push(IntOp::Move {
+                dst: fresh,
+                src: arg_map[k],
+            });
+            reg_map[pr] = fresh;
+        }
+    }
+
+    let mut ip_to_out_op = if depth == 0 {
+        vec![u16::MAX; prog.ops.len()]
+    } else {
+        Vec::new()
+    };
+    let mut pending_jumps: Vec<(usize, u16)> = Vec::new();
+
+    macro_rules! map_read {
+        ($r:expr) => {{
+            let mapped = reg_map[usize::from($r)];
+            if mapped == u8::MAX {
+                return None;
+            }
+            mapped
+        }};
+    }
+
+    macro_rules! map_write {
+        ($r:expr) => {{
+            let idx = usize::from($r);
+            if reg_map[idx] == u8::MAX {
+                reg_map[idx] = builder.alloc_reg()?;
+            }
+            reg_map[idx]
+        }};
+    }
+
+    for (ip, &op) in prog.ops.iter().enumerate() {
+        if depth == 0 {
+            ip_to_out_op[ip] = u16::try_from(builder.ops.len()).ok()?;
+        }
+        if builder.ops.len() >= MAX_FLAT_OPS {
+            return None;
+        }
+        match op {
+            IntOp::ConstI32 { dst, val } => {
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::ConstI32 { dst: d, val });
+            }
+            IntOp::ConstI64Pool { dst, idx } => {
+                let val = *prog.i64_consts.get(usize::from(idx))?;
+                let new_idx = builder.push_i64_const(val)?;
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::ConstI64Pool {
+                    dst: d,
+                    idx: new_idx,
+                });
+            }
+            IntOp::Move { dst, src } => {
+                let s = map_read!(src);
+                let d = map_write!(dst);
+                if d != s {
+                    builder.ops.push(IntOp::Move { dst: d, src: s });
+                }
+            }
+            IntOp::ToInt32 { dst, src } => {
+                let s = map_read!(src);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::ToInt32 { dst: d, src: s });
+            }
+            IntOp::BitNot { reg } => {
+                let r = map_read!(reg);
+                builder.ops.push(IntOp::BitNot { reg: r });
+            }
+            IntOp::BitAnd { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::BitAnd {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::BitOr { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::BitOr {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::BitXor { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::BitXor {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::Shl { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::Shl {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::Shr { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::Shr {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::UShr { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::UShr {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::BitAndImm { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::BitAndImm {
+                    dst: d,
+                    lhs: l,
+                    rhs,
+                });
+            }
+            IntOp::ShlImm { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::ShlImm {
+                    dst: d,
+                    lhs: l,
+                    rhs,
+                });
+            }
+            IntOp::ShrImm { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::ShrImm {
+                    dst: d,
+                    lhs: l,
+                    rhs,
+                });
+            }
+            IntOp::Add { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::Add {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::AddImm { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::AddImm {
+                    dst: d,
+                    lhs: l,
+                    rhs,
+                });
+            }
+            IntOp::Sub { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::Sub {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::WrapAdd32 { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::WrapAdd32 {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::Rotl32 { dst, lhs, rhs } => {
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                let d = map_write!(dst);
+                builder.ops.push(IntOp::Rotl32 {
+                    dst: d,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::Jump { target } => {
+                if depth > 0 {
+                    return None;
+                }
+                pending_jumps.push((builder.ops.len(), target));
+                builder.ops.push(IntOp::Jump { target: 0 });
+            }
+            IntOp::JumpIfNotLt { target, lhs, rhs } => {
+                if depth > 0 {
+                    return None;
+                }
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                pending_jumps.push((builder.ops.len(), target));
+                builder.ops.push(IntOp::JumpIfNotLt {
+                    target: 0,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::JumpIfNotLe { target, lhs, rhs } => {
+                if depth > 0 {
+                    return None;
+                }
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                pending_jumps.push((builder.ops.len(), target));
+                builder.ops.push(IntOp::JumpIfNotLe {
+                    target: 0,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::JumpIfNotGt { target, lhs, rhs } => {
+                if depth > 0 {
+                    return None;
+                }
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                pending_jumps.push((builder.ops.len(), target));
+                builder.ops.push(IntOp::JumpIfNotGt {
+                    target: 0,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::JumpIfNotGe { target, lhs, rhs } => {
+                if depth > 0 {
+                    return None;
+                }
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                pending_jumps.push((builder.ops.len(), target));
+                builder.ops.push(IntOp::JumpIfNotGe {
+                    target: 0,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::JumpIfNotEq { target, lhs, rhs } => {
+                if depth > 0 {
+                    return None;
+                }
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                pending_jumps.push((builder.ops.len(), target));
+                builder.ops.push(IntOp::JumpIfNotEq {
+                    target: 0,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::JumpIfEq { target, lhs, rhs } => {
+                if depth > 0 {
+                    return None;
+                }
+                let l = map_read!(lhs);
+                let r = map_read!(rhs);
+                pending_jumps.push((builder.ops.len(), target));
+                builder.ops.push(IntOp::JumpIfEq {
+                    target: 0,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            IntOp::CallGlobal { dst, site } => {
+                if depth >= MAX_CALL_DEPTH {
+                    return None;
+                }
+                let cs = *prog.call_sites.get(usize::from(site))?;
+                let ic = cb.ic.get(usize::from(cs.ic_idx))?;
+                if !ic.is_absent_from_global_lexical(genv.realm) {
+                    return None;
+                }
+                let entry = ic.lookup_fast_slot(genv.global_shape_addr, genv.ic_epoch)?;
+                if entry.proto_depth != 0 || entry.slot_attrs.is_accessor_descriptor() {
+                    return None;
+                }
+                let slot_val = genv.global_storage.get(entry.slot_index as usize)?;
+                let slot_obj = slot_val.as_object_borrowed()?;
+                let obj_id = std::ptr::from_ref(unsafe { slot_obj.as_ref_fast() }) as usize;
+                builder.record_dep(entry.slot_index, obj_id)?;
+                let callee_cb = unsafe { &*extract_int_expr_cb(slot_val, genv.caller_realm_addr)? };
+                let callee_prog = callee_cb.int_expr.as_deref()?;
+                let n = usize::from(cs.argc);
+                if n < usize::from(callee_prog.param_count) {
+                    return None;
+                }
+                let mut child_args = [0u8; 7];
+                for i in 0..n {
+                    child_args[i] = map_read!(cs.args[i]);
+                }
+                let d = map_write!(dst);
+                match callee_prog.fast_kind {
+                    IntExprFastKind::WrapAdd32 if n >= 2 => {
+                        builder.ops.push(IntOp::WrapAdd32 {
+                            dst: d,
+                            lhs: child_args[0],
+                            rhs: child_args[1],
+                        });
+                    }
+                    IntExprFastKind::Rotl32 if n >= 2 => {
+                        builder.ops.push(IntOp::Rotl32 {
+                            dst: d,
+                            lhs: child_args[0],
+                            rhs: child_args[1],
+                        });
+                    }
+                    _ => {
+                        flatten_int_expr_rec(
+                            callee_cb,
+                            callee_prog,
+                            &child_args[..n],
+                            Some(d),
+                            genv,
+                            depth + 1,
+                            builder,
+                        )?;
+                    }
+                }
+            }
+            IntOp::Return { src } => {
+                let s = map_read!(src);
+                if let Some(d) = out_dst {
+                    if ip + 1 != prog.ops.len() {
+                        return None;
+                    }
+                    if s != d {
+                        let retargeted = s >= first_local_reg
+                            && builder
+                                .ops
+                                .last_mut()
+                                .is_some_and(|last| try_retarget_dst(last, s, d));
+                        if !retargeted {
+                            builder.ops.push(IntOp::Move { dst: d, src: s });
+                        }
+                    }
+                } else {
+                    builder.ops.push(IntOp::Return { src: s });
+                }
+            }
+            IntOp::Bail => {
+                if depth > 0 {
+                    return None;
+                }
+                builder.ops.push(IntOp::Bail);
+            }
+        }
+    }
+
+    if depth == 0 {
+        for (out_idx, orig_target) in pending_jumps {
+            let new_target = *ip_to_out_op.get(usize::from(orig_target))?;
+            if new_target == u16::MAX {
+                return None;
+            }
+            match &mut builder.ops[out_idx] {
+                IntOp::Jump { target }
+                | IntOp::JumpIfNotLt { target, .. }
+                | IntOp::JumpIfNotLe { target, .. }
+                | IntOp::JumpIfNotGt { target, .. }
+                | IntOp::JumpIfNotGe { target, .. }
+                | IntOp::JumpIfNotEq { target, .. }
+                | IntOp::JumpIfEq { target, .. } => *target = new_target,
+                _ => return None,
+            }
+        }
+    }
+
+    Some(())
+}
+
+fn build_flat_int_expr(
+    cb: &CodeBlock,
+    prog: &IntExprProgram,
+    genv: &IntGlobalEnv<'_>,
+) -> Option<CachedFlatIntExpr> {
+    let pcount = usize::from(prog.param_count);
+    let mut root_args = [0u8; MAX_INT_PARAMS];
+    for (i, slot) in root_args[..pcount].iter_mut().enumerate() {
+        *slot = i as u8;
+    }
+    let mut builder = FlattenBuilder {
+        ops: Vec::with_capacity(prog.ops.len() * 2),
+        i64_consts: Vec::new(),
+        deps: Vec::new(),
+        next_reg: pcount,
+    };
+    flatten_int_expr_rec(cb, prog, &root_args[..pcount], None, genv, 0, &mut builder)?;
+    let flat = Rc::new(FlatIntExpr {
+        param_count: prog.param_count,
+        ops: builder.ops.into_boxed_slice(),
+        i64_consts: builder.i64_consts.into_boxed_slice(),
+    });
+    Some(CachedFlatIntExpr {
+        caller_realm_addr: genv.caller_realm_addr,
+        global_shape_addr: genv.global_shape_addr,
+        ic_epoch: genv.ic_epoch,
+        global_lexical_slots: genv.realm.global_lexical_slots(),
+        deps: builder.deps.into_boxed_slice(),
+        flat,
+    })
+}
+
+/// Resolves or builds a call-free transitively-inlined [`FlatIntExpr`] for `prog` under `genv`.
+pub(crate) fn resolve_flat_int_expr(
+    cb: &CodeBlock,
+    prog: &IntExprProgram,
+    genv: &IntGlobalEnv<'_>,
+) -> Option<Rc<FlatIntExpr>> {
+    if let Some(cached) = prog.flat_cache.borrow().as_ref()
+        && cached.matches(genv)
+    {
+        return Some(Rc::clone(&cached.flat));
+    }
+    let built = build_flat_int_expr(cb, prog, genv)?;
+    let rc = Rc::clone(&built.flat);
+    *prog.flat_cache.borrow_mut() = Some(built);
+    Some(rc)
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn read_flat_reg(regs: &[MaybeUninit<i64>; MAX_FLAT_REGS], idx: u8) -> i64 {
+    unsafe { regs.get_unchecked(usize::from(idx)).assume_init() }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn write_flat_reg(regs: &mut [MaybeUninit<i64>; MAX_FLAT_REGS], idx: u8, val: i64) {
+    unsafe {
+        regs.get_unchecked_mut(usize::from(idx)).write(val);
+    }
+}
+
+/// Evaluates a call-free transitively-inlined [`FlatIntExpr`] directly on unboxed `i64` arguments.
+#[inline(never)]
+pub(crate) fn eval_flat_int_expr(flat: &FlatIntExpr, args: &[i64]) -> Option<i64> {
+    let pcount = usize::from(flat.param_count);
+    if args.len() < pcount {
+        return None;
+    }
+    let mut regs = [const { MaybeUninit::<i64>::uninit() }; MAX_FLAT_REGS];
+    for i in 0..pcount {
+        unsafe {
+            write_flat_reg(&mut regs, i as u8, *args.get_unchecked(i));
+        }
+    }
+    let ops = &*flat.ops;
+    let mut ip = 0usize;
+    loop {
+        match unsafe { *ops.get_unchecked(ip) } {
+            IntOp::ConstI32 { dst, val } => {
+                unsafe { write_flat_reg(&mut regs, dst, i64::from(val)) };
+                ip += 1;
+            }
+            IntOp::ConstI64Pool { dst, idx } => {
+                let val = unsafe { *flat.i64_consts.get_unchecked(usize::from(idx)) };
+                unsafe { write_flat_reg(&mut regs, dst, val) };
+                ip += 1;
+            }
+            IntOp::Move { dst, src } => {
+                unsafe {
+                    let v = read_flat_reg(&regs, src);
+                    write_flat_reg(&mut regs, dst, v);
+                }
+                ip += 1;
+            }
+            IntOp::ToInt32 { dst, src } => {
+                unsafe {
+                    let v = i64::from(read_flat_reg(&regs, src) as i32);
+                    write_flat_reg(&mut regs, dst, v);
+                }
+                ip += 1;
+            }
+            IntOp::BitNot { reg } => {
+                unsafe {
+                    let v = i64::from(!(read_flat_reg(&regs, reg) as i32));
+                    write_flat_reg(&mut regs, reg, v);
+                }
+                ip += 1;
+            }
+            IntOp::BitAnd { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as i32) & (read_flat_reg(&regs, rhs) as i32);
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::BitOr { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as i32) | (read_flat_reg(&regs, rhs) as i32);
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::BitXor { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as i32) ^ (read_flat_reg(&regs, rhs) as i32);
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::Shl { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as i32)
+                        .wrapping_shl(read_flat_reg(&regs, rhs) as u32);
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::Shr { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as i32)
+                        .wrapping_shr(read_flat_reg(&regs, rhs) as u32);
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::UShr { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as u32)
+                        .wrapping_shr(read_flat_reg(&regs, rhs) as u32);
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::BitAndImm { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as i32) & rhs;
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::ShlImm { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as i32).wrapping_shl(u32::from(rhs));
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::ShrImm { dst, lhs, rhs } => {
+                unsafe {
+                    let v = (read_flat_reg(&regs, lhs) as i32).wrapping_shr(u32::from(rhs));
+                    write_flat_reg(&mut regs, dst, i64::from(v));
+                }
+                ip += 1;
+            }
+            IntOp::Add { dst, lhs, rhs } => {
+                let v = unsafe { read_flat_reg(&regs, lhs) + read_flat_reg(&regs, rhs) };
+                if v.abs() >= SAFE_I64_LIMIT {
+                    return None;
+                }
+                unsafe { write_flat_reg(&mut regs, dst, v) };
+                ip += 1;
+            }
+            IntOp::AddImm { dst, lhs, rhs } => {
+                let v = unsafe { read_flat_reg(&regs, lhs) } + i64::from(rhs);
+                if v.abs() >= SAFE_I64_LIMIT {
+                    return None;
+                }
+                unsafe { write_flat_reg(&mut regs, dst, v) };
+                ip += 1;
+            }
+            IntOp::Sub { dst, lhs, rhs } => {
+                let v = unsafe { read_flat_reg(&regs, lhs) - read_flat_reg(&regs, rhs) };
+                if v.abs() >= SAFE_I64_LIMIT {
+                    return None;
+                }
+                unsafe { write_flat_reg(&mut regs, dst, v) };
+                ip += 1;
+            }
+            IntOp::WrapAdd32 { dst, lhs, rhs } => {
+                let v = (unsafe { read_flat_reg(&regs, lhs) } as i32)
+                    .wrapping_add(unsafe { read_flat_reg(&regs, rhs) } as i32);
+                unsafe { write_flat_reg(&mut regs, dst, i64::from(v)) };
+                ip += 1;
+            }
+            IntOp::Rotl32 { dst, lhs, rhs } => {
+                let v = (unsafe { read_flat_reg(&regs, lhs) } as i32)
+                    .rotate_left(unsafe { read_flat_reg(&regs, rhs) } as u32);
+                unsafe { write_flat_reg(&mut regs, dst, i64::from(v)) };
+                ip += 1;
+            }
+            IntOp::Jump { target } => {
+                ip = usize::from(target);
+            }
+            IntOp::JumpIfNotLt { target, lhs, rhs } => {
+                if unsafe { read_flat_reg(&regs, lhs) < read_flat_reg(&regs, rhs) } {
+                    ip += 1;
+                } else {
+                    ip = usize::from(target);
+                }
+            }
+            IntOp::JumpIfNotLe { target, lhs, rhs } => {
+                if unsafe { read_flat_reg(&regs, lhs) <= read_flat_reg(&regs, rhs) } {
+                    ip += 1;
+                } else {
+                    ip = usize::from(target);
+                }
+            }
+            IntOp::JumpIfNotGt { target, lhs, rhs } => {
+                if unsafe { read_flat_reg(&regs, lhs) > read_flat_reg(&regs, rhs) } {
+                    ip += 1;
+                } else {
+                    ip = usize::from(target);
+                }
+            }
+            IntOp::JumpIfNotGe { target, lhs, rhs } => {
+                if unsafe { read_flat_reg(&regs, lhs) >= read_flat_reg(&regs, rhs) } {
+                    ip += 1;
+                } else {
+                    ip = usize::from(target);
+                }
+            }
+            IntOp::JumpIfNotEq { target, lhs, rhs } => {
+                if unsafe { read_flat_reg(&regs, lhs) == read_flat_reg(&regs, rhs) } {
+                    ip += 1;
+                } else {
+                    ip = usize::from(target);
+                }
+            }
+            IntOp::JumpIfEq { target, lhs, rhs } => {
+                if unsafe { read_flat_reg(&regs, lhs) == read_flat_reg(&regs, rhs) } {
+                    ip = usize::from(target);
+                } else {
+                    ip += 1;
+                }
+            }
+            IntOp::Return { src } => {
+                return Some(unsafe { read_flat_reg(&regs, src) });
+            }
+            IntOp::CallGlobal { .. } | IntOp::Bail => {
+                return None;
+            }
+        }
+    }
+}
+
 /// Evaluates a call-free [`IntExprProgram`] directly on unboxed `i64` arguments.
 #[inline(always)]
 #[allow(clippy::inline_always)]
@@ -1139,8 +2040,8 @@ pub(crate) fn eval_int_expr_i64(
     }
     let caller_realm_addr = frame.realm.addr() as usize;
     let global_obj = frame.realm.global_object();
-    // SAFETY: `eval_int_expr_inner` performs strictly read-only global slot lookups, never
-    // allocates, never triggers GC, and never re-entrantly mutates any JS object.
+    // SAFETY: `eval_int_expr_inner` / `resolve_flat_int_expr` perform strictly read-only
+    // global slot lookups, never allocate GC objects, and never re-entrantly mutate JS state.
     unsafe {
         global_obj.with_ref_fast(|obj| {
             let genv = IntGlobalEnv {
@@ -1150,6 +2051,19 @@ pub(crate) fn eval_int_expr_i64(
                 global_storage: &obj.properties().storage,
                 ic_epoch,
             };
+            {
+                let cache = prog.flat_cache.borrow();
+                if let Some(cached) = cache.as_ref()
+                    && cached.matches(&genv)
+                {
+                    return eval_flat_int_expr(&cached.flat, args);
+                }
+            }
+            if let Some(built) = build_flat_int_expr(cb, prog, &genv) {
+                let res = eval_flat_int_expr(&built.flat, args);
+                *prog.flat_cache.borrow_mut() = Some(built);
+                return res;
+            }
             eval_int_expr_inner(cb, prog, args, Some(&genv), 0)
         })
     }
