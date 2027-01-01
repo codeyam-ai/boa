@@ -273,6 +273,10 @@ pub struct OrdinaryFunction {
     /// When `true`, the own `"prototype"` data property has been deferred and will be
     /// materialized on first property/keys/extensibility/construct access.
     has_lazy_prototype: std::cell::Cell<bool>,
+
+    /// Observed maximum own-property count on constructed instances (`0..=32`) used to
+    /// pre-size heap storage once for constructors that spill past `INLINE_STORAGE_CAPACITY`.
+    pub(crate) expected_props: std::cell::Cell<u8>,
 }
 
 /// Cached initial (and optional leaf-constructor final) instance shape for an
@@ -902,6 +906,7 @@ impl OrdinaryFunction {
             cached_instance_shape: GcRefCell::new(None),
             cached_binding_env: CachedBindingEnv::new(),
             has_lazy_prototype: std::cell::Cell::new(false),
+            expected_props: std::cell::Cell::new(0),
         }
     }
 

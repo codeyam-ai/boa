@@ -1350,3 +1350,140 @@ fn typed_array_fast_path_and_numeric_loop_preserve_semantics() {
         TestAction::assert_eq("mixOk", true),
     ]);
 }
+
+#[test]
+fn collection_loop_branch_affine_filter_push_and_fused_method_leaf_semantics() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            globalThis.__DbDir = { NONE: 0, FORWARD: 1, BACKWARD: -1 };
+            function OC() { this.elms = new Array(); }
+            OC.prototype.size = function () { return this.elms.length; };
+            OC.prototype.at = function (i) { return this.elms[i]; };
+            OC.prototype.add = function (x) { this.elms.push(x); };
+            OC.prototype.pop = function () { return this.elms.pop(); };
+
+            function Plan() { this.v = new OC(); }
+            Plan.prototype.size = function () { return this.v.size(); };
+            Plan.prototype.constraintAt = function (i) { return this.v.at(i); };
+            Plan.prototype.execute = function () {
+                for (var i = 0; i < this.size(); i++) {
+                    var c = this.constraintAt(i);
+                    c.execute();
+                }
+                return i;
+            };
+
+            function Eq(v1, v2, d) { this.v1 = v1; this.v2 = v2; this.direction = d; }
+            Eq.prototype.input = function () { return (this.direction == __DbDir.FORWARD) ? this.v1 : this.v2; };
+            Eq.prototype.output = function () { return (this.direction == __DbDir.FORWARD) ? this.v2 : this.v1; };
+            Eq.prototype.execute = function () { this.output().value = this.input().value; };
+            Eq.prototype.isSatisfied = function () { return this.direction != __DbDir.NONE; };
+
+            function Sc(v1, sc, off, v2, d) {
+                this.v1 = v1; this.scale = sc; this.offset = off; this.v2 = v2; this.direction = d;
+            }
+            Sc.prototype.execute = function () {
+                if (this.direction == __DbDir.FORWARD) {
+                    this.v2.value = this.v1.value * this.scale.value + this.offset.value;
+                } else {
+                    this.v1.value = (this.v2.value - this.offset.value) / this.scale.value;
+                }
+            };
+            Sc.prototype.isSatisfied = function () { return this.direction != __DbDir.NONE; };
+
+            function Noop() {}
+            Noop.prototype.execute = function () {};
+
+            // 1. CollectionMethodLoop + BranchThisPropAffine + CopyThisMethodPropToThisMethodProp
+            var vars = [];
+            for (var k = 0; k < 12; k++) vars.push({ value: k === 0 ? 3 : 0 });
+            var scale = { value: 2 }, offset = { value: 5 };
+            var plan = new Plan();
+            plan.v.add(new Noop());
+            plan.v.add(new Sc(vars[0], scale, offset, vars[1], 1));
+            for (var k = 1; k < 10; k++) plan.v.add(new Eq(vars[k], vars[k + 1], 1));
+            var lastI = 0;
+            for (var r = 0; r < 6; r++) lastI = plan.execute();
+            var loopOk = vars[10].value === 11 && lastI === 11;
+
+            // Backward BranchThisPropAffine + IEEE-754 non-FMA + -0.0 + valueOf deopt
+            var scB = new Sc({ value: 0 }, { value: 10 }, { value: 5 }, { value: 45 }, -1);
+            for (var r2 = 0; r2 < 4; r2++) scB.execute();
+            var eps = Math.pow(2, -52);
+            var nfOut = { value: 99 };
+            new Sc({ value: 1 + eps }, { value: 1 + eps }, { value: -(1 + 2 * eps) }, nfOut, 1).execute();
+            var negOut = { value: 1 };
+            new Sc({ value: -0 }, { value: 1 }, { value: -0 }, negOut, 1).execute();
+            var voHits = 0, voOut = { value: 0 };
+            new Sc({ value: { valueOf: function () { voHits++; return 7; } } }, { value: 3 }, { value: 2 }, voOut, 1).execute();
+            var affineOk = scB.v1.value === 4 && nfOut.value === 0 && Object.is(negOut.value, -0) && voHits === 1 && voOut.value === 23;
+
+            // 2. FilterObjCollectionPush (normal, empty+null dst, >16 elems, frozen dst)
+            function Planner() {}
+            Planner.prototype.addCons = function (v, coll) {
+                var det = v.determinedBy;
+                var cc = v.constraints;
+                for (var i = 0; i < cc.size(); i++) {
+                    var c = cc.at(i);
+                    if (c != det && c.isSatisfied()) coll.add(c);
+                }
+            };
+            var pl = new Planner();
+            var e1 = new Eq(vars[0], vars[1], 1), e2 = new Eq(vars[1], vars[2], 0), e3 = new Eq(vars[2], vars[3], 1);
+            var vNode = { determinedBy: e1, constraints: new OC() };
+            vNode.constraints.add(e1); vNode.constraints.add(e2); vNode.constraints.add(e3);
+            var fOut = new OC();
+            for (var f = 0; f < 6; f++) { fOut = new OC(); pl.addCons(vNode, fOut); }
+            pl.addCons({ determinedBy: null, constraints: new OC() }, null);
+            var frozenOut = new OC();
+            Object.freeze(frozenOut.elms);
+            var frozenErr = false;
+            try { pl.addCons(vNode, frozenOut); } catch (e) { frozenErr = e instanceof TypeError; }
+            var filterOk = fOut.size() === 1 && fOut.at(0) === e3 && frozenErr;
+
+            // 3. Fused PushMethodByName 2-arg property-read leaf dispatch + override + getter order
+            function Str(v) { this.strengthValue = v; }
+            Str.stronger = function (a, b) { return a.strengthValue < b.strengthValue; };
+            Str.weaker = function (a, b) { return a.strengthValue > b.strengthValue; };
+            Str.weakestOf = function (a, b) { return this.weaker(a, b) ? a : b; };
+            var s0 = new Str(0), s3 = new Str(3), s6 = new Str(6);
+            function Cmp(st, v1, v2) { this.strength = st; this.v1 = v1; this.v2 = v2; }
+            Cmp.prototype.run = function (ihn) {
+                return [
+                    Str.stronger(this.strength, this.v2.walkStrength),
+                    Str.weaker(this.v1.walkStrength, this.v2.walkStrength),
+                    Str.weakestOf(this.strength, ihn.walkStrength),
+                ];
+            };
+            var cmp = new Cmp(s3, { walkStrength: s6 }, { walkStrength: s0 });
+            var cr;
+            for (var ci = 0; ci < 6; ci++) cr = cmp.run({ walkStrength: s6 });
+            Str.stronger = function () { return "patched"; };
+            var cr2 = cmp.run({ walkStrength: s6 });
+            var fusedOk = cr[0] === false && cr[1] === true && cr[2] === s6 && cr2[0] === "patched";
+
+            // 4. LeafCtorArg::NewEmptyArray, has_transitions proto setter, Function.prototype.call, Array.prototype.push override
+            var oc1 = new OC(), oc2 = new OC();
+            var OrigArr = globalThis.Array;
+            globalThis.Array = function () { return { custom: 1 }; };
+            var oc3 = new OC();
+            globalThis.Array = OrigArr;
+            var setterHit = 0;
+            var pObj = {};
+            Object.defineProperty(pObj, "k", { set: function (v) { setterHit = v; } });
+            function setK(o, v) { o.k = v; }
+            for (var si = 0; si < 6; si++) setK({}, si);
+            var sub = Object.create(pObj);
+            setK(sub, 77);
+            function addBase(x) { return this.b + x; }
+            var callSum = 0;
+            for (var ki = 0; ki < 6; ki++) callSum += addBase.call({ b: 10 }, ki);
+            var guardsOk = oc1.elms !== oc2.elms && oc3.elms.custom === 1 && setterHit === 77 && callSum === 75;
+        "#}),
+        TestAction::assert_eq("loopOk", true),
+        TestAction::assert_eq("affineOk", true),
+        TestAction::assert_eq("filterOk", true),
+        TestAction::assert_eq("fusedOk", true),
+        TestAction::assert_eq("guardsOk", true),
+    ]);
+}

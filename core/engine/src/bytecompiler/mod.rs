@@ -3794,7 +3794,15 @@ impl<'ctx> ByteCompiler<'ctx> {
             false,
         );
 
-        let (simple_param_count, simple_param_regs, leaf_fast_path, int_expr, leaf_ctor) = {
+        let (
+            simple_param_count,
+            simple_param_regs,
+            leaf_fast_path,
+            branch_affine,
+            filter_push,
+            int_expr,
+            leaf_ctor,
+        ) = {
             use crate::vm::{
                 LeafFastPath,
                 opcode::{InstructionIterator, Opcode},
@@ -4886,6 +4894,355 @@ impl<'ctx> ByteCompiler<'ctx> {
                 LeafFastPath::None
             };
 
+            let (leaf, branch_affine) = if leaf == LeafFastPath::None
+                && self.handlers.is_empty()
+                && self.this_mode != ThisMode::Lexical
+                && !self.code_block_flags.intersects(
+                    CodeBlockFlags::SLOW_CALL_MASK
+                        | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
+                        | CodeBlockFlags::IS_GENERATOR
+                        | CodeBlockFlags::IS_ASYNC,
+                )
+                && entry_pc + 220 <= bytes.len()
+            {
+                let p = entry_pc;
+                let t = p + 48;
+                let e = t + 83;
+                let end = e + 87;
+                let matched = bytes[p] == Opcode::GetThisPropertyByName as u8
+                    && bytes[p + 9] == Opcode::GetNameGlobal as u8
+                    && bytes[p + 22] == Opcode::GetPropertyByName as u8
+                    && bytes[p + 35] == Opcode::JumpIfNotLooseEq as u8
+                    && read_u32_at(p + 10) == read_u32_at(p + 27)
+                    && read_u32_at(p + 1) == read_u32_at(p + 40)
+                    && read_u32_at(p + 23) == read_u32_at(p + 44)
+                    && read_u32_at(p + 36) == e as u32
+                    && bytes[t] == Opcode::GetThisPropertyByName as u8
+                    && bytes[t + 9] == Opcode::GetThisProperty2 as u8
+                    && bytes[t + 22] == Opcode::GetThisProperty2 as u8
+                    && bytes[t + 35] == Opcode::GetThisProperty2 as u8
+                    && bytes[t + 48] == Opcode::MulAdd as u8
+                    && bytes[t + 65] == Opcode::SetPropertyByName as u8
+                    && bytes[t + 78] == Opcode::Jump as u8
+                    && read_u32_at(t + 79) == end as u32
+                    && read_u32_at(t + 10) == read_u32_at(t + 53)
+                    && read_u32_at(t + 23) == read_u32_at(t + 57)
+                    && read_u32_at(t + 36) == read_u32_at(t + 61)
+                    && read_u32_at(t + 49) == read_u32_at(t + 66)
+                    && read_u32_at(t + 1) == read_u32_at(t + 70)
+                    && read_u32_at(t + 1) != read_u32_at(t + 10)
+                    && read_u32_at(t + 1) != read_u32_at(t + 23)
+                    && read_u32_at(t + 1) != read_u32_at(t + 36)
+                    && read_u32_at(t + 1) != read_u32_at(t + 49)
+                    && bytes[e] == Opcode::GetThisPropertyByName as u8
+                    && bytes[e + 9] == Opcode::GetThisProperty2 as u8
+                    && bytes[e + 22] == Opcode::GetThisProperty2 as u8
+                    && bytes[e + 35] == Opcode::Sub as u8
+                    && bytes[e + 48] == Opcode::GetThisProperty2 as u8
+                    && bytes[e + 61] == Opcode::Div as u8
+                    && bytes[e + 74] == Opcode::SetPropertyByName as u8
+                    && read_u32_at(e + 10) == read_u32_at(e + 40)
+                    && read_u32_at(e + 23) == read_u32_at(e + 44)
+                    && read_u32_at(e + 36) == read_u32_at(e + 66)
+                    && read_u32_at(e + 49) == read_u32_at(e + 70)
+                    && read_u32_at(e + 62) == read_u32_at(e + 75)
+                    && read_u32_at(e + 1) == read_u32_at(e + 79)
+                    && read_u32_at(e + 1) != read_u32_at(e + 10)
+                    && read_u32_at(e + 1) != read_u32_at(e + 23)
+                    && read_u32_at(e + 1) != read_u32_at(e + 36)
+                    && read_u32_at(e + 1) != read_u32_at(e + 49)
+                    && read_u32_at(e + 1) != read_u32_at(e + 62)
+                    && bytes[end] == Opcode::CheckReturn as u8
+                    && bytes[end + 1] == Opcode::Return as u8;
+                if matched
+                    && let (
+                        Ok(cond_ic),
+                        Ok(bind_idx),
+                        Ok(global_ic),
+                        Ok(g_prop_ic),
+                        Ok(t_dst_ic),
+                        Ok(t_dst_p),
+                        Ok(t_a_ic),
+                        Ok(t_a_p),
+                        Ok(t_b_ic),
+                        Ok(t_b_p),
+                        Ok(t_c_ic),
+                        Ok(t_c_p),
+                        Ok(f_dst_ic),
+                        Ok(f_dst_p),
+                        Ok(f_a_ic),
+                        Ok(f_a_p),
+                        Ok(f_c_ic),
+                        Ok(f_c_p),
+                        Ok(f_b_ic),
+                        Ok(f_b_p),
+                    ) = (
+                        u16::try_from(read_u32_at(p + 5)),
+                        u16::try_from(read_u32_at(p + 14)),
+                        u16::try_from(read_u32_at(p + 18)),
+                        u16::try_from(read_u32_at(p + 31)),
+                        u16::try_from(read_u32_at(t + 5)),
+                        u16::try_from(read_u32_at(t + 74)),
+                        u16::try_from(read_u32_at(t + 14)),
+                        u16::try_from(read_u32_at(t + 18)),
+                        u16::try_from(read_u32_at(t + 27)),
+                        u16::try_from(read_u32_at(t + 31)),
+                        u16::try_from(read_u32_at(t + 40)),
+                        u16::try_from(read_u32_at(t + 44)),
+                        u16::try_from(read_u32_at(e + 5)),
+                        u16::try_from(read_u32_at(e + 83)),
+                        u16::try_from(read_u32_at(e + 14)),
+                        u16::try_from(read_u32_at(e + 18)),
+                        u16::try_from(read_u32_at(e + 27)),
+                        u16::try_from(read_u32_at(e + 31)),
+                        u16::try_from(read_u32_at(e + 53)),
+                        u16::try_from(read_u32_at(e + 57)),
+                    )
+                    && bindings
+                        .get(usize::from(bind_idx))
+                        .is_some_and(|b| b.is_global())
+                {
+                    (
+                        LeafFastPath::BranchThisPropAffine,
+                        Some(Box::new(crate::vm::BranchThisPropAffine {
+                            cond_ic,
+                            bind_idx,
+                            global_ic,
+                            g_prop_ic,
+                            t_dst_ic,
+                            t_dst_p,
+                            t_a_ic,
+                            t_a_p,
+                            t_b_ic,
+                            t_b_p,
+                            t_c_ic,
+                            t_c_p,
+                            f_dst_ic,
+                            f_dst_p,
+                            f_a_ic,
+                            f_a_p,
+                            f_c_ic,
+                            f_c_p,
+                            f_b_ic,
+                            f_b_p,
+                        })),
+                    )
+                } else {
+                    (leaf, None)
+                }
+            } else {
+                (leaf, None)
+            };
+
+            let (leaf, filter_push) = if leaf == LeafFastPath::None
+                && param_count == 2
+                && self.has_loop
+                && self.handlers.is_empty()
+                && !self.code_block_flags.intersects(
+                    CodeBlockFlags::SLOW_CALL_MASK
+                        | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
+                        | CodeBlockFlags::IS_GENERATOR
+                        | CodeBlockFlags::IS_ASYNC,
+                ) {
+                // Skip leading `Move dst, r00` (`var` undefined initializations).
+                let mut p = entry_pc;
+                let mut skipped = 0usize;
+                while skipped < 6
+                    && p + 9 <= bytes.len()
+                    && bytes[p] == Opcode::Move as u8
+                    && read_u32_at(p + 5) == 0
+                {
+                    p += 9;
+                    skipped += 1;
+                }
+                let r_src = u32::from(param_regs[0]);
+                let r_dst = u32::from(param_regs[1]);
+                let mut matched_fp = None;
+                // 1) `excl = src.<excl_ic>` (+ optional Move)
+                if p + 13 <= bytes.len()
+                    && bytes[p] == Opcode::GetPropertyByName as u8
+                    && read_u32_at(p + 5) == r_src
+                {
+                    let r_e0 = read_u32_at(p + 1);
+                    let excl_ic = read_u32_at(p + 9);
+                    let (r_excl, p) = if p + 22 <= bytes.len()
+                        && bytes[p + 13] == Opcode::Move as u8
+                        && read_u32_at(p + 18) == r_e0
+                    {
+                        (read_u32_at(p + 14), p + 22)
+                    } else {
+                        (r_e0, p + 13)
+                    };
+                    // 2) `coll = src.<coll_ic>` (+ optional Move)
+                    if p + 13 <= bytes.len()
+                        && bytes[p] == Opcode::GetPropertyByName as u8
+                        && read_u32_at(p + 5) == r_src
+                    {
+                        let r_co0 = read_u32_at(p + 1);
+                        let coll_ic = read_u32_at(p + 9);
+                        let (r_coll, p) = if p + 22 <= bytes.len()
+                            && bytes[p + 13] == Opcode::Move as u8
+                            && read_u32_at(p + 18) == r_co0
+                        {
+                            (read_u32_at(p + 14), p + 22)
+                        } else {
+                            (r_co0, p + 13)
+                        };
+                        // 3) `i = 0` (`StoreZero` + optional Move) + `Jump cond_pc`
+                        if p + 5 <= bytes.len() && bytes[p] == Opcode::StoreZero as u8 {
+                            let r_z0 = read_u32_at(p + 1);
+                            let (r_i, p) = if p + 14 <= bytes.len()
+                                && bytes[p + 5] == Opcode::Move as u8
+                                && read_u32_at(p + 10) == r_z0
+                            {
+                                (read_u32_at(p + 6), p + 14)
+                            } else {
+                                (r_z0, p + 5)
+                            };
+                            let start_pc = p + 5;
+                            let cond_pc = start_pc + 10;
+                            if p + 5 <= bytes.len()
+                                && bytes[p] == Opcode::Jump as u8
+                                && read_u32_at(p + 1) == cond_pc as u32
+                                && cond_pc <= bytes.len()
+                                && bytes[start_pc] == Opcode::IncrementLoopIteration as u8
+                                && bytes[start_pc + 1] == Opcode::Inc as u8
+                                && read_u32_at(start_pc + 2) == r_i
+                                && read_u32_at(start_pc + 6) == r_i
+                            {
+                                let (r_lhs, call_sz_pc) = if cond_pc + 9 <= bytes.len()
+                                    && bytes[cond_pc] == Opcode::Move as u8
+                                    && read_u32_at(cond_pc + 5) == r_i
+                                {
+                                    (read_u32_at(cond_pc + 1), cond_pc + 9)
+                                } else {
+                                    (r_i, cond_pc)
+                                };
+                                // 4) `CallMethod0 r_sz, r_coll, size_ic; JumpIfNotLessThan exit_pc, r_lhs, r_sz`
+                                if call_sz_pc + 26 <= bytes.len()
+                                    && bytes[call_sz_pc] == Opcode::CallMethod0 as u8
+                                    && read_u32_at(call_sz_pc + 5) == r_coll
+                                    && bytes[call_sz_pc + 13] == Opcode::JumpIfNotLessThan as u8
+                                    && read_u32_at(call_sz_pc + 18) == r_lhs
+                                    && read_u32_at(call_sz_pc + 22) == read_u32_at(call_sz_pc + 1)
+                                {
+                                    let size_ic = read_u32_at(call_sz_pc + 9);
+                                    let exit_pc = read_u32_at(call_sz_pc + 14) as usize;
+                                    let at_pc = call_sz_pc + 26;
+                                    // 5) `CallMethod1 r_c0, r_coll, at_ic, r_i` (+ optional Move)
+                                    if at_pc + 17 <= bytes.len()
+                                        && bytes[at_pc] == Opcode::CallMethod1 as u8
+                                        && read_u32_at(at_pc + 5) == r_coll
+                                        && read_u32_at(at_pc + 13) == r_i
+                                    {
+                                        let r_c0 = read_u32_at(at_pc + 1);
+                                        let at_ic = read_u32_at(at_pc + 9);
+                                        let (r_c, ne_pc) = if at_pc + 26 <= bytes.len()
+                                            && bytes[at_pc + 17] == Opcode::Move as u8
+                                            && read_u32_at(at_pc + 22) == r_c0
+                                        {
+                                            (read_u32_at(at_pc + 18), at_pc + 26)
+                                        } else {
+                                            (r_c0, at_pc + 17)
+                                        };
+                                        // 6) `NotEq r_ne, r_c, r_excl; LogicalAnd after_pred, r_ne;
+                                        //     CallMethod0 r_ne, r_c, pred_ic;
+                                        //     JumpIfFalse cont_pc, r_ne;
+                                        //     CallMethod1 u32::MAX, r_dst, add_ic, r_c;
+                                        //     [Jump cont_pc;] Jump start_pc; CheckReturn; Return`
+                                        let pred_pc = ne_pc + 22;
+                                        let jif_pc = pred_pc + 13;
+                                        let add_pc = jif_pc + 9;
+                                        let after_add = add_pc + 17;
+                                        if after_add + 7 <= bytes.len()
+                                            && bytes[ne_pc] == Opcode::NotEq as u8
+                                            && read_u32_at(ne_pc + 5) == r_c
+                                            && read_u32_at(ne_pc + 9) == r_excl
+                                            && bytes[ne_pc + 13] == Opcode::LogicalAnd as u8
+                                            && read_u32_at(ne_pc + 14) == jif_pc as u32
+                                            && read_u32_at(ne_pc + 18) == read_u32_at(ne_pc + 1)
+                                            && bytes[pred_pc] == Opcode::CallMethod0 as u8
+                                            && read_u32_at(pred_pc + 1) == read_u32_at(ne_pc + 1)
+                                            && read_u32_at(pred_pc + 5) == r_c
+                                            && bytes[jif_pc] == Opcode::JumpIfFalse as u8
+                                            && read_u32_at(jif_pc + 5) == read_u32_at(ne_pc + 1)
+                                            && bytes[add_pc] == Opcode::CallMethod1 as u8
+                                            && read_u32_at(add_pc + 1) == u32::MAX
+                                            && read_u32_at(add_pc + 5) == r_dst
+                                            && read_u32_at(add_pc + 13) == r_c
+                                        {
+                                            let pred_ic = read_u32_at(pred_pc + 9);
+                                            let add_ic = read_u32_at(add_pc + 9);
+                                            let cont_pc = read_u32_at(jif_pc + 1) as usize;
+                                            let tail_ok = if cont_pc == after_add {
+                                                true
+                                            } else {
+                                                cont_pc == after_add + 5
+                                                    && bytes[after_add] == Opcode::Jump as u8
+                                                    && read_u32_at(after_add + 1) == cont_pc as u32
+                                            };
+                                            if tail_ok
+                                                && cont_pc + 7 == bytes.len()
+                                                && bytes[cont_pc] == Opcode::Jump as u8
+                                                && read_u32_at(cont_pc + 1) == start_pc as u32
+                                                && cont_pc + 5 == exit_pc
+                                                && bytes[exit_pc] == Opcode::CheckReturn as u8
+                                                && bytes[exit_pc + 1] == Opcode::Return as u8
+                                                && r_excl != r_src
+                                                && r_excl != r_dst
+                                                && r_coll != r_src
+                                                && r_coll != r_dst
+                                                && r_coll != r_excl
+                                                && r_i != r_dst
+                                                && r_i != r_excl
+                                                && r_i != r_coll
+                                                && r_c != r_dst
+                                                && r_c != r_excl
+                                                && r_c != r_coll
+                                                && r_c != r_i
+                                                && let (
+                                                    Ok(excl_ic),
+                                                    Ok(coll_ic),
+                                                    Ok(size_ic),
+                                                    Ok(at_ic),
+                                                    Ok(pred_ic),
+                                                    Ok(add_ic),
+                                                ) = (
+                                                    u16::try_from(excl_ic),
+                                                    u16::try_from(coll_ic),
+                                                    u16::try_from(size_ic),
+                                                    u16::try_from(at_ic),
+                                                    u16::try_from(pred_ic),
+                                                    u16::try_from(add_ic),
+                                                )
+                                            {
+                                                matched_fp = Some(Box::new(
+                                                    crate::vm::FilterObjCollectionPush {
+                                                        excl_ic,
+                                                        coll_ic,
+                                                        size_ic,
+                                                        at_ic,
+                                                        pred_ic,
+                                                        add_ic,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(fp) = matched_fp {
+                    (LeafFastPath::FilterObjCollectionPush, Some(fp))
+                } else {
+                    (leaf, None)
+                }
+            } else {
+                (leaf, None)
+            };
+
             let int_expr = if leaf == LeafFastPath::None {
                 crate::vm::int_expr::try_compile_int_expr(
                     &bytecode,
@@ -4917,6 +5274,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                 let mut seen_names: [Option<&JsString>; 4] = [None; 4];
                 let mut c = entry_pc;
                 let mut pending_const: Option<(u32, LeafCtorArg)> = None;
+                let mut has_new_array = false;
                 let mut valid = true;
                 while c < bytes.len() {
                     let op = bytes[c];
@@ -4984,6 +5342,26 @@ impl<'ctx> ByteCompiler<'ctx> {
                             (read_u32_at(c + 1), LeafCtorArg::I8(1), 5)
                         } else if op == Opcode::StoreInt8 as u8 && c + 6 <= bytes.len() {
                             (read_u32_at(c + 1), LeafCtorArg::I8(bytes[c + 5] as i8), 6)
+                        } else if op == Opcode::PushGlobalFunc as u8
+                            && c + 19 <= bytes.len()
+                            && bytes[c + 9] == Opcode::New as u8
+                            && read_u32_at(c + 10) == 0
+                            && bytes[c + 14] == Opcode::PopIntoRegister as u8
+                            && let Ok(bind_idx) = u16::try_from(read_u32_at(c + 1))
+                            && let Ok(global_ic) = u16::try_from(read_u32_at(c + 5))
+                            && bindings
+                                .get(usize::from(bind_idx))
+                                .is_some_and(|b| b.is_global())
+                            && ic
+                                .get(usize::from(global_ic))
+                                .is_some_and(|e| e.name == crate::js_str!("Array"))
+                            && (!has_new_array
+                                || (ctor.array_bind == bind_idx && ctor.array_ic == global_ic))
+                        {
+                            has_new_array = true;
+                            ctor.array_bind = bind_idx;
+                            ctor.array_ic = global_ic;
+                            (read_u32_at(c + 15), LeafCtorArg::NewEmptyArray, 19)
                         } else {
                             valid = false;
                             break;
@@ -5022,7 +5400,15 @@ impl<'ctx> ByteCompiler<'ctx> {
                 crate::vm::LeafCtorFastPath::default()
             };
 
-            (param_count, param_regs, leaf, int_expr, leaf_ctor)
+            (
+                param_count,
+                param_regs,
+                leaf,
+                branch_affine,
+                filter_push,
+                int_expr,
+                leaf_ctor,
+            )
         };
 
         if self.has_loop || !self.handlers.is_empty() {
@@ -5044,12 +5430,174 @@ impl<'ctx> ByteCompiler<'ctx> {
             None
         };
 
+        let collection_loop = if self.has_loop
+            && self.handlers.is_empty()
+            && !self.code_block_flags.intersects(
+                CodeBlockFlags::SLOW_CALL_MASK
+                    | CodeBlockFlags::IS_DERIVED_CONSTRUCTOR
+                    | CodeBlockFlags::IS_GENERATOR
+                    | CodeBlockFlags::IS_ASYNC,
+            ) {
+            use crate::vm::opcode::{InstructionIterator, Opcode};
+            let bytes = &bytecode.bytes;
+            let read_u32_at = |off: usize| -> u32 {
+                u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            };
+            let mut found = None;
+            let mut iter = InstructionIterator::new(&bytecode);
+            while let Some((start_pc, op, _)) = iter.next() {
+                if op != Opcode::IncrementLoopIteration {
+                    continue;
+                }
+                if start_pc + 10 > bytes.len() || bytes[start_pc + 1] != Opcode::Inc as u8 {
+                    continue;
+                }
+                let r_i = read_u32_at(start_pc + 2);
+                if read_u32_at(start_pc + 6) != r_i {
+                    continue;
+                }
+                let cond_pc = start_pc + 10;
+                // Optional `Move r_lhs, r_i` emitted by `compile_operand_checked` when the
+                // RHS of `i < recv.size()` is a call expression.
+                let (r_lhs, call_sz_pc) = if cond_pc + 9 <= bytes.len()
+                    && (bytes[cond_pc] == Opcode::Move as u8
+                        || bytes[cond_pc] == Opcode::MoveTake as u8)
+                    && read_u32_at(cond_pc + 5) == r_i
+                {
+                    (read_u32_at(cond_pc + 1), cond_pc + 9)
+                } else {
+                    (r_i, cond_pc)
+                };
+                let (r_sz, r_recv, size_ic, after_sz) = if call_sz_pc + 9 <= bytes.len()
+                    && bytes[call_sz_pc] == Opcode::CallThisMethod0 as u8
+                    && self.this_mode != ThisMode::Lexical
+                {
+                    (
+                        read_u32_at(call_sz_pc + 1),
+                        u32::MAX,
+                        read_u32_at(call_sz_pc + 5),
+                        call_sz_pc + 9,
+                    )
+                } else if call_sz_pc + 13 <= bytes.len()
+                    && bytes[call_sz_pc] == Opcode::CallMethod0 as u8
+                {
+                    (
+                        read_u32_at(call_sz_pc + 1),
+                        read_u32_at(call_sz_pc + 5),
+                        read_u32_at(call_sz_pc + 9),
+                        call_sz_pc + 13,
+                    )
+                } else {
+                    continue;
+                };
+                if r_sz == u32::MAX
+                    || r_sz == r_i
+                    || r_sz == r_lhs
+                    || r_recv == r_i
+                    || r_recv == r_sz
+                {
+                    continue;
+                }
+                if after_sz + 13 > bytes.len()
+                    || bytes[after_sz] != Opcode::JumpIfNotLessThan as u8
+                    || read_u32_at(after_sz + 5) != r_lhs
+                    || read_u32_at(after_sz + 9) != r_sz
+                {
+                    continue;
+                }
+                let exit_pc = read_u32_at(after_sz + 1);
+                let after_cmp = after_sz + 13;
+                let (r_c0, at_ic, after_at) = if r_recv == u32::MAX {
+                    if after_cmp + 13 > bytes.len()
+                        || (bytes[after_cmp] != Opcode::CallThisMethod1 as u8
+                            && bytes[after_cmp] != Opcode::CallThisMethod1Take as u8)
+                        || read_u32_at(after_cmp + 9) != r_i
+                    {
+                        continue;
+                    }
+                    (
+                        read_u32_at(after_cmp + 1),
+                        read_u32_at(after_cmp + 5),
+                        after_cmp + 13,
+                    )
+                } else {
+                    if after_cmp + 17 > bytes.len()
+                        || (bytes[after_cmp] != Opcode::CallMethod1 as u8
+                            && bytes[after_cmp] != Opcode::CallMethod1Take as u8)
+                        || read_u32_at(after_cmp + 5) != r_recv
+                        || read_u32_at(after_cmp + 13) != r_i
+                    {
+                        continue;
+                    }
+                    (
+                        read_u32_at(after_cmp + 1),
+                        read_u32_at(after_cmp + 9),
+                        after_cmp + 17,
+                    )
+                };
+                if r_c0 == u32::MAX || r_c0 == r_i || r_c0 == r_recv {
+                    continue;
+                }
+                let (r_c, after_mv) = if after_at + 9 <= bytes.len()
+                    && (bytes[after_at] == Opcode::Move as u8
+                        || bytes[after_at] == Opcode::MoveTake as u8)
+                    && read_u32_at(after_at + 5) == r_c0
+                {
+                    let dst = read_u32_at(after_at + 1);
+                    if dst == r_i || dst == r_recv {
+                        continue;
+                    }
+                    (dst, after_at + 9)
+                } else {
+                    (r_c0, after_at)
+                };
+                if after_mv + 18 > bytes.len()
+                    || bytes[after_mv] != Opcode::CallMethod0 as u8
+                    || read_u32_at(after_mv + 5) != r_c
+                {
+                    continue;
+                }
+                let dst_exec = read_u32_at(after_mv + 1);
+                if dst_exec != u32::MAX {
+                    continue;
+                }
+                let exec_ic = read_u32_at(after_mv + 9);
+                let backedge_pc = after_mv + 13;
+                if bytes[backedge_pc] != Opcode::Jump as u8
+                    || read_u32_at(backedge_pc + 1) != start_pc as u32
+                    || (backedge_pc + 5) as u32 != exit_pc
+                {
+                    continue;
+                }
+                found = Some(Box::new(crate::vm::CollectionMethodLoop {
+                    backedge_pc: backedge_pc as u32,
+                    exit_pc,
+                    r_i,
+                    r_lhs,
+                    r_sz,
+                    r_c,
+                    r_c0,
+                    r_recv,
+                    size_ic,
+                    at_ic,
+                    exec_ic,
+                }));
+                break;
+            }
+            found
+        } else {
+            None
+        };
+
         CodeBlock {
             length: self.length,
             register_count,
             simple_param_count,
             simple_param_regs,
             leaf_fast_path,
+            branch_affine,
+            filter_push,
+            collection_loop,
             int_expr,
             numeric_loops,
             graph_walk: self.graph_walk,

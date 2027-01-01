@@ -94,6 +94,9 @@ pub(crate) enum LeafCtorArg {
     Bool(bool),
     /// Stores a small integer literal.
     I8(i8),
+    /// Stores a newly allocated empty `Array` when global binding
+    /// `(array_bind, array_ic)` on [`LeafCtorFastPath`] resolves to `%Array%`.
+    NewEmptyArray,
 }
 
 /// Precomputed zero-frame fast path for simple property-initializing constructors
@@ -105,6 +108,10 @@ pub(crate) struct LeafCtorFastPath {
     /// Bit `i` is set when `args[i]` is a `Param(p)` that is not read by any later slot,
     /// allowing the VM to move the argument out of the call stack without ref-count traffic.
     pub(crate) take_mask: u8,
+    /// Global binding index for `Array` when any slot uses [`LeafCtorArg::NewEmptyArray`].
+    pub(crate) array_bind: u16,
+    /// Inline-cache index for `Array` when any slot uses [`LeafCtorArg::NewEmptyArray`].
+    pub(crate) array_ic: u16,
     /// Inline-cache indices on this [`CodeBlock`] whose names give each property key in order.
     pub(crate) ic_indices: [u32; 4],
     /// Value sources for each initialized property slot.
@@ -288,6 +295,86 @@ pub(crate) enum LeafFastPath {
         prop_ic0: u16,
         prop_ic1: u16,
     },
+    /// Body is `if (this.<cond> == Global.<member>) { this.<d1>.<p> = this.<a1>.<p> * this.<b1>.<p> + this.<c1>.<p>; } else { this.<d2>.<p> = (this.<a2>.<p> - this.<c2>.<p>) / this.<b2>.<p>; }`
+    /// with IC metadata stored out-of-line in [`CodeBlock::branch_affine`].
+    BranchThisPropAffine,
+    /// Body is `var excl = arg0.<p1>; var cc = arg0.<p2>; for (var i = 0; i < cc.<size>(); i++) { var c = cc.<at>(i); if (c != excl && c.<pred>()) arg1.<add>(c); }`
+    /// with IC metadata stored out-of-line in [`CodeBlock::filter_push`].
+    FilterObjCollectionPush,
+}
+
+/// Out-of-line metadata for [`LeafFastPath::FilterObjCollectionPush`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FilterObjCollectionPush {
+    pub(crate) excl_ic: u16,
+    pub(crate) coll_ic: u16,
+    pub(crate) size_ic: u16,
+    pub(crate) at_ic: u16,
+    pub(crate) pred_ic: u16,
+    pub(crate) add_ic: u16,
+}
+
+/// Out-of-line metadata for [`LeafFastPath::BranchThisPropAffine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BranchThisPropAffine {
+    pub(crate) cond_ic: u16,
+    pub(crate) bind_idx: u16,
+    pub(crate) global_ic: u16,
+    pub(crate) g_prop_ic: u16,
+    pub(crate) t_dst_ic: u16,
+    pub(crate) t_dst_p: u16,
+    pub(crate) t_a_ic: u16,
+    pub(crate) t_a_p: u16,
+    pub(crate) t_b_ic: u16,
+    pub(crate) t_b_p: u16,
+    pub(crate) t_c_ic: u16,
+    pub(crate) t_c_p: u16,
+    pub(crate) f_dst_ic: u16,
+    pub(crate) f_dst_p: u16,
+    pub(crate) f_a_ic: u16,
+    pub(crate) f_a_p: u16,
+    pub(crate) f_c_ic: u16,
+    pub(crate) f_c_p: u16,
+    pub(crate) f_b_ic: u16,
+    pub(crate) f_b_p: u16,
+}
+
+/// Precompiled descriptor for a simple indexed-collection method-dispatch loop:
+/// `for (var i = 0; i < recv.<size_m>(); i++) { var c = recv.<at_m>(i); c.<exec_m>(); }`
+/// (`r_recv == u32::MAX` denotes `this`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CollectionMethodLoop {
+    pub(crate) backedge_pc: u32,
+    pub(crate) exit_pc: u32,
+    pub(crate) r_i: u32,
+    pub(crate) r_lhs: u32,
+    pub(crate) r_sz: u32,
+    pub(crate) r_c: u32,
+    pub(crate) r_c0: u32,
+    pub(crate) r_recv: u32,
+    pub(crate) size_ic: u32,
+    pub(crate) at_ic: u32,
+    pub(crate) exec_ic: u32,
+}
+
+impl LeafFastPath {
+    /// Returns `true` for free-function / closure leaf fast paths handled by
+    /// `try_exec_leaf_free_or_closure`, letting method-only leaf calls skip the
+    /// outlined free/closure dispatcher completely.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) const fn is_free_or_closure(self) -> bool {
+        matches!(
+            self,
+            Self::ObjectToStringSlice { .. }
+                | Self::ReturnArgPropIfTruthy { .. }
+                | Self::GuardArgStrictEqEnv { .. }
+                | Self::ReturnTypeOfArgEq { .. }
+                | Self::ReturnTrueIfArgsStrictEq
+                | Self::AssocListLookup { .. }
+                | Self::GuardPairHeadEq { .. }
+        )
+    }
 }
 
 // SAFETY: Nothing in CodeBlockFlags needs tracing, so this is safe.
@@ -372,6 +459,18 @@ pub struct CodeBlock {
     /// Optional zero-frame leaf execution pattern recognized at compile time.
     #[unsafe_ignore_trace]
     pub(crate) leaf_fast_path: LeafFastPath,
+
+    /// Optional out-of-line metadata for [`LeafFastPath::BranchThisPropAffine`].
+    #[unsafe_ignore_trace]
+    pub(crate) branch_affine: Option<Box<BranchThisPropAffine>>,
+
+    /// Optional out-of-line metadata for [`LeafFastPath::FilterObjCollectionPush`].
+    #[unsafe_ignore_trace]
+    pub(crate) filter_push: Option<Box<FilterObjCollectionPush>>,
+
+    /// Optional precompiled indexed-collection method-dispatch loop descriptor.
+    #[unsafe_ignore_trace]
+    pub(crate) collection_loop: Option<Box<CollectionMethodLoop>>,
 
     /// Optional precompiled pure-integer micro-program for zero-frame execution.
     #[unsafe_ignore_trace]
@@ -473,6 +572,9 @@ impl CodeBlock {
             simple_param_count: 0,
             simple_param_regs: [0; 8],
             leaf_fast_path: LeafFastPath::None,
+            branch_affine: None,
+            filter_push: None,
+            collection_loop: None,
             int_expr: None,
             numeric_loops: None,
             graph_walk: None,

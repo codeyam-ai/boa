@@ -880,6 +880,10 @@ pub(crate) struct InlineCache {
     #[unsafe_ignore_trace]
     pub(crate) megamorphic: Cell<bool>,
 
+    /// Whether this access site has recorded any add-property shape transitions.
+    #[unsafe_ignore_trace]
+    pub(crate) has_transitions: Cell<bool>,
+
     /// The property that is accessed.
     pub(crate) name: JsString,
 
@@ -934,6 +938,7 @@ impl InlineCache {
             ],
             fast_next: Cell::new(0),
             megamorphic: Cell::new(false),
+            has_transitions: Cell::new(false),
             name,
             name_hash,
             slow: GcRefCell::new(None),
@@ -1396,6 +1401,7 @@ impl InlineCache {
         drop(proto_shape_addrs);
         let mut slow_guard = self.slow.borrow_mut();
         let slow = slow_guard.get_or_insert_with(|| Box::new(InlineCacheSlow::default()));
+        self.has_transitions.set(true);
         for existing in &mut slow.transitions {
             if existing.from_shape_addr == from_shape_addr {
                 *existing = entry;
