@@ -271,7 +271,7 @@ mod miri {
             // 3. Churn multi-class dead young objects and dead young cycles until at least
             //    4 minor collections have run (spanning age 0 -> 1 -> 2 -> promotion).
             let mut minors_seen = 0usize;
-            for round in 0..400 {
+            for round in 0..4000 {
                 for _ in 0..256 {
                     let s = Gc::new(ChurnSmall { _pad: [round; 6] });
                     let l = Gc::new(ChurnLarge { _pad: [round; 24] });
