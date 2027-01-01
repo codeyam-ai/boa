@@ -197,4 +197,158 @@ mod miri {
             force_collect();
         });
     }
+
+    #[test]
+    fn old_gen_referencing_young_survives_minor_collections() {
+        run_test(|| {
+            use crate::{Ephemeron, WeakGc};
+
+            #[derive(Debug, Finalize, Trace)]
+            struct Node {
+                id: u64,
+                child: Option<Gc<Node>>,
+            }
+
+            #[derive(Debug, Finalize, Trace)]
+            struct OldHolder {
+                young: GcRefCell<Option<Gc<Node>>>,
+            }
+
+            #[derive(Debug, Finalize, Trace)]
+            struct DeadCycle {
+                next: GcRefCell<Option<Gc<DeadCycle>>>,
+                #[unsafe_ignore_trace]
+                _pad: [u64; 12],
+            }
+
+            #[derive(Debug, Finalize, Trace)]
+            struct ChurnSmall {
+                #[unsafe_ignore_trace]
+                _pad: [u64; 6],
+            }
+
+            #[derive(Debug, Finalize, Trace)]
+            struct ChurnLarge {
+                #[unsafe_ignore_trace]
+                _pad: [u64; 24],
+            }
+
+            // 1. Allocate holder and promote it to old generation via a major GC.
+            let old = Gc::new(OldHolder {
+                young: GcRefCell::new(None),
+            });
+            force_collect();
+            let base_stats = crate::stats();
+
+            // 2. Allocate young objects reachable ONLY through `old`, plus weak/ephemeron
+            //    handles covering both young-key and old-key cases.
+            let (weak_young, eph_young_key, eph_old_key) = {
+                let leaf = Gc::new(Node {
+                    id: 0xDEAD_BEEF_1234_5678,
+                    child: None,
+                });
+                let mid = Gc::new(Node {
+                    id: 0xCAFE_BABE_0000_0042,
+                    child: Some(leaf),
+                });
+                let weak_young = WeakGc::new(&mid);
+                let eph_young_val = Gc::new(Node {
+                    id: 0x1111_2222_3333_4444,
+                    child: None,
+                });
+                let eph_young_key = Ephemeron::new(&mid, eph_young_val);
+                let eph_old_val = Gc::new(Node {
+                    id: 0x5555_6666_7777_8888,
+                    child: None,
+                });
+                let eph_old_key = Ephemeron::new(&old, eph_old_val);
+
+                // Write barrier records `old` in the remembered set; drop stack roots to `mid`/`leaf`.
+                *old.young.borrow_mut() = Some(mid);
+                (weak_young, eph_young_key, eph_old_key)
+            };
+
+            // 3. Churn multi-class dead young objects and dead young cycles until at least
+            //    4 minor collections have run (spanning age 0 -> 1 -> 2 -> promotion).
+            let mut minors_seen = 0usize;
+            for round in 0..400 {
+                for _ in 0..256 {
+                    let s = Gc::new(ChurnSmall { _pad: [round; 6] });
+                    let l = Gc::new(ChurnLarge { _pad: [round; 24] });
+                    std::hint::black_box((&s, &l));
+                }
+                // Dead young 2-cycle to exercise fused single-pass sweep on cyclic garbage.
+                let a = Gc::new(DeadCycle {
+                    next: GcRefCell::new(None),
+                    _pad: [round; 12],
+                });
+                let b = Gc::new(DeadCycle {
+                    next: GcRefCell::new(Some(a.clone())),
+                    _pad: [round; 12],
+                });
+                *a.next.borrow_mut() = Some(b);
+                drop(a);
+
+                let now = crate::stats();
+                assert_eq!(
+                    now.major_collections, base_stats.major_collections,
+                    "expected minor-only collections during young churn"
+                );
+                let delta = now.minor_collections - base_stats.minor_collections;
+                if delta > minors_seen {
+                    minors_seen = delta;
+
+                    // Verify young graph reachable only from `old` survived minor GC intact.
+                    let mid_ref = old.young.borrow();
+                    let mid = mid_ref
+                        .as_ref()
+                        .expect("old->young edge must keep young root alive");
+                    assert_eq!(mid.id, 0xCAFE_BABE_0000_0042);
+                    let leaf = mid
+                        .child
+                        .as_ref()
+                        .expect("young->young edge must keep young leaf alive");
+                    assert_eq!(leaf.id, 0xDEAD_BEEF_1234_5678);
+
+                    // Verify weak and ephemeron references survived minor GC intact.
+                    let upgraded = weak_young
+                        .upgrade()
+                        .expect("WeakGc to retained young survivor must stay valid");
+                    assert_eq!(upgraded.id, 0xCAFE_BABE_0000_0042);
+                    assert_eq!(
+                        eph_young_key
+                            .value()
+                            .expect("young-key ephemeron must stay live")
+                            .id,
+                        0x1111_2222_3333_4444
+                    );
+                    assert_eq!(
+                        eph_old_key
+                            .value()
+                            .expect("old-key ephemeron must stay live")
+                            .id,
+                        0x5555_6666_7777_8888
+                    );
+
+                    if minors_seen >= 4 {
+                        break;
+                    }
+                }
+            }
+
+            assert!(
+                minors_seen >= 4,
+                "expected at least 4 minor collections to exercise survivor aging and promotion, saw {minors_seen}"
+            );
+
+            // 4. Release everything and confirm full reclamation.
+            *old.young.borrow_mut() = None;
+            drop(eph_young_key);
+            drop(eph_old_key);
+            drop(weak_young);
+            drop(old);
+            force_collect();
+            Harness::assert_empty_gc();
+        });
+    }
 }

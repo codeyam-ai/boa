@@ -548,30 +548,26 @@ fn is_writable_data_slot(slot: &crate::object::shape::slot::Slot) -> bool {
 }
 
 impl Context {
-    /// Whether `locator` already names its runtime binding: the current environment is
-    /// declarative, no `with` or sloppy direct `eval` could have shadowed it, and the binding
-    /// was not deleted. This is the early return of [`Self::find_runtime_binding`].
-    #[inline]
-    fn is_static_binding(&self, locator: &BindingLocator) -> bool {
-        let global = self.vm.frame().realm.environment();
-        matches!(
-            self.vm.frame().environments.current_declarative_ref(global),
-            Some(env) if !env.with() && !env.poisoned()
-        ) && !self.is_deleted_binding(locator)
-    }
-
     /// The declarative environment holding `locator`'s binding, when the locator needs no
     /// runtime resolution and names a declarative (not object) binding.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn static_declarative_env(&self, locator: &BindingLocator) -> Option<&DeclarativeEnvironment> {
-        if !self.is_static_binding(locator) {
+        let frame = self.vm.frame();
+        let global = frame.realm.environment();
+        let cur = frame.environments.current_declarative_ref(global)?;
+        if cur.with() || cur.poisoned() {
             return None;
         }
         match locator.scope() {
-            BindingLocatorScope::GlobalDeclarative => Some(self.vm.frame().realm.environment()),
-            BindingLocatorScope::Stack(index) => match self.environment_expect(index) {
-                Environment::Declarative(env) => Some(env),
-                Environment::Object(_) => None,
+            BindingLocatorScope::GlobalDeclarative => Some(global),
+            BindingLocatorScope::Stack(index) => match frame.environments.get(index as usize)? {
+                Environment::Declarative(env)
+                    if !env.is_deleted_binding(locator.binding_index()) =>
+                {
+                    Some(env)
+                }
+                _ => None,
             },
             BindingLocatorScope::GlobalObject => None,
         }

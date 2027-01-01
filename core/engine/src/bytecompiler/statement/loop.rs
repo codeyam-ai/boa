@@ -864,13 +864,25 @@ impl ByteCompiler<'_> {
         self.bytecode.emit_increment_loop_iteration();
         self.push_loop_control_info(labels, start_address, use_expr);
 
-        let exit = self.compile_condition_and_branch(while_loop.condition(), hoisted.as_ref());
+        let always_true = hoisted.is_none()
+            && matches!(
+                while_loop.condition().flatten(),
+                Expression::Literal(lit)
+                    if matches!(lit.kind(), boa_ast::expression::literal::LiteralKind::Bool(true))
+            );
+        let exit = if always_true {
+            None
+        } else {
+            Some(self.compile_condition_and_branch(while_loop.condition(), hoisted.as_ref()))
+        };
 
         self.compile_stmt(while_loop.body(), use_expr, true);
 
         self.bytecode.emit_jump(start_address);
 
-        self.patch_jump(exit);
+        if let Some(exit) = exit {
+            self.patch_jump(exit);
+        }
         self.pop_loop_control_info();
 
         if let Some(hoisted) = hoisted {

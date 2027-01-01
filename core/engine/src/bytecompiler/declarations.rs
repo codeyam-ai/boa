@@ -1182,12 +1182,21 @@ impl ByteCompiler<'_> {
                         // 2. Perform ! env.CreateMutableBinding(n, false).
                         // 3. Perform ! env.InitializeBinding(n, undefined).
                         let binding = scope.get_binding_reference(&n).expect("binding must exist");
-                        let index = self.insert_binding(binding);
-                        self.emit_binding_access(
-                            BindingAccessOpcode::DefInitVar,
-                            &index,
-                            &CallFrame::undefined_register(),
-                        );
+                        if binding.local() && !self.local_binding_registers.contains_key(&binding) {
+                            // Fresh frame registers are already initialized to `undefined` on
+                            // entry (including reused callback frames and tail-call frames), so
+                            // reserve the persistent register without emitting a redundant
+                            // `Move r0, dst` in the function prologue.
+                            let reg = self.register_allocator.alloc_persistent();
+                            self.local_binding_registers.insert(binding, reg.index());
+                        } else {
+                            let index = self.insert_binding(binding);
+                            self.emit_binding_access(
+                                BindingAccessOpcode::DefInitVar,
+                                &index,
+                                &CallFrame::undefined_register(),
+                            );
+                        }
                     }
                 }
 

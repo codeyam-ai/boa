@@ -3739,7 +3739,7 @@ pub(crate) fn try_exec_numeric_loop(
                 if obj_ref.shape().to_addr_usize() != default_array_shape {
                     return None;
                 }
-                if needs_mut && (!obj_ref.extensible || obj_ref.is_prototype.get()) {
+                if needs_mut && (!obj_ref.extensible() || obj_ref.is_prototype()) {
                     return None;
                 }
                 let obj_id = std::ptr::from_ref(obj_ref) as usize;

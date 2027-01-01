@@ -191,6 +191,12 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
+    unsafe fn trace_non_roots_minor(&self) {
+        unsafe { self.object.trace_non_roots_minor() };
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn run_finalizer(&self) {
         Finalize::finalize(self);
         self.object.run_finalizer();
@@ -202,6 +208,15 @@ unsafe impl<T: NativeObject + ?Sized> Trace for VTableObject<T> {
         // SAFETY: `vtable` is a `'static` reference (no drop); forward directly to `object`.
         unsafe {
             self.object.sweep_drop_in_place();
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn sweep_finalize_and_drop_in_place(&mut self) {
+        // SAFETY: `vtable` is a `'static` reference (no drop) and `VTableObject::finalize` is a no-op.
+        unsafe {
+            self.object.sweep_finalize_and_drop_in_place();
         }
     }
 }
@@ -356,8 +371,6 @@ impl JsObject {
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
-                extensible: true,
-                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -377,8 +390,6 @@ impl JsObject {
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::new(shape, super::IndexedProperties::default()),
-                extensible: true,
-                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -396,15 +407,15 @@ impl JsObject {
         storage: super::ObjectStorage,
         data: T,
     ) -> JsObject<T> {
+        #[cfg(all(target_pointer_width = "64", not(feature = "jsvalue-enum")))]
+        const _: () = assert!(size_of::<VTableObject<OrdinaryObject>>() == 80);
         let internal_methods = data.internal_methods();
-        let mut properties = PropertyMap::new(shape, super::IndexedProperties::default());
-        properties.storage = storage;
+        let properties =
+            PropertyMap::from_parts(shape, super::IndexedProperties::default(), storage);
         let inner = Gc::new(VTableObject {
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties,
-                extensible: true,
-                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -433,8 +444,6 @@ impl JsObject {
                     root_shape,
                     prototype.into(),
                 ),
-                extensible: true,
-                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -1328,7 +1337,7 @@ impl<T: NativeObject> JsObject<T> {
     ///
     /// Panics if the object is currently mutably borrowed.
     pub(crate) fn extensible(&self) -> bool {
-        self.borrow().extensible
+        self.borrow().extensible()
     }
 
     /// Set the prototype of the object.
@@ -1460,8 +1469,6 @@ impl<T: NativeObject> JsObject<T> {
                     root_shape,
                     prototype.into(),
                 ),
-                extensible: true,
-                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -1493,8 +1500,6 @@ impl<T: NativeObject> JsObject<T> {
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
-                extensible: true,
-                is_prototype: std::cell::Cell::new(false),
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,

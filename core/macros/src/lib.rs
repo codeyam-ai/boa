@@ -364,6 +364,8 @@ fn derive_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
                     unsafe fn trace(&self, _tracer: &mut ::boa_gc::Tracer) {}
                     #[inline(always)]
                     unsafe fn trace_non_roots(&self) {}
+                    #[inline(always)]
+                    unsafe fn trace_non_roots_minor(&self) {}
                     #[inline]
                     fn run_finalizer(&self) {
                         ::boa_gc::Finalize::finalize(self)
@@ -433,6 +435,13 @@ fn derive_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
             .flat_map(|v| v.bindings().iter())
             .map(|bi| &bi.ast().ty)
             .collect();
+        let val_custom_body = s.each(|bi| {
+            quote! {
+                if ::boa_gc::Trace::value_has_custom_finalizer(#bi) {
+                    return true;
+                }
+            }
+        });
         quote! {
             #[inline]
             fn has_custom_finalizer() -> bool where Self: Sized {
@@ -446,7 +455,11 @@ fn derive_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
             }
             #[inline]
             fn value_has_custom_finalizer(&self) -> bool {
-                Self::has_custom_finalizer()
+                if <Self as ::boa_gc::Finalize>::value_needs_custom_finalize(self) {
+                    return true;
+                }
+                match *self { #val_custom_body }
+                false
             }
             #[inline]
             fn value_needs_finalize(&self) -> bool {
@@ -478,6 +491,17 @@ fn derive_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
                     // SAFETY: The implementor must ensure that `trace_non_roots` is correctly implemented.
                     unsafe {
                         ::boa_gc::Trace::trace_non_roots(it);
+                    }
+                }
+                match *self { #trace_other_body }
+            }
+            #[inline]
+            unsafe fn trace_non_roots_minor(&self) {
+                #[allow(dead_code)]
+                fn mark<T: ::boa_gc::Trace + ?Sized>(it: &T) {
+                    // SAFETY: The implementor must ensure that `trace_non_roots_minor` is correctly implemented.
+                    unsafe {
+                        ::boa_gc::Trace::trace_non_roots_minor(it);
                     }
                 }
                 match *self { #trace_other_body }

@@ -132,6 +132,9 @@ pub(crate) trait ErasedEphemeronBox {
 
     /// Whether clearing this ephemeron's value may invoke a custom `Finalize` implementation.
     fn has_custom_finalizer(&self) -> bool;
+
+    /// Whether this ephemeron currently holds a live key in the young generation.
+    fn is_key_young(&self) -> bool;
 }
 
 impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
@@ -190,5 +193,12 @@ impl<K: Trace + ?Sized, V: Trace> ErasedEphemeronBox for EphemeronBox<K, V> {
     #[inline]
     fn has_custom_finalizer(&self) -> bool {
         V::has_custom_finalizer()
+    }
+
+    fn is_key_young(&self) -> bool {
+        // SAFETY: Called only during GC sweep when no concurrent mutation is possible.
+        let data = unsafe { &*self.data.get() };
+        data.as_ref()
+            .is_some_and(|d| unsafe { d.key.as_ref() }.is_young())
     }
 }

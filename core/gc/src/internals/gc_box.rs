@@ -73,6 +73,18 @@ impl<T: Trace + ?Sized> GcBox<T> {
         self.header.promote();
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn survivor_age(&self) -> u32 {
+        self.header.survivor_age()
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn inc_survivor_age(&self) {
+        self.header.inc_survivor_age();
+    }
+
     /// Returns `true` if this box is bump-allocated in a nursery chunk.
     #[inline]
     pub(crate) fn is_arena(&self) -> bool {
@@ -102,6 +114,12 @@ impl<T: Trace + ?Sized> GcBox<T> {
         self.header.inc_non_root_count();
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn inc_non_root_count_minor(&self) {
+        self.header.inc_non_root_count_minor();
+    }
+
     pub(crate) fn reset_non_root_count(&self) {
         self.header.reset_non_root_count();
     }
@@ -124,6 +142,12 @@ impl<T: Trace + ?Sized> GcBox<T> {
         self.vtable.trace_non_roots_fn()
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn trace_non_roots_minor_fn(&self) -> TraceNonRootsFn {
+        self.vtable.trace_non_roots_minor_fn()
+    }
+
     pub(crate) fn run_finalizer_fn(&self) -> RunFinalizerFn {
         self.vtable.run_finalizer_fn()
     }
@@ -134,6 +158,12 @@ impl<T: Trace + ?Sized> GcBox<T> {
 
     pub(crate) fn drop_in_place_fn(&self) -> DropFn {
         self.vtable.drop_in_place_fn()
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn finalize_and_drop_in_place_fn(&self) -> DropFn {
+        self.vtable.finalize_and_drop_in_place_fn()
     }
 
     #[inline]

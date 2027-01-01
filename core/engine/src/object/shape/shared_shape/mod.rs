@@ -111,6 +111,7 @@ struct Inner {
 
 /// Represents a shared object shape.
 #[derive(Debug, Trace, Finalize, Clone)]
+#[repr(transparent)]
 pub struct SharedShape {
     inner: Gc<Inner>,
 }
@@ -492,9 +493,30 @@ impl SharedShape {
     }
 
     /// Return location in memory of the [`SharedShape`].
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn to_addr_usize(&self) -> usize {
-        let ptr: *const _ = self.inner.as_ref();
-        ptr as usize
+        Gc::box_addr(&self.inner)
+    }
+
+    /// Consumes this [`SharedShape`] into an erased raw `GcBox` pointer (bit 0 = 0).
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn into_raw_nonnull(self) -> std::ptr::NonNull<u8> {
+        let md = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `md` prevents running `Drop` on `self`, so ownership of `md.inner` transfers out once.
+        let inner = unsafe { std::ptr::read(&md.inner) };
+        Gc::into_raw(inner).cast()
+    }
+
+    /// Reconstructs a [`SharedShape`] from a pointer returned by [`Self::into_raw_nonnull`].
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn from_raw_nonnull(ptr: std::ptr::NonNull<u8>) -> Self {
+        Self {
+            // SAFETY: Caller guarantees `ptr` came from `SharedShape::into_raw_nonnull`.
+            inner: unsafe { Gc::from_raw(ptr.cast()) },
+        }
     }
 }
 

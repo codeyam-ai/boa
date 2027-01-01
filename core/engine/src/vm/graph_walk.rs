@@ -1158,7 +1158,7 @@ impl WalkRuntime<'_> {
         {
             let can_direct_mint = {
                 let b = unsafe { child_obj.as_ref_fast() };
-                b.extensible
+                b.extensible()
                     && (std::ptr::fn_addr_eq(
                         child_obj.vtable().__define_own_property__,
                         ORDINARY_INTERNAL_METHODS.__define_own_property__,
@@ -2639,7 +2639,7 @@ impl CloneRuntime {
                 if let Some(ref ctr_loc) = self.id_mint_counter {
                     let can_direct_mint = {
                         let b = unsafe { obj.as_ref_fast() };
-                        b.extensible
+                        b.extensible()
                             && (std::ptr::fn_addr_eq(
                                 obj.vtable().__define_own_property__,
                                 ORDINARY_INTERNAL_METHODS.__define_own_property__,

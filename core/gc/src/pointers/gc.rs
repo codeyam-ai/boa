@@ -194,7 +194,8 @@ pub struct Gc<T: Trace + ?Sized + 'static> {
 impl<T: Trace + ?Sized> Gc<T> {
     /// Constructs a new `Gc<T>` with the given value.
     #[must_use]
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub fn new(value: T) -> Self
     where
         T: Sized,
@@ -245,6 +246,14 @@ impl<T: Trace + ?Sized> Gc<T> {
         }
 
         gc
+    }
+
+    /// Returns the raw address of the underlying `GcBox` allocation.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    #[must_use]
+    pub fn box_addr(this: &Self) -> usize {
+        this.inner_ptr.as_ptr().cast::<u8>() as usize
     }
 
     /// Consumes the `Gc`, returning a wrapped raw pointer.
@@ -385,6 +394,11 @@ impl<T: Trace + ?Sized> Finalize for Gc<T> {
         false
     }
 
+    #[inline]
+    fn value_needs_custom_finalize(&self) -> bool {
+        false
+    }
+
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn finalize(&self) {
@@ -425,12 +439,22 @@ unsafe impl<T: Trace + ?Sized> Trace for Gc<T> {
         true
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     unsafe fn trace(&self, tracer: &mut Tracer) {
         tracer.enqueue(self.as_erased_pointer());
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     unsafe fn trace_non_roots(&self) {
         self.inner().inc_non_root_count();
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace_non_roots_minor(&self) {
+        self.inner().inc_non_root_count_minor();
     }
 
     fn run_finalizer(&self) {

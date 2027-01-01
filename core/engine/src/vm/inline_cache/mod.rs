@@ -1228,6 +1228,35 @@ impl InlineCache {
         None
     }
 
+    /// Combined own-slot + cached `(ctor_bits, proto_obj_addr, direct_lhs_shape)` lookup
+    /// for fused `GetNameGlobal + InstanceOf` in a single `fast_epoch`/`fast_shapes[0]` check.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn lookup_global_instanceof_fast(
+        &self,
+        global_shape_addr: usize,
+        ic_epoch: u64,
+        storage: &crate::object::ObjectStorage,
+    ) -> Option<(usize, usize, usize)> {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if self.fast_epoch.get() == ic_epoch && self.fast_shapes[0].get() == global_shape_addr {
+            let code = self.fast_own_slots[0].get();
+            if code != 0 {
+                let entry = self.fast[0].get();
+                if entry.proto_depth == 0 && !entry.fast_cb.is_null() {
+                    let slot_idx = ((code & 0x7FFF_FFFF) - 1) as usize;
+                    let ctor_val = unsafe { storage.get_unchecked(slot_idx) };
+                    if entry.proto_val == ctor_val.to_raw_bits() {
+                        return Some((slot_idx, entry.fast_cb as usize, self.fast_realm.get()));
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = (global_shape_addr, ic_epoch, storage);
+        None
+    }
+
     /// Cached `(ctor_bits, proto_obj_addr, direct_lhs_shape)` lookup for fused
     /// `GetNameGlobal + InstanceOf` stored in unused `proto_val` / `fast_cb` / `fast_realm`
     /// fields of a `proto_depth == 0` own-slot entry (zero extra struct size, cache line 0).
@@ -1297,6 +1326,28 @@ impl InlineCache {
         }
         #[cfg(feature = "jsvalue-enum")]
         let _ = (global_shape_addr, ic_epoch, lhs_shape_addr);
+    }
+
+    /// Merged single-lookup fast path for `Opcode::PushGlobalFunc`: validates `fast_epoch`,
+    /// `fast_shapes[0] == global_shape_addr`, `proto_depth == 0`, and non-accessor data slot,
+    /// returning `(slot_index, cached_func_bits, cached_cb_ptr)` in one check.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn lookup_global_func_entry(
+        &self,
+        global_shape_addr: usize,
+        ic_epoch: u64,
+    ) -> Option<(usize, RawJsValueBits, *const crate::vm::CodeBlock)> {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if self.fast_epoch.get() == ic_epoch && self.fast_shapes[0].get() == global_shape_addr {
+            let entry = self.fast[0].get();
+            if entry.proto_depth == 0 && !entry.slot_attrs.is_accessor_descriptor() {
+                return Some((entry.slot_index as usize, entry.proto_val, entry.fast_cb));
+            }
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = (global_shape_addr, ic_epoch);
+        None
     }
 
     /// Cached `(func_bits, cb_ptr)` lookup for `Opcode::PushGlobalFunc`, reusing unused

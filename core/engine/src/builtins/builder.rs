@@ -421,9 +421,14 @@ impl BuiltInConstructorWithPrototype<'_> {
                 .expect("The object should have a unique shape")
                 .override_internal(self.prototype_property_table, self.inherits);
 
+            let mut new_proto_storage: crate::object::ObjectStorage = self.prototype_storage.into();
+            new_proto_storage.extensible = prototype.extensible();
+            new_proto_storage
+                .is_prototype
+                .set(prototype.is_prototype());
             let prototype_old_storage = std::mem::replace(
                 &mut prototype.properties_mut().storage,
-                self.prototype_storage.into(),
+                new_proto_storage,
             );
 
             debug_assert_eq!(prototype_old_storage.len(), 0);
@@ -447,9 +452,12 @@ impl BuiltInConstructorWithPrototype<'_> {
             .expect("The object should have a unique shape")
             .override_internal(self.constructor_property_table, self.__proto__);
 
+        let mut new_obj_storage: crate::object::ObjectStorage = self.constructor_storage.into();
+        new_obj_storage.extensible = object.extensible();
+        new_obj_storage.is_prototype.set(object.is_prototype());
         let object_old_storage = std::mem::replace(
             &mut object.properties_mut().storage,
-            self.constructor_storage.into(),
+            new_obj_storage,
         );
 
         debug_assert_eq!(object_old_storage.len(), 0);
@@ -479,9 +487,12 @@ impl BuiltInConstructorWithPrototype<'_> {
             .expect("The object should have a unique shape")
             .override_internal(self.constructor_property_table, self.__proto__);
 
+        let mut new_obj_storage: crate::object::ObjectStorage = self.constructor_storage.into();
+        new_obj_storage.extensible = object.extensible();
+        new_obj_storage.is_prototype.set(object.is_prototype());
         let object_old_storage = std::mem::replace(
             &mut object.properties_mut().storage,
-            self.constructor_storage.into(),
+            new_obj_storage,
         );
 
         debug_assert_eq!(object_old_storage.len(), 0);

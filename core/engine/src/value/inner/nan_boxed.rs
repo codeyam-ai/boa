@@ -402,6 +402,11 @@ impl Finalize for NanBoxedValue {
         false
     }
 
+    #[inline]
+    fn value_needs_custom_finalize(&self) -> bool {
+        false
+    }
+
     #[inline(always)]
     fn finalize(&self) {}
 }
@@ -447,6 +452,14 @@ unsafe impl Trace for NanBoxedValue {
     unsafe fn trace_non_roots(&self) {
         if let Some(o) = self.as_object_borrowed() {
             unsafe { (*o).trace_non_roots() };
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace_non_roots_minor(&self) {
+        if let Some(o) = self.as_object_borrowed() {
+            unsafe { (*o).trace_non_roots_minor() };
         }
     }
 
@@ -503,9 +516,14 @@ impl Clone for NanBoxedValue {
         let ptr = self.ptr;
         let bits = self.value();
         if bits::is_pointer(bits) {
-            if (bits & bits::MASK_KIND) == bits::MASK_OBJECT {
+            let kind = bits & bits::MASK_KIND;
+            if kind == bits::MASK_OBJECT {
                 unsafe {
                     mem::forget((*self.as_object_unchecked()).clone());
+                }
+            } else if kind == bits::MASK_STRING {
+                unsafe {
+                    mem::forget((*self.as_string_unchecked()).clone());
                 }
             } else {
                 self.clone_non_object_pointer(bits);
@@ -574,6 +592,27 @@ impl NanBoxedValue {
         let bits = self.value();
         if bits::is_pointer(bits) && (bits & bits::MASK_KIND) != bits::MASK_OBJECT {
             self.drop_non_object_pointer(bits);
+        }
+    }
+
+    /// Combined GC finalizer + in-place drop for a single slot during fused sweep:
+    /// decrements GC ref-counts for object values or drops non-GC heap pointers in one load.
+    ///
+    /// # Safety
+    /// Caller must guarantee `!boa_gc::finalizer_safe()` and that `self` has not been
+    /// finalized yet and will not be used or dropped again afterwards.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn finalize_and_drop_during_gc_sweep(&mut self) {
+        let bits = self.value();
+        if bits::is_pointer(bits) {
+            if (bits & bits::MASK_KIND) == bits::MASK_OBJECT {
+                // SAFETY: `bits` is tagged `MASK_OBJECT` and `self` is a valid live `JsObject`.
+                let obj = unsafe { self.as_object_unchecked() };
+                (*obj).run_finalizer();
+            } else {
+                self.drop_non_object_pointer(bits);
+            }
         }
     }
 

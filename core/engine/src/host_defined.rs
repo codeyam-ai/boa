@@ -27,6 +27,16 @@ impl<T: ?Sized> Default for HostDefined<T> {
 // SAFETY: All traceable values are marked here, making this implementation
 // safe.
 unsafe impl<T: ?Sized + Trace> Trace for HostDefined<T> {
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        self.types.values().any(|v| v.value_has_custom_finalizer())
+    }
+
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        !self.types.is_empty()
+    }
+
     custom_trace!(this, mark, {
         for value in this.types.values() {
             mark(value);
@@ -40,6 +50,11 @@ impl<T: ?Sized + Finalize> Finalize for HostDefined<T> {
     where
         Self: Sized,
     {
+        false
+    }
+
+    #[inline]
+    fn value_needs_custom_finalize(&self) -> bool {
         false
     }
 }

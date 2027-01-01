@@ -353,7 +353,7 @@ impl Call {
                             return None;
                         }
                         let mut borrowed = this_obj.borrow_mut();
-                        if !borrowed.extensible
+                        if !borrowed.extensible()
                             || borrowed.shape().to_addr_usize() != default_array_shape
                         {
                             return None;
@@ -404,7 +404,7 @@ impl Call {
                             return None;
                         }
                         let mut borrowed = this_obj.borrow_mut();
-                        if !borrowed.extensible
+                        if !borrowed.extensible()
                             || borrowed.shape().to_addr_usize() != default_array_shape
                         {
                             return None;
@@ -1000,7 +1000,7 @@ impl CallMethod1 {
                         .flatten();
                     if let Some(fn_ptr) = fn_ptr {
                         if std::ptr::fn_addr_eq(fn_ptr, array_push)
-                            && borrowed.extensible
+                            && borrowed.extensible()
                             && borrowed.shape().to_addr_usize() == default_array_shape
                             && Array::array_proto_chain_has_no_indices(context)
                         {

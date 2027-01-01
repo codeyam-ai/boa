@@ -2118,7 +2118,7 @@ pub(crate) fn try_exec_int_loop(
                 if needs_mut && unique_arrs[existing_idx].is_holey {
                     return None;
                 }
-                if needs_mut && (!obj_ref.extensible || obj_ref.is_prototype.get()) {
+                if needs_mut && (!obj_ref.extensible() || obj_ref.is_prototype()) {
                     return None;
                 }
                 if needs_mut {
@@ -2131,7 +2131,7 @@ pub(crate) fn try_exec_int_loop(
             if obj_ref.shape().to_addr_usize() != default_array_shape {
                 return None;
             }
-            if needs_mut && (!obj_ref.extensible || obj_ref.is_prototype.get()) {
+            if needs_mut && (!obj_ref.extensible() || obj_ref.is_prototype()) {
                 return None;
             }
             let js_len = obj_ref

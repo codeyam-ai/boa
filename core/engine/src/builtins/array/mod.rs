@@ -1050,7 +1050,7 @@ impl Array {
         if let Some(o) = this.as_object()
             && o.is_array()
             && let Some(len) = Self::dense_array_len(&o, context)
-            && o.borrow().extensible
+            && o.borrow().extensible()
             && Self::array_proto_chain_has_no_indices(context)
             && let Some(new_len) = u64::from(len).checked_add(args.len() as u64)
             && let Ok(new_len_u32) = u32::try_from(new_len)
@@ -3746,7 +3746,7 @@ impl Array {
             // running user comparator code (which may have mutated/frozen/shrunk `obj`).
             if Self::dense_array_len(obj, context) == Some(dense_len) {
                 let mut borrowed = obj.borrow_mut();
-                if borrowed.extensible {
+                if borrowed.extensible() {
                     let props = borrowed.properties_mut();
                     match &mut props.indexed_properties {
                         IndexedProperties::DenseI32(vec)

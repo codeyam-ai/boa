@@ -297,6 +297,9 @@ struct CachedInstanceShape {
     proto_slot_index: u32,
     #[unsafe_ignore_trace]
     proto_obj_addr: usize,
+    #[cfg(not(feature = "jsvalue-enum"))]
+    #[unsafe_ignore_trace]
+    proto_bits: crate::value::RawJsValueBits,
     /// `true` when `ctor` has no own `@@hasInstance` property and its `[[Prototype]]` is
     /// its realm's `%Function.prototype%` (whose `@@hasInstance` is non-writable & non-configurable).
     #[unsafe_ignore_trace]
@@ -566,8 +569,9 @@ impl OrdinaryFunction {
         if self.has_lazy_prototype.get() {
             return None;
         }
-        let guard = self.cached_instance_shape.borrow();
-        let entry = guard.as_ref()?;
+        // SAFETY: `cached_instance_shape` is only mutated inside cold `refresh_*` methods,
+        // never concurrently with this read-only lookup.
+        let entry = unsafe { self.cached_instance_shape.as_ref_unchecked() }.as_ref()?;
         if entry.epoch != ic_epoch {
             return None;
         }
@@ -578,9 +582,16 @@ impl OrdinaryFunction {
             .properties()
             .storage
             .get(entry.proto_slot_index as usize)?;
-        let proto_obj = proto_val.as_object_borrowed()?;
-        if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if proto_val.to_raw_bits() != entry.proto_bits {
             return None;
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            let proto_obj = proto_val.as_object_borrowed()?;
+            if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+                return None;
+            }
         }
         entry.instance_shape.as_ref()?.upgrade()
     }
@@ -597,8 +608,9 @@ impl OrdinaryFunction {
         if self.has_lazy_prototype.get() || self.code.leaf_ctor.count == 0 {
             return None;
         }
-        let guard = self.cached_instance_shape.borrow();
-        let entry = guard.as_ref()?;
+        // SAFETY: `cached_instance_shape` is only mutated inside cold `refresh_*` methods,
+        // never concurrently with this read-only lookup.
+        let entry = unsafe { self.cached_instance_shape.as_ref_unchecked() }.as_ref()?;
         if entry.epoch != ic_epoch {
             return None;
         }
@@ -610,9 +622,16 @@ impl OrdinaryFunction {
             .properties()
             .storage
             .get(entry.proto_slot_index as usize)?;
-        let proto_obj = proto_val.as_object_borrowed()?;
-        if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if proto_val.to_raw_bits() != entry.proto_bits {
             return None;
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            let proto_obj = proto_val.as_object_borrowed()?;
+            if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+                return None;
+            }
         }
         Some(leaf_shape.clone())
     }
@@ -628,8 +647,9 @@ impl OrdinaryFunction {
         if self.has_lazy_prototype.get() {
             return None;
         }
-        let guard = self.cached_instance_shape.borrow();
-        let entry = guard.as_ref()?;
+        // SAFETY: `cached_instance_shape` is only mutated inside cold `refresh_*` methods,
+        // never concurrently with this read-only lookup.
+        let entry = unsafe { self.cached_instance_shape.as_ref_unchecked() }.as_ref()?;
         if !entry.has_default_has_instance || entry.epoch != ic_epoch {
             return None;
         }
@@ -640,9 +660,16 @@ impl OrdinaryFunction {
             .properties()
             .storage
             .get(entry.proto_slot_index as usize)?;
-        let proto_obj = proto_val.as_object_borrowed()?;
-        if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        if proto_val.to_raw_bits() != entry.proto_bits {
             return None;
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        {
+            let proto_obj = proto_val.as_object_borrowed()?;
+            if std::ptr::from_ref(&**proto_obj.inner()) as usize != entry.proto_obj_addr {
+                return None;
+            }
         }
         Some(entry.proto_obj_addr)
     }
@@ -670,7 +697,7 @@ impl OrdinaryFunction {
         if self.has_lazy_prototype.get() || !Self::has_ordinary_ctor_get(ctor_obj) {
             return None;
         }
-        let (ctor_shape_addr, proto_slot_index, proto_obj_addr, has_default_has_instance) = {
+        let (ctor_shape_addr, proto_slot_index, proto_obj_addr, proto_bits, has_default_has_instance) = {
             let borrowed = ctor_obj.borrow();
             let shape = borrowed.shape();
             if shape.is_unique() {
@@ -680,9 +707,13 @@ impl OrdinaryFunction {
             if proto_slot.attributes.is_accessor_descriptor() {
                 return None;
             }
-            let proto_obj =
-                borrowed.properties().storage[proto_slot.index as usize].as_object_borrowed()?;
+            let proto_val = &borrowed.properties().storage[proto_slot.index as usize];
+            let proto_obj = proto_val.as_object_borrowed()?;
             let proto_obj_addr = std::ptr::from_ref(&**proto_obj.inner()) as usize;
+            #[cfg(not(feature = "jsvalue-enum"))]
+            let proto_bits = proto_val.to_raw_bits();
+            #[cfg(feature = "jsvalue-enum")]
+            let proto_bits = ();
             let fn_proto = self
                 .realm
                 .intrinsics()
@@ -720,9 +751,12 @@ impl OrdinaryFunction {
                 shape.to_addr_usize(),
                 proto_slot.index,
                 proto_obj_addr,
+                proto_bits,
                 default_has_instance,
             )
         };
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = proto_bits;
         let mut slot = self.cached_instance_shape.borrow_mut();
         let (prev_shape, prev_leaf) = match slot.as_ref() {
             Some(prev) if prev.proto_obj_addr == proto_obj_addr => {
@@ -735,6 +769,8 @@ impl OrdinaryFunction {
             ctor_shape_addr,
             proto_slot_index,
             proto_obj_addr,
+            #[cfg(not(feature = "jsvalue-enum"))]
+            proto_bits,
             has_default_has_instance,
             instance_shape: prev_shape,
             leaf_ctor_shape: prev_leaf,
@@ -755,7 +791,7 @@ impl OrdinaryFunction {
         if self.has_lazy_prototype.get() || !Self::has_ordinary_ctor_get(ctor_obj) {
             return None;
         }
-        let (ctor_shape_addr, proto_slot_index, proto_obj, has_default_has_instance) = {
+        let (ctor_shape_addr, proto_slot_index, proto_obj, proto_bits, has_default_has_instance) = {
             let borrowed = ctor_obj.borrow();
             let shape = borrowed.shape();
             if shape.is_unique() {
@@ -765,9 +801,12 @@ impl OrdinaryFunction {
             if proto_slot.attributes.is_accessor_descriptor() {
                 return None;
             }
-            let proto_obj = borrowed.properties().storage[proto_slot.index as usize]
-                .as_object_borrowed()?
-                .clone();
+            let proto_val = &borrowed.properties().storage[proto_slot.index as usize];
+            #[cfg(not(feature = "jsvalue-enum"))]
+            let proto_bits = proto_val.to_raw_bits();
+            #[cfg(feature = "jsvalue-enum")]
+            let proto_bits = ();
+            let proto_obj = proto_val.as_object_borrowed()?.clone();
             let fn_proto = self
                 .realm
                 .intrinsics()
@@ -805,21 +844,47 @@ impl OrdinaryFunction {
                 shape.to_addr_usize(),
                 proto_slot.index,
                 proto_obj,
+                proto_bits,
                 default_has_instance,
             )
         };
+        #[cfg(feature = "jsvalue-enum")]
+        let _ = proto_bits;
         let proto_obj_addr = std::ptr::from_ref(&**proto_obj.inner()) as usize;
+        let mut slot = self.cached_instance_shape.borrow_mut();
+        if let Some(prev) = slot.as_mut()
+            && prev.proto_obj_addr == proto_obj_addr
+            && let Some(initial_shape) = prev.instance_shape.as_ref().and_then(WeakShape::upgrade)
+        {
+            let leaf_ctor_shape = self.build_leaf_ctor_shape(&initial_shape, &proto_obj);
+            prev.epoch = boa_gc::collection_epoch();
+            prev.ctor_shape_addr = ctor_shape_addr;
+            prev.proto_slot_index = proto_slot_index;
+            #[cfg(not(feature = "jsvalue-enum"))]
+            {
+                prev.proto_bits = proto_bits;
+            }
+            prev.has_default_has_instance = has_default_has_instance;
+            prev.leaf_ctor_shape = leaf_ctor_shape.clone();
+            return Some((
+                initial_shape,
+                leaf_ctor_shape,
+                has_default_has_instance.then_some(proto_obj_addr),
+            ));
+        }
         let initial_shape: Shape = root_shape
             .shape()
             .change_prototype_transition(Some(proto_obj.clone()))
             .into();
         let leaf_ctor_shape = self.build_leaf_ctor_shape(&initial_shape, &proto_obj);
         let weak_shape = WeakShape::from(&initial_shape);
-        *self.cached_instance_shape.borrow_mut() = Some(CachedInstanceShape {
+        *slot = Some(CachedInstanceShape {
             epoch: boa_gc::collection_epoch(),
             ctor_shape_addr,
             proto_slot_index,
             proto_obj_addr,
+            #[cfg(not(feature = "jsvalue-enum"))]
+            proto_bits,
             has_default_has_instance,
             instance_shape: Some(weak_shape),
             leaf_ctor_shape: leaf_ctor_shape.clone(),

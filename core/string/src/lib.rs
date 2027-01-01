@@ -768,9 +768,22 @@ impl JsString {
 }
 
 impl Clone for JsString {
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn clone(&self) -> Self {
-        (self.vtable().clone)(self.ptr)
+        let vt = self.vtable();
+        match vt.kind {
+            JsStringKind::Latin1Sequence | JsStringKind::Utf16Sequence => {
+                // SAFETY: Both `SequenceString<Latin1>` and `SequenceString<Utf16>` are
+                // `#[repr(C)]` with `vtable: JsStringVTable` followed immediately by
+                // `refcount: Cell<usize>`.
+                let seq = unsafe { self.ptr.cast::<SequenceString<Latin1>>().as_ref() };
+                seq.inc_refcount();
+                Self { ptr: self.ptr }
+            }
+            JsStringKind::Static => Self { ptr: self.ptr },
+            _ => (vt.clone)(self.ptr),
+        }
     }
 }
 
@@ -782,9 +795,24 @@ impl Default for JsString {
 }
 
 impl Drop for JsString {
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn drop(&mut self) {
-        (self.vtable().drop)(self.ptr);
+        let vt = self.vtable();
+        match vt.kind {
+            JsStringKind::Latin1Sequence | JsStringKind::Utf16Sequence => {
+                // SAFETY: Both `SequenceString<Latin1>` and `SequenceString<Utf16>` are
+                // `#[repr(C)]` with `vtable: JsStringVTable` followed immediately by
+                // `refcount: Cell<usize>`.
+                let seq = unsafe { self.ptr.cast::<SequenceString<Latin1>>().as_ref() };
+                if seq.dec_refcount_non_zero() {
+                    return;
+                }
+                (vt.drop)(self.ptr);
+            }
+            JsStringKind::Static => {}
+            _ => (vt.drop)(self.ptr),
+        }
     }
 }
 

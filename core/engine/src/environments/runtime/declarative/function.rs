@@ -4,11 +4,16 @@ use std::cell::RefCell;
 
 use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::OrdinaryFunction};
 
-/// Inline-first storage for function environment bindings so small closures
-/// (`<= 4` bindings) avoid a separate heap `Vec` allocation per call.
+/// Inline-first storage for function environment bindings so small and medium
+/// closures (`<= 8` bindings) avoid a separate heap `Vec` allocation per call
+/// while keeping `DeclarativeEnvironment` compact (`<= 160` B) in the fast nursery.
 #[derive(Debug, Finalize)]
 enum BindingsStorage {
-    Inline([Option<JsValue>; 4], u8),
+    Inline {
+        values: [JsValue; 8],
+        init_mask: u8,
+        len: u8,
+    },
     Heap(Vec<Option<JsValue>>),
 }
 
@@ -38,9 +43,15 @@ unsafe impl Trace for BindingsStorage {
 
     custom_trace!(this, mark, {
         match this {
-            Self::Inline(arr, len) => {
-                for slot in &arr[..usize::from(*len)] {
-                    mark(slot);
+            Self::Inline {
+                values, init_mask, ..
+            } => {
+                let mut m = *init_mask;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    // SAFETY: `i < 8` because `m` is a `u8`.
+                    mark(unsafe { values.get_unchecked(i) });
                 }
             }
             Self::Heap(vec) => mark(vec),
@@ -51,50 +62,151 @@ unsafe impl Trace for BindingsStorage {
 impl BindingsStorage {
     #[inline]
     fn new(count: u32) -> Self {
-        if count <= 4 {
-            Self::Inline([None, None, None, None], count as u8)
+        if count <= 8 {
+            Self::Inline {
+                values: [const { JsValue::undefined() }; 8],
+                init_mask: 0,
+                len: count as u8,
+            }
         } else {
             Self::Heap(vec![None; count as usize])
         }
     }
 
-    #[inline]
-    fn as_slice(&self) -> &[Option<JsValue>] {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn get(&self, index: usize) -> Option<JsValue> {
         match self {
-            Self::Inline(arr, len) => &arr[..usize::from(*len)],
-            Self::Heap(vec) => vec.as_slice(),
+            Self::Inline {
+                values,
+                init_mask,
+                len,
+            } => {
+                assert!(index < usize::from(*len), "binding index out of range");
+                if (*init_mask & (1u8 << index)) != 0 {
+                    // SAFETY: `index < *len <= 8`.
+                    Some(unsafe { values.get_unchecked(index) }.clone())
+                } else {
+                    None
+                }
+            }
+            Self::Heap(vec) => vec[index].clone(),
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn set(&mut self, index: usize, value: JsValue) -> Option<JsValue> {
+        match self {
+            Self::Inline {
+                values,
+                init_mask,
+                len,
+            } => {
+                assert!(index < usize::from(*len), "binding index out of range");
+                let bit = 1u8 << index;
+                // SAFETY: `index < *len <= 8`.
+                let slot = unsafe { values.get_unchecked_mut(index) };
+                let prev = std::mem::replace(slot, value);
+                if (*init_mask & bit) != 0 {
+                    Some(prev)
+                } else {
+                    *init_mask |= bit;
+                    std::mem::forget(prev);
+                    None
+                }
+            }
+            Self::Heap(vec) => std::mem::replace(&mut vec[index], Some(value)),
         }
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [Option<JsValue>] {
+    fn try_update_in_place<F>(&mut self, index: usize, f: F) -> bool
+    where
+        F: FnOnce(&JsValue) -> Option<JsValue>,
+    {
         match self {
-            Self::Inline(arr, len) => &mut arr[..usize::from(*len)],
-            Self::Heap(vec) => vec.as_mut_slice(),
+            Self::Inline {
+                values,
+                init_mask,
+                len,
+            } => {
+                if index < usize::from(*len) && (*init_mask & (1u8 << index)) != 0 {
+                    // SAFETY: `index < *len <= 8`.
+                    let slot = unsafe { values.get_unchecked_mut(index) };
+                    if let Some(new_val) = f(slot) {
+                        *slot = new_val;
+                        return true;
+                    }
+                }
+                false
+            }
+            Self::Heap(vec) => {
+                if let Some(slot) = vec.get_mut(index).and_then(Option::as_mut)
+                    && let Some(new_val) = f(slot)
+                {
+                    *slot = new_val;
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self, index: usize) {
+        match self {
+            Self::Inline {
+                values,
+                init_mask,
+                len,
+            } => {
+                assert!(index < usize::from(*len), "binding index out of range");
+                let bit = 1u8 << index;
+                if (*init_mask & bit) != 0 {
+                    *init_mask &= !bit;
+                    // SAFETY: `index < *len <= 8`.
+                    let prev = std::mem::replace(
+                        unsafe { values.get_unchecked_mut(index) },
+                        JsValue::undefined(),
+                    );
+                    drop(prev);
+                }
+            }
+            Self::Heap(vec) => vec[index] = None,
         }
     }
 
     #[inline]
     fn len(&self) -> usize {
         match self {
-            Self::Inline(_, len) => usize::from(*len),
+            Self::Inline { len, .. } => usize::from(*len),
             Self::Heap(vec) => vec.len(),
         }
     }
 
     fn resize_none(&mut self, new_len: usize) {
         match self {
-            Self::Inline(arr, len) => {
+            Self::Inline {
+                values,
+                init_mask,
+                len,
+            } => {
                 let cur = usize::from(*len);
                 if new_len <= cur {
                     return;
                 }
-                if new_len <= 4 {
+                if new_len <= 8 {
                     *len = new_len as u8;
                 } else {
                     let mut v = Vec::with_capacity(new_len);
-                    for slot in &mut arr[..cur] {
-                        v.push(slot.take());
+                    let mask = *init_mask;
+                    for (i, slot) in values[..cur].iter_mut().enumerate() {
+                        if (mask & (1u8 << i)) != 0 {
+                            v.push(Some(std::mem::take(slot)));
+                        } else {
+                            v.push(None);
+                        }
                     }
                     v.resize(new_len, None);
                     *self = Self::Heap(v);
@@ -127,7 +239,7 @@ unsafe impl Trace for FunctionEnvironment {
     where
         Self: Sized,
     {
-        FunctionSlots::has_custom_finalizer()
+        false
     }
     #[inline]
     fn needs_finalize() -> bool
@@ -138,7 +250,7 @@ unsafe impl Trace for FunctionEnvironment {
     }
     #[inline]
     fn value_has_custom_finalizer(&self) -> bool {
-        Self::has_custom_finalizer()
+        false
     }
     #[inline]
     fn value_needs_finalize(&self) -> bool {
@@ -178,8 +290,12 @@ impl FunctionEnvironment {
     ///
     /// Panics if the binding value is out of range or not initialized.
     #[track_caller]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
-        self.bindings.borrow().as_slice()[index as usize].clone()
+        // SAFETY: `FunctionEnvironment::bindings` is only borrowed inside leaf methods that
+        // never re-enter JS; cloning `JsValue` cannot re-borrow `self.bindings`.
+        unsafe { self.bindings.as_ref_unchecked().get(index as usize) }
     }
 
     /// Sets the binding value from the environment by index.
@@ -188,8 +304,12 @@ impl FunctionEnvironment {
     ///
     /// Panics if the binding value is out of range.
     #[track_caller]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
-        self.bindings.borrow_mut().as_mut_slice()[index as usize] = Some(value);
+        // SAFETY: Replace the slot and end the mutable reference before dropping `old`.
+        let old = unsafe { self.bindings.as_mut_unchecked().set(index as usize, value) };
+        drop(old);
     }
 
     /// Updates an initialized binding in-place with a single mutable borrow.
@@ -199,16 +319,7 @@ impl FunctionEnvironment {
         F: FnOnce(&JsValue) -> Option<JsValue>,
     {
         let mut bindings = self.bindings.borrow_mut();
-        if let Some(slot) = bindings
-            .as_mut_slice()
-            .get_mut(index as usize)
-            .and_then(Option::as_mut)
-            && let Some(new_val) = f(slot)
-        {
-            *slot = new_val;
-            return true;
-        }
-        false
+        bindings.try_update_in_place(index as usize, f)
     }
 
     pub(crate) fn extend_from_compile(&self) {
@@ -265,7 +376,7 @@ impl FunctionEnvironment {
             return false;
         }
 
-        self.bindings.borrow_mut().as_mut_slice()[index] = None;
+        self.bindings.borrow_mut().clear(index);
         if pair.1.len() <= index {
             pair.1.resize(index + 1, false);
         }

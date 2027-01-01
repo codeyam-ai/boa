@@ -1853,14 +1853,29 @@ impl<'ctx> ByteCompiler<'ctx> {
 
                     match access.field() {
                         PropertyAccessField::Const(ident) => {
-                            compiler.compile_expr_operand(access.target(), |compiler, obj_op| {
+                            if !dst.is_persistent()
+                                && matches!(
+                                    access.target().flatten(),
+                                    Expression::PropertyAccess(PropertyAccess::Simple(_))
+                                )
+                            {
+                                compiler.compile_expr(access.target(), dst);
                                 compiler.emit_get_property_by_name_op(
                                     dst.variable(),
                                     None,
-                                    obj_op,
+                                    dst.variable(),
                                     ident.sym(),
                                 );
-                            });
+                            } else {
+                                compiler.compile_expr_operand(access.target(), |compiler, obj_op| {
+                                    compiler.emit_get_property_by_name_op(
+                                        dst.variable(),
+                                        None,
+                                        obj_op,
+                                        ident.sym(),
+                                    );
+                                });
+                            }
                         }
                         PropertyAccessField::Expr(expr) => {
                             if !compiler.in_with
@@ -4614,6 +4629,110 @@ impl<'ctx> ByteCompiler<'ctx> {
                     }
                 {
                     LeafFastPath::ReturnTrueIfArgsStrictEq
+                } else if (1..=2).contains(&param_count)
+                    && rem.len() >= 37
+                    && rem[0] == Opcode::StoreNull as u8
+                    && rem[5] == Opcode::StrictEq as u8
+                    && rem[18] == Opcode::JumpIfFalse as u8
+                    && rem[27] == Opcode::StoreNull as u8
+                    && let Some((arg_idx, non_null_pc)) = {
+                        let r_null = read_u32_at(entry_pc + 1);
+                        let r_eq = read_u32_at(entry_pc + 6);
+                        let lhs = read_u32_at(entry_pc + 10);
+                        let rhs = read_u32_at(entry_pc + 14);
+                        let jf_target = read_u32_at(entry_pc + 19) as usize;
+                        let jf_val = read_u32_at(entry_pc + 23);
+                        let r_ret = read_u32_at(entry_pc + 28);
+                        let arg_match = if (lhs == u32::from(param_regs[0]) && rhs == r_null)
+                            || (rhs == u32::from(param_regs[0]) && lhs == r_null)
+                        {
+                            Some(0u8)
+                        } else if param_count >= 2
+                            && ((lhs == u32::from(param_regs[1]) && rhs == r_null)
+                                || (rhs == u32::from(param_regs[1]) && lhs == r_null))
+                        {
+                            Some(1u8)
+                        } else {
+                            None
+                        };
+                        let returns_null = if rem[32] == Opcode::ReturnValue as u8
+                            && read_u32_at(entry_pc + 33) == r_ret
+                        {
+                            true
+                        } else if rem[32] == Opcode::Jump as u8 {
+                            let j_dst = read_u32_at(entry_pc + 33) as usize;
+                            j_dst + 5 <= bytes.len()
+                                && bytes[j_dst] == Opcode::ReturnValue as u8
+                                && read_u32_at(j_dst + 1) == r_ret
+                        } else {
+                            false
+                        };
+                        if let Some(ai) = arg_match
+                            && jf_val == r_eq
+                            && jf_target >= entry_pc + 37
+                            && jf_target < bytes.len()
+                            && returns_null
+                        {
+                            u16::try_from(jf_target).ok().map(|npc| (ai, npc))
+                        } else {
+                            None
+                        }
+                    }
+                {
+                    LeafFastPath::ReturnNullIfArgNull {
+                        arg_idx,
+                        non_null_pc,
+                    }
+                } else if param_count == 1
+                    && rem.len() >= 63
+                    && rem[0] == Opcode::GetNameAndLocator as u8
+                    && rem[9] == Opcode::Inc as u8
+                    && rem[18] == Opcode::SetNameByLocator as u8
+                    && rem[23] == Opcode::GetNameGlobal as u8
+                    && rem[36] == Opcode::InstanceOf as u8
+                    && rem[49] == Opcode::JumpIfTrue as u8
+                    && rem[58] == Opcode::ReturnValue as u8
+                    && let Some((bind_idx, ctor_ic, body_pc)) = {
+                        let r_g = read_u32_at(entry_pc + 1);
+                        let g_bind = read_u32_at(entry_pc + 5) as usize;
+                        let r_inc = read_u32_at(entry_pc + 10);
+                        let inc_src = read_u32_at(entry_pc + 14);
+                        let set_src = read_u32_at(entry_pc + 19);
+                        let r_c = read_u32_at(entry_pc + 24);
+                        let c_ic = read_u32_at(entry_pc + 32);
+                        let io_dst = read_u32_at(entry_pc + 37);
+                        let io_lhs = read_u32_at(entry_pc + 41);
+                        let io_rhs = read_u32_at(entry_pc + 45);
+                        let jt_target = read_u32_at(entry_pc + 50) as usize;
+                        let jt_val = read_u32_at(entry_pc + 54);
+                        let ret_src = read_u32_at(entry_pc + 59);
+                        let p0 = u32::from(param_regs[0]);
+                        if inc_src == r_g
+                            && set_src == r_inc
+                            && io_dst == r_c
+                            && io_lhs == p0
+                            && io_rhs == r_c
+                            && jt_val == r_c
+                            && ret_src == p0
+                            && jt_target >= entry_pc + 63
+                            && jt_target < bytes.len()
+                            && bindings.get(g_bind).is_some_and(BindingLocator::is_global)
+                        {
+                            u16::try_from(g_bind)
+                                .ok()
+                                .zip(u16::try_from(c_ic).ok())
+                                .zip(u16::try_from(jt_target).ok())
+                                .map(|((b, c), t)| (b, c, t))
+                        } else {
+                            None
+                        }
+                    }
+                {
+                    LeafFastPath::IncGlobalAndReturnArgIfNotInstanceOf {
+                        bind_idx,
+                        ctor_ic,
+                        body_pc,
+                    }
                 } else if param_count == 2
                     && rem.len() >= 94
                     && rem[0] == Opcode::IncrementLoopIteration as u8
@@ -4723,7 +4842,14 @@ impl<'ctx> ByteCompiler<'ctx> {
                     && rem[0] == Opcode::GetNameGlobal as u8
                     && rem[13] == Opcode::InstanceOf as u8
                     && (rem[26] == Opcode::JumpIfTrue as u8 || rem[26] == Opcode::JumpIfFalse as u8)
-                    && let Some((first_arg, ctor_ic, prop_ic0, prop_ic1)) =
+                    && let Some((
+                        first_arg,
+                        ctor_ic,
+                        prop_ic0,
+                        prop_ic1,
+                        not_first_pc,
+                        match_pc,
+                    )) =
                         {
                             let p0 = u32::from(param_regs[0]);
                             let p1 = u32::from(param_regs[1]);
@@ -4779,15 +4905,31 @@ impl<'ctx> ByteCompiler<'ctx> {
                                         let pic1 = read_u32_at(e2 + 10);
                                         let o2 = read_u32_at(e2 + 14);
                                         let pic2 = read_u32_at(e2 + 18);
+                                        let not_first_pc = u16::try_from(entry_pc + 35).unwrap_or(0);
+                                        let match_pc = u16::try_from(e2 + 39).unwrap_or(0);
                                         if o1 == p0 && o2 == p1 {
                                             u16::try_from(pic1).ok().zip(u16::try_from(pic2).ok())
                                                 .map(|(p_ic0, p_ic1)| {
-                                                    (first_arg, ctor_ic_u16, p_ic0, p_ic1)
+                                                    (
+                                                        first_arg,
+                                                        ctor_ic_u16,
+                                                        p_ic0,
+                                                        p_ic1,
+                                                        not_first_pc,
+                                                        match_pc,
+                                                    )
                                                 })
                                         } else if o1 == p1 && o2 == p0 {
                                             u16::try_from(pic2).ok().zip(u16::try_from(pic1).ok())
                                                 .map(|(p_ic0, p_ic1)| {
-                                                    (first_arg, ctor_ic_u16, p_ic0, p_ic1)
+                                                    (
+                                                        first_arg,
+                                                        ctor_ic_u16,
+                                                        p_ic0,
+                                                        p_ic1,
+                                                        not_first_pc,
+                                                        match_pc,
+                                                    )
                                                 })
                                         } else {
                                             None
@@ -4854,14 +4996,28 @@ impl<'ctx> ByteCompiler<'ctx> {
                                                         .ok()
                                                         .zip(u16::try_from(pic2).ok())
                                                         .map(|(p_ic0, p_ic1)| {
-                                                            (first_arg, ctor_ic_u16, p_ic0, p_ic1)
+                                                            (
+                                                                first_arg,
+                                                                ctor_ic_u16,
+                                                                p_ic0,
+                                                                p_ic1,
+                                                                0u16,
+                                                                0u16,
+                                                            )
                                                         })
                                                 } else if o1 == p1 && o2 == p0 {
                                                     u16::try_from(pic2)
                                                         .ok()
                                                         .zip(u16::try_from(pic1).ok())
                                                         .map(|(p_ic0, p_ic1)| {
-                                                            (first_arg, ctor_ic_u16, p_ic0, p_ic1)
+                                                            (
+                                                                first_arg,
+                                                                ctor_ic_u16,
+                                                                p_ic0,
+                                                                p_ic1,
+                                                                0u16,
+                                                                0u16,
+                                                            )
                                                         })
                                                 } else {
                                                     None
@@ -4886,6 +5042,8 @@ impl<'ctx> ByteCompiler<'ctx> {
                         ctor_ic,
                         prop_ic0,
                         prop_ic1,
+                        not_first_pc,
+                        match_pc,
                     }
                 } else {
                     LeafFastPath::None
@@ -5392,6 +5550,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                         }
                     }
                     ctor.take_mask = take_mask;
+                    ctor.has_new_array = has_new_array;
                     ctor
                 } else {
                     LeafCtorFastPath::default()
@@ -5411,7 +5570,10 @@ impl<'ctx> ByteCompiler<'ctx> {
             )
         };
 
-        if self.has_loop || !self.handlers.is_empty() {
+        if self.has_loop
+            || !self.handlers.is_empty()
+            || (register_count <= 64 && bytecode.bytes.len() >= 16 && bytecode.bytes.len() <= 8192)
+        {
             liveness::rewrite_last_use_moves(
                 &mut bytecode,
                 register_count,

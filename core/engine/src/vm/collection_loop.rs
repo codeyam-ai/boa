@@ -214,7 +214,7 @@ pub(crate) fn exec_branch_this_prop_affine(
         let dst_obj = dst_v.as_object_borrowed()?;
         let old = {
             let do_obj = unsafe { dst_obj.as_mut_fast() };
-            if do_obj.is_prototype.get() {
+            if do_obj.is_prototype() {
                 return None;
             }
             let s = dst_p_ic.lookup_own_writable_slot(do_obj.shape().to_addr_usize(), ic_epoch)?;
@@ -339,7 +339,7 @@ fn exec_copy_step_unchecked(cc: &CopyLoopCache, elem_obj: &JsObject) -> bool {
         }
     };
     let do_obj = unsafe { d_obj.as_mut_fast() };
-    if do_obj.shape().to_addr_usize() != cc.dst_val_shape || do_obj.is_prototype.get() {
+    if do_obj.shape().to_addr_usize() != cc.dst_val_shape || do_obj.is_prototype() {
         return false;
     }
     let old = unsafe {
@@ -541,7 +541,7 @@ fn populate_and_exec_copy_cache(
     };
     let do_obj = unsafe { d_obj.as_mut_fast() };
     let dst_val_shape = do_obj.shape().to_addr_usize();
-    if do_obj.is_prototype.get() {
+    if do_obj.is_prototype() {
         return None;
     }
     let dst_val_slot = dp_ic.lookup_own_writable_slot(dst_val_shape, start_epoch)?;
@@ -708,7 +708,7 @@ fn exec_affine_step_unchecked(ac: &AffineLoopCache, elem_obj: &JsObject) -> bool
         return false;
     };
     let do_obj = unsafe { dst_obj.as_mut_fast() };
-    if do_obj.shape().to_addr_usize() != ac.var_shape || do_obj.is_prototype.get() {
+    if do_obj.shape().to_addr_usize() != ac.var_shape || do_obj.is_prototype() {
         return false;
     }
     let old = unsafe {
@@ -788,7 +788,7 @@ fn populate_and_exec_affine_cache(
         let v_obj =
             unsafe { eo.properties().storage.get_unchecked(t_dst_slot) }.as_object_borrowed()?;
         let vo = unsafe { v_obj.as_ref_fast() };
-        if vo.is_prototype.get() {
+        if vo.is_prototype() {
             return None;
         }
         vo.shape().to_addr_usize()
@@ -1606,7 +1606,7 @@ pub(crate) fn exec_filter_obj_collection_push(
             return None;
         }
         let arr_b = unsafe { dst_arr_obj.as_mut_fast() };
-        if !arr_b.extensible || arr_b.shape().to_addr_usize() != default_array_shape {
+        if !arr_b.extensible() || arr_b.shape().to_addr_usize() != default_array_shape {
             return None;
         }
         let cur_len = unsafe { arr_b.properties.storage.get_unchecked(0).as_i32()? };

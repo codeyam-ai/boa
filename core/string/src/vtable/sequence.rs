@@ -122,6 +122,30 @@ impl<T: InternalStringType> SequenceString<T> {
     pub(crate) const fn data(&self) -> *const u8 {
         self.data.as_ptr()
     }
+
+    /// Increments the reference count in-place for inline [`JsString::clone`].
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn inc_refcount(&self) {
+        let Some(strong) = self.refcount.get().checked_add(1) else {
+            abort();
+        };
+        self.refcount.set(strong);
+    }
+
+    /// Decrements the reference count if `> 1`, returning `true` when the string remains live
+    /// and `false` when the last reference must be freed through `vtable.drop`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn dec_refcount_non_zero(&self) -> bool {
+        let cur = self.refcount.get();
+        if cur > 1 {
+            self.refcount.set(cur - 1);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[inline]

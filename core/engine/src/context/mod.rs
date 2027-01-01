@@ -933,7 +933,7 @@ impl Context {
             ) && std::ptr::fn_addr_eq(
                 vtable.__is_extensible__,
                 crate::object::internal_methods::ORDINARY_INTERNAL_METHODS.__is_extensible__,
-            ) && global_object.borrow().extensible
+            ) && global_object.borrow().extensible()
         };
 
         if ordinary_extensible_global {

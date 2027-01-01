@@ -588,7 +588,7 @@ pub(crate) fn ordinary_set_prototype_of(
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn ordinary_is_extensible(obj: &JsObject, _context: &mut Context) -> JsResult<bool> {
     // 1. Return O.[[Extensible]].
-    Ok(obj.borrow().extensible)
+    Ok(obj.borrow().extensible())
 }
 
 /// Abstract operation `OrdinaryPreventExtensions`.
@@ -603,7 +603,7 @@ pub(crate) fn ordinary_prevent_extensions(
     _context: &mut Context,
 ) -> JsResult<bool> {
     // 1. Set O.[[Extensible]] to false.
-    obj.borrow_mut().extensible = false;
+    obj.borrow_mut().set_extensible(false);
 
     // 2. Return true.
     Ok(true)
@@ -664,7 +664,7 @@ pub(crate) fn ordinary_define_own_property(
     {
         let mut borrowed = obj.borrow_mut();
         if borrowed.shape().lookup(key).is_none() {
-            if !borrowed.extensible {
+            if !borrowed.extensible() {
                 return Ok(false);
             }
             let defaulted = if desc.is_generic_descriptor() || desc.is_data_descriptor() {
@@ -680,7 +680,7 @@ pub(crate) fn ordinary_define_own_property(
         let current = borrowed
             .properties()
             .get_with_slot(key, context.slot());
-        let extensible = borrowed.extensible;
+        let extensible = borrowed.extensible();
         drop(borrowed);
         return Ok(validate_and_apply_property_descriptor(
             Some((obj, key)),

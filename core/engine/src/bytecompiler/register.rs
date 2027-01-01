@@ -57,6 +57,10 @@ impl Register {
             flags: RegisterFlags::PERSISTENT,
         }
     }
+
+    pub(crate) fn is_persistent(&self) -> bool {
+        self.flags.is_persistent()
+    }
 }
 
 impl Drop for Register {

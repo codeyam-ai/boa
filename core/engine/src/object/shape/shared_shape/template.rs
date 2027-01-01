@@ -113,15 +113,15 @@ impl ObjectTemplate {
     ) -> JsObject {
         let internal_methods = data.internal_methods();
 
-        let mut object = Object {
+        let object = Object {
             data: ObjectData::new(data),
-            extensible: true,
-            is_prototype: std::cell::Cell::new(false),
-            properties: PropertyMap::new(self.shape.clone().into(), IndexedProperties::default()),
+            properties: PropertyMap::from_parts(
+                self.shape.clone().into(),
+                IndexedProperties::default(),
+                storage.into(),
+            ),
             private_elements: ThinVec::new(),
         };
-
-        object.properties.storage = storage.into();
 
         JsObject::from_object_and_vtable(object, internal_methods)
     }
@@ -137,15 +137,15 @@ impl ObjectTemplate {
         indexed_properties: IndexedProperties,
     ) -> JsObject {
         let internal_methods = data.internal_methods();
-        let mut object = Object {
+        let object = Object {
             data: ObjectData::new(data),
-            extensible: true,
-            is_prototype: std::cell::Cell::new(false),
-            properties: PropertyMap::new(self.shape.clone().into(), indexed_properties),
+            properties: PropertyMap::from_parts(
+                self.shape.clone().into(),
+                indexed_properties,
+                storage.into(),
+            ),
             private_elements: ThinVec::new(),
         };
-
-        object.properties.storage = storage.into();
 
         JsObject::from_object_and_vtable(object, internal_methods)
     }

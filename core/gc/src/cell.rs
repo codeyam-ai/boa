@@ -310,6 +310,11 @@ impl<T: Trace + ?Sized> Finalize for GcRefCell<T> {
     {
         false
     }
+
+    #[inline]
+    fn value_needs_custom_finalize(&self) -> bool {
+        false
+    }
 }
 
 // SAFETY: GcCell maintains its own BorrowState and rootedness. GcCell's implementation
@@ -335,6 +340,8 @@ unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     unsafe fn trace(&self, tracer: &mut Tracer) {
         match self.borrow.get().borrowed() {
             BorrowState::Writing => (),
@@ -343,11 +350,23 @@ unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     unsafe fn trace_non_roots(&self) {
         match self.borrow.get().borrowed() {
             BorrowState::Writing => (),
             // SAFETY: Please see GcCell's Trace impl Safety note.
             _ => unsafe { (*self.cell.get()).trace_non_roots() },
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn trace_non_roots_minor(&self) {
+        match self.borrow.get().borrowed() {
+            BorrowState::Writing => (),
+            // SAFETY: Please see GcCell's Trace impl Safety note.
+            _ => unsafe { (*self.cell.get()).trace_non_roots_minor() },
         }
     }
 
@@ -366,6 +385,16 @@ unsafe impl<T: Trace + ?Sized> Trace for GcRefCell<T> {
         // SAFETY: `borrow: Cell<BorrowFlag>` is trivially droppable; delegate to inner `T`.
         unsafe {
             (*self.cell.get()).sweep_drop_in_place();
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn sweep_finalize_and_drop_in_place(&mut self) {
+        // SAFETY: `GcRefCell::finalize` is a no-op and `borrow` is trivially droppable;
+        // delegate directly to inner `T`.
+        unsafe {
+            (*self.cell.get()).sweep_finalize_and_drop_in_place();
         }
     }
 }

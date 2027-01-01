@@ -29,6 +29,7 @@ struct Inner {
 ///
 /// Cloning this does a shallow clone.
 #[derive(Default, Debug, Clone, Trace, Finalize)]
+#[repr(transparent)]
 pub(crate) struct UniqueShape {
     inner: Gc<Inner>,
 }
@@ -253,10 +254,24 @@ impl UniqueShape {
         }
     }
 
-    /// Return location in memory of the [`UniqueShape`].
-    pub(crate) fn to_addr_usize(&self) -> usize {
-        let ptr: *const _ = self.inner.as_ref();
-        ptr as usize
+    /// Consumes this [`UniqueShape`] into an erased raw `GcBox` pointer (bit 0 = 0).
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn into_raw_nonnull(self) -> std::ptr::NonNull<u8> {
+        let md = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `md` prevents running `Drop` on `self`, so ownership of `md.inner` transfers out once.
+        let inner = unsafe { std::ptr::read(&md.inner) };
+        Gc::into_raw(inner).cast()
+    }
+
+    /// Reconstructs a [`UniqueShape`] from a pointer returned by [`Self::into_raw_nonnull`].
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn from_raw_nonnull(ptr: std::ptr::NonNull<u8>) -> Self {
+        Self {
+            // SAFETY: Caller guarantees `ptr` came from `UniqueShape::into_raw_nonnull`.
+            inner: unsafe { Gc::from_raw(ptr.cast()) },
+        }
     }
 }
 

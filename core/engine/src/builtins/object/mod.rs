@@ -1900,7 +1900,7 @@ impl OrdinaryObject {
                         let mut can_fast_write =
                             to.is_ordinary() && !JsObject::equals(&to, &from) && {
                                 let to_ref = to.borrow();
-                                to_ref.extensible
+                                to_ref.extensible()
                                     && match to_ref.prototype() {
                                         None => true,
                                         Some(ref p) => {

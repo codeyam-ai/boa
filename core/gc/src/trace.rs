@@ -170,6 +170,20 @@ pub unsafe trait Trace: Finalize {
     /// See [`Trace`].
     unsafe fn trace_non_roots(&self);
 
+    /// Minor-GC specialization of [`Trace::trace_non_roots`] that skips old-generation
+    /// targets without checking thread-local/atomic minor-tracing state.
+    ///
+    /// # Safety
+    ///
+    /// Must only be called while the collector is tracing the young generation.
+    #[inline]
+    unsafe fn trace_non_roots_minor(&self) {
+        // SAFETY: Delegates to `trace_non_roots` for types that do not override this.
+        unsafe {
+            self.trace_non_roots();
+        }
+    }
+
     /// Runs [`Finalize::finalize`] on this object and all
     /// contained subobjects.
     fn run_finalizer(&self);
@@ -186,6 +200,23 @@ pub unsafe trait Trace: Finalize {
         // SAFETY: Caller guarantees `self` is valid and dropped once during GC sweep.
         unsafe {
             std::ptr::drop_in_place(self);
+        }
+    }
+
+    /// Fused finalization and in-place drop during GC sweep when no unreachable
+    /// object in the generation has a custom finalizer capable of resurrection.
+    ///
+    /// # Safety
+    /// Must only be called once by the collector during sweep (`DropGuard` active)
+    /// on a valid unreachable `Self` with no custom finalizer that will never be
+    /// accessed or dropped again.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn sweep_finalize_and_drop_in_place(&mut self) {
+        self.run_finalizer();
+        // SAFETY: Caller guarantees `self` is valid and dropped once during GC sweep.
+        unsafe {
+            self.sweep_drop_in_place();
         }
     }
 }
@@ -223,6 +254,8 @@ macro_rules! empty_trace {
         #[inline]
         unsafe fn trace_non_roots(&self) {}
         #[inline]
+        unsafe fn trace_non_roots_minor(&self) {}
+        #[inline]
         fn run_finalizer(&self) {
             $crate::Finalize::finalize(self)
         }
@@ -258,6 +291,17 @@ macro_rules! custom_trace {
                 // SAFETY: The implementor must ensure that `trace` is correctly implemented.
                 unsafe {
                     $crate::Trace::trace_non_roots(it);
+                }
+            }
+            let $this = self;
+            $body
+        }
+        #[inline]
+        unsafe fn trace_non_roots_minor(&self) {
+            fn $marker<T: $crate::Trace + ?Sized>(it: &T) {
+                // SAFETY: The implementor must ensure that `trace_non_roots_minor` is correctly implemented.
+                unsafe {
+                    $crate::Trace::trace_non_roots_minor(it);
                 }
             }
             let $this = self;
@@ -623,7 +667,28 @@ impl<T: Trace> Finalize for Box<[T]> {
 }
 // SAFETY: All the inner elements of the `Box` array are correctly marked.
 unsafe impl<T: Trace> Trace for Box<[T]> {
-    forward_trace_flags!(T);
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        <T as Trace>::has_custom_finalizer()
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        <T as Trace>::needs_finalize()
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        self.iter().any(Trace::value_has_custom_finalizer)
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        Self::needs_finalize()
+    }
     custom_trace!(this, mark, {
         for e in &**this {
             mark(e);
@@ -705,7 +770,28 @@ impl<T: Trace> Finalize for Option<T> {
 }
 // SAFETY: The inner value of the `Option` is correctly marked.
 unsafe impl<T: Trace> Trace for Option<T> {
-    forward_trace_flags!(T);
+    #[inline]
+    fn has_custom_finalizer() -> bool
+    where
+        Self: Sized,
+    {
+        <T as Trace>::has_custom_finalizer()
+    }
+    #[inline]
+    fn needs_finalize() -> bool
+    where
+        Self: Sized,
+    {
+        <T as Trace>::needs_finalize()
+    }
+    #[inline]
+    fn value_has_custom_finalizer(&self) -> bool {
+        self.as_ref().is_some_and(Trace::value_has_custom_finalizer)
+    }
+    #[inline]
+    fn value_needs_finalize(&self) -> bool {
+        Self::needs_finalize()
+    }
     custom_trace!(this, mark, {
         if let Some(ref v) = *this {
             mark(v);

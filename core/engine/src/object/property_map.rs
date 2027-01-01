@@ -874,6 +874,22 @@ unsafe impl Trace for PropertyMap {
     }
 
     #[inline(always)]
+    unsafe fn trace_non_roots_minor(&self) {
+        unsafe {
+            if !matches!(
+                self.indexed_properties,
+                IndexedProperties::DenseI32(_)
+                    | IndexedProperties::DenseF64(_)
+                    | IndexedProperties::HoleyDenseI32(_)
+            ) {
+                self.indexed_properties.trace_non_roots_minor();
+            }
+            self.shape.trace_non_roots_minor();
+            self.storage.trace_non_roots_minor();
+        }
+    }
+
+    #[inline(always)]
     fn run_finalizer(&self) {
         if !matches!(
             self.indexed_properties,
@@ -897,6 +913,22 @@ impl PropertyMap {
             indexed_properties,
             shape,
             storage: ObjectStorage::new(),
+        }
+    }
+
+    /// Create a new [`PropertyMap`] with explicit pre-built storage.
+    #[must_use]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn from_parts(
+        shape: Shape,
+        indexed_properties: IndexedProperties,
+        storage: ObjectStorage,
+    ) -> Self {
+        Self {
+            indexed_properties,
+            shape,
+            storage,
         }
     }
 
@@ -1149,7 +1181,8 @@ impl PropertyMap {
     ///
     /// When `proto_has_no_indices` is `true`, missing elements (holes or out-of-bounds
     /// indices) resolve directly to `undefined` without walking the prototype chain.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub(crate) fn get_fast_indexed_property(
         &self,
         index: u32,

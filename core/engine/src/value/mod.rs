@@ -607,6 +607,25 @@ impl JsValue {
         }
     }
 
+    /// Combined GC finalizer + in-place drop for a single slot during fused sweep.
+    ///
+    /// # Safety
+    /// Caller must guarantee `!boa_gc::finalizer_safe()` and that `self` has not been
+    /// finalized yet and will not be used or dropped again afterwards.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) unsafe fn finalize_and_drop_during_gc_sweep(&mut self) {
+        #[cfg(not(feature = "jsvalue-enum"))]
+        unsafe {
+            self.0.finalize_and_drop_during_gc_sweep();
+        }
+        #[cfg(feature = "jsvalue-enum")]
+        unsafe {
+            self.run_finalizer();
+            std::ptr::drop_in_place(self);
+        }
+    }
+
     /// Returns true if the value is a promise object.
     ///
     /// # Examples

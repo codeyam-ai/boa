@@ -108,6 +108,8 @@ pub(crate) struct LeafCtorFastPath {
     /// Bit `i` is set when `args[i]` is a `Param(p)` that is not read by any later slot,
     /// allowing the VM to move the argument out of the call stack without ref-count traffic.
     pub(crate) take_mask: u8,
+    /// Whether any slot uses [`LeafCtorArg::NewEmptyArray`].
+    pub(crate) has_new_array: bool,
     /// Global binding index for `Array` when any slot uses [`LeafCtorArg::NewEmptyArray`].
     pub(crate) array_bind: u16,
     /// Inline-cache index for `Array` when any slot uses [`LeafCtorArg::NewEmptyArray`].
@@ -274,6 +276,21 @@ pub(crate) enum LeafFastPath {
     /// Entry is `return (arg0 === arg1) || ...;`:
     /// if `arg0 === arg1`, returns `true` without pushing a frame; otherwise falls back.
     ReturnTrueIfArgsStrictEq,
+    /// Entry is `if (arg[arg_idx] === null) return null;` (or `return arg[arg_idx] === null ? null : ...;`):
+    /// if `arg[arg_idx] === null`, returns `null` without pushing a frame; otherwise enters at `non_null_pc`.
+    ReturnNullIfArgNull {
+        arg_idx: u8,
+        non_null_pc: u16,
+    },
+    /// Entry is `++globalVar; if (!(arg0 instanceof GlobalCtor)) return arg0; ...body_pc...`:
+    /// increments an own writable `i32` global counter and returns `arg0` without pushing a
+    /// frame when `arg0` is a primitive, or enters directly at `body_pc` when `arg0` matches
+    /// the cached direct-instance shape of `GlobalCtor`.
+    IncGlobalAndReturnArgIfNotInstanceOf {
+        bind_idx: u16,
+        ctor_ic: u16,
+        body_pc: u16,
+    },
     /// Body is `while (list !== null) { if (list.<head>.<key> === key) return list.<head>; list = list.<next>; } return false|null|undefined;`
     /// (`not_found`: 0=false, 1=null, 2=undefined).
     AssocListLookup {
@@ -288,12 +305,15 @@ pub(crate) enum LeafFastPath {
     /// if `arg[first_arg] instanceof GlobalCtor`:
     ///   if `!(arg[second_arg] instanceof GlobalCtor)` -> return `false`
     ///   if `arg0.<prop> !== arg1.<prop>` -> return `false`
-    /// Falls back to the normal frame when `arg[first_arg]` is not an instance or heads match.
+    /// When `not_first_pc != 0` / `match_pc != 0`, a non-instance first arg or matching heads
+    /// enter the frame directly at that PC, skipping the already-verified guard opcodes.
     GuardPairHeadEq {
         first_arg: u8,
         ctor_ic: u16,
         prop_ic0: u16,
         prop_ic1: u16,
+        not_first_pc: u16,
+        match_pc: u16,
     },
     /// Body is `if (this.<cond> == Global.<member>) { this.<d1>.<p> = this.<a1>.<p> * this.<b1>.<p> + this.<c1>.<p>; } else { this.<d2>.<p> = (this.<a2>.<p> - this.<c2>.<p>) / this.<b2>.<p>; }`
     /// with IC metadata stored out-of-line in [`CodeBlock::branch_affine`].
@@ -371,6 +391,8 @@ impl LeafFastPath {
                 | Self::GuardArgStrictEqEnv { .. }
                 | Self::ReturnTypeOfArgEq { .. }
                 | Self::ReturnTrueIfArgsStrictEq
+                | Self::ReturnNullIfArgNull { .. }
+                | Self::IncGlobalAndReturnArgIfNotInstanceOf { .. }
                 | Self::AssocListLookup { .. }
                 | Self::GuardPairHeadEq { .. }
         )

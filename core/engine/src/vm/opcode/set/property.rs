@@ -68,7 +68,7 @@ pub(crate) fn set_by_name_value(
 
         // Fast path for adding a new own data property via a cached SharedShape transition.
         if same_receiver
-            && object_borrowed.extensible
+            && object_borrowed.extensible()
             && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
             && let Some((to_shape, expected_len)) = ic.get_transition(object_borrowed.shape())
             && object_borrowed.properties().storage.len() == expected_len
@@ -96,7 +96,7 @@ pub(crate) fn set_by_name_value(
         crate::vm::inline_cache::prototype_shape_addr_of(object_borrowed.shape());
     let before_epoch = boa_gc::collection_epoch();
     let before_transition = if same_receiver
-        && object_borrowed.extensible
+        && object_borrowed.extensible()
         && object_borrowed.shape().is_shared()
         && crate::vm::inline_cache::has_ordinary_set(&object)
     {
@@ -217,7 +217,7 @@ impl SetPropertyByName {
                     }
                     return Ok(());
                 }
-            } else if object_borrowed.extensible
+            } else if object_borrowed.extensible()
                 && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
                 && let Some((to_shape, expected_len)) = ic.get_transition(object_borrowed.shape())
                 && object_borrowed.properties().storage.len() == expected_len
@@ -272,7 +272,7 @@ impl SetPropertyByNameTake {
                     }
                     return Ok(());
                 }
-            } else if object_borrowed.extensible
+            } else if object_borrowed.extensible()
                 && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
                 && let Some((to_shape, expected_len)) = ic.get_transition(object_borrowed.shape())
                 && object_borrowed.properties().storage.len() == expected_len
@@ -372,7 +372,7 @@ impl SetThisPropertyByName {
                         obj_ref.borrow_mut().properties_mut().storage[slot_idx] = val;
                     }
                     return Ok(());
-                } else if object_borrowed.extensible
+                } else if object_borrowed.extensible()
                     && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
                     && let Some((to_shape, expected_len)) =
                         ic.get_transition(object_borrowed.shape())
@@ -436,7 +436,7 @@ impl SetThisPropertyByNameTake {
                         obj.borrow_mut().properties_mut().storage[slot_idx] = val;
                     }
                     return Ok(());
-                } else if object_borrowed.extensible
+                } else if object_borrowed.extensible()
                     && crate::vm::inline_cache::has_ordinary_set(&obj_ref)
                     && let Some((to_shape, expected_len)) =
                         ic.get_transition(object_borrowed.shape())
@@ -540,7 +540,7 @@ impl SetPropertyByValue {
                             .shape()
                             .to_addr_usize();
                         let mut object_borrowed = obj_ref.borrow_mut();
-                        if object_borrowed.extensible {
+                        if object_borrowed.extensible() {
                             if object_borrowed
                                 .properties_mut()
                                 .set_dense_property(idx, val_ref)
@@ -600,7 +600,7 @@ impl SetPropertyByValue {
                             object_borrowed.properties_mut().storage[slot.index as usize] = val;
                             return Ok(());
                         }
-                    } else if object_borrowed.extensible {
+                    } else if object_borrowed.extensible() {
                         let obj_proto =
                             context.intrinsics().constructors().object().prototype_ref();
                         let proto_clean = object_borrowed.shape().with_prototype(|p| match p {
@@ -647,7 +647,7 @@ impl SetPropertyByValue {
                 let mut object_borrowed = object.borrow_mut();
 
                 // Cannot modify if not extensible.
-                if !object_borrowed.extensible {
+                if !object_borrowed.extensible() {
                     break 'fast_path;
                 }
 

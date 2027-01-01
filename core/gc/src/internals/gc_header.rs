@@ -5,8 +5,14 @@ const YOUNG_MASK: u32 = 1 << (u32::BITS - 2);
 const ARENA_MASK: u32 = 1 << (u32::BITS - 3);
 const NEEDS_FINALIZE_MASK: u32 = 1 << (u32::BITS - 4);
 const CUSTOM_FINALIZER_MASK: u32 = 1 << (u32::BITS - 5);
-const NON_ROOTS_MASK: u32 =
-    !(MARK_MASK | YOUNG_MASK | ARENA_MASK | NEEDS_FINALIZE_MASK | CUSTOM_FINALIZER_MASK);
+const SURVIVOR_AGE_SHIFT: u32 = u32::BITS - 7;
+const SURVIVOR_AGE_MASK: u32 = 0b11 << SURVIVOR_AGE_SHIFT;
+const NON_ROOTS_MASK: u32 = !(MARK_MASK
+    | YOUNG_MASK
+    | ARENA_MASK
+    | NEEDS_FINALIZE_MASK
+    | CUSTOM_FINALIZER_MASK
+    | SURVIVOR_AGE_MASK);
 const NON_ROOTS_MAX: u32 = NON_ROOTS_MASK;
 
 /// The `Gcheader` contains the `GcBox`'s and `EphemeronBox`'s current state for the `Collector`'s
@@ -81,7 +87,26 @@ impl GcHeader {
     #[allow(clippy::inline_always)]
     pub(crate) fn promote(&self) {
         self.non_root_count
-            .set(self.non_root_count.get() & !YOUNG_MASK);
+            .set(self.non_root_count.get() & !(YOUNG_MASK | SURVIVOR_AGE_MASK));
+    }
+
+    /// Returns the number of minor collections (`0..=3`) this young allocation has survived.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn survivor_age(&self) -> u32 {
+        (self.non_root_count.get() & SURVIVOR_AGE_MASK) >> SURVIVOR_AGE_SHIFT
+    }
+
+    /// Increments the minor-GC survivor age (`0..=3`, saturating at `3`).
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn inc_survivor_age(&self) {
+        let bits = self.non_root_count.get();
+        let age = (bits & SURVIVOR_AGE_MASK) >> SURVIVOR_AGE_SHIFT;
+        if age < 3 {
+            self.non_root_count
+                .set((bits & !SURVIVOR_AGE_MASK) | ((age + 1) << SURVIVOR_AGE_SHIFT));
+        }
     }
 
     /// Returns `true` if this allocation lives inside a bump-allocated nursery chunk.
@@ -141,6 +166,27 @@ impl GcHeader {
                 self.ref_count.get(),
                 "non_root_count exceeded ref_count: state corruption detected \
                  (only reachable via direct field writes that bypass the saturation cap)"
+            );
+        }
+    }
+
+    /// Fast minor-GC variant of [`Self::inc_non_root_count`] that skips old-generation targets
+    /// with a single bit test and zero atomic or TLS lookups.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn inc_non_root_count_minor(&self) {
+        let bits = self.non_root_count.get();
+        if (bits & YOUNG_MASK) == 0 {
+            return;
+        }
+        let non_root_count = bits & NON_ROOTS_MASK;
+        if non_root_count < self.ref_count.get() {
+            self.non_root_count.set(bits.wrapping_add(1));
+        } else {
+            debug_assert_eq!(
+                non_root_count,
+                self.ref_count.get(),
+                "non_root_count exceeded ref_count during minor trace"
             );
         }
     }
