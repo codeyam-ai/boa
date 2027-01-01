@@ -949,15 +949,105 @@ fn f64_to_exponential(n: f64) -> JsString {
     }
 }
 
-/// Helper function that formats a float as a ES6-style exponential number string with a given precision.
-// We can't use the same approach as in `f64_to_exponential`
-// because in cases like (0.999).toExponential(0) the result will be 1e0.
-// Instead we get the index of 'e', and if the next character is not '-' we insert the plus sign
-fn f64_to_exponential_with_precision(n: f64, prec: usize) -> JsString {
-    let mut res = format!("{n:.prec$e}");
-    let idx = res.find('e').expect("'e' not found in exponential string");
-    if res.as_bytes()[idx + 1] != b'-' {
-        res.insert(idx + 1, '+');
+/// Helper function that formats a finite float as an ECMAScript exponential
+/// number string with `prec` fractional digits (`0..=100`), using exact
+/// binary-to-decimal conversion and round-half-away-from-zero (ECMA-262
+/// `Number.prototype.toExponential`, step 10.a.i).
+fn f64_to_exponential_with_precision(value: f64, prec: usize) -> JsString {
+    use num_bigint::BigUint;
+
+    if value == 0.0 {
+        if prec == 0 {
+            return js_string!("0e+0");
+        }
+        let mut res = String::with_capacity(prec + 5);
+        res.push_str("0.");
+        for _ in 0..prec {
+            res.push('0');
+        }
+        res.push_str("e+0");
+        return js_string!(res);
     }
+
+    let neg = value.is_sign_negative();
+    let abs_val = value.abs();
+
+    // Exact IEEE-754 representation: abs_val = sig * 2^bin_exp (with sig >= 1).
+    let bits = abs_val.to_bits();
+    let exp_bits = i32::try_from((bits >> 52) & 0x7ff).expect("11-bit exponent fits in i32");
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (raw_sig, raw_bin_exp) = if exp_bits == 0 {
+        (frac_bits, -1074)
+    } else {
+        ((1u64 << 52) | frac_bits, exp_bits - 1075)
+    };
+    let tz = raw_sig.trailing_zeros();
+    let sig = raw_sig >> tz;
+    let bin_exp = raw_bin_exp + i32::try_from(tz).expect("trailing_zeros <= 63");
+
+    // Estimate decimal exponent = floor(log10(abs_val)), then refine exactly using
+    // num / den = abs_val * 10^(prec - exp) so that 10^prec <= num / den < 10^(prec + 1).
+    #[allow(clippy::cast_possible_truncation)]
+    let mut exp = abs_val.log10().floor() as i32;
+    let prec_digits = u8::try_from(prec).expect("prec <= 100");
+    let pow10 = i32::from(prec_digits) - exp;
+
+    // 10^pow10 = 2^pow10 * 5^pow10, so abs_val * 10^pow10 = sig * 2^(bin_exp + pow10) * 5^pow10.
+    let pow2 = bin_exp + pow10;
+    let pow5 = pow10;
+
+    let mut num = BigUint::from(sig);
+    let mut den = BigUint::from(1u32);
+    if pow5 > 0 {
+        num *= BigUint::from(5u32).pow(pow5.unsigned_abs());
+    } else if pow5 < 0 {
+        den *= BigUint::from(5u32).pow(pow5.unsigned_abs());
+    }
+    if pow2 > 0 {
+        num <<= usize::try_from(pow2).expect("pow2 > 0");
+    } else if pow2 < 0 {
+        den <<= usize::try_from(-pow2).expect("-pow2 > 0");
+    }
+
+    let ten_f = BigUint::from(10u32).pow(u32::from(prec_digits));
+    let ten_f1 = &ten_f * 10u32;
+
+    while num < &den * &ten_f {
+        exp -= 1;
+        num *= 10u32;
+    }
+    while num >= &den * &ten_f1 {
+        exp += 1;
+        den *= 10u32;
+    }
+
+    // Divide and round ties toward the larger n (away from zero for magnitude abs_val).
+    let mut quotient = &num / &den;
+    let rem = num - &quotient * &den;
+    if (rem << 1) >= den {
+        quotient += 1u32;
+        if quotient == ten_f1 {
+            quotient = ten_f;
+            exp += 1;
+        }
+    }
+
+    let digits = quotient.to_string();
+    debug_assert_eq!(digits.len(), prec + 1);
+
+    let mut res = String::with_capacity(prec + 10);
+    if neg {
+        res.push('-');
+    }
+    res.push_str(&digits[..1]);
+    if prec > 0 {
+        res.push('.');
+        res.push_str(&digits[1..]);
+    }
+    res.push('e');
+    if exp >= 0 {
+        res.push('+');
+    }
+    res.push_str(&exp.to_string());
     js_string!(res)
 }

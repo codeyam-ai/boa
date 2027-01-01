@@ -35,6 +35,27 @@ fn to_exponential() {
             js_str!("NaN"),
         ),
         TestAction::assert_eq("Number('1.23e+2').toExponential()", js_str!("1.23e+2")),
+        TestAction::assert_eq("(25).toExponential(0)", js_str!("3e+1")),
+        TestAction::assert_eq("(-25).toExponential(0)", js_str!("-3e+1")),
+        TestAction::assert_eq("(12345).toExponential(3)", js_str!("1.235e+4")),
+        TestAction::assert_eq("(0.25).toExponential(0)", js_str!("3e-1")),
+        TestAction::assert_eq("(0.9999).toExponential(2)", js_str!("1.00e+0")),
+        TestAction::assert_eq("(0.9999).toExponential(3)", js_str!("9.999e-1")),
+        TestAction::assert_eq("(0).toExponential(0)", js_str!("0e+0")),
+        TestAction::assert_eq("(-0).toExponential(2)", js_str!("0.00e+0")),
+        TestAction::assert_eq("(5e-324).toExponential(0)", js_str!("5e-324")),
+        TestAction::assert_eq(
+            "(1.7976931348623157e308).toExponential(0)",
+            js_str!("2e+308"),
+        ),
+        TestAction::assert_eq(
+            "(123.456).toExponential(20)",
+            js_str!("1.23456000000000003070e+2"),
+        ),
+        TestAction::assert_eq(
+            "(0.0001).toExponential(20)",
+            js_str!("1.00000000000000004792e-4"),
+        ),
     ]);
 }
 
