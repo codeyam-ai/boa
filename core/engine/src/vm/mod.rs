@@ -1966,6 +1966,291 @@ impl Context {
                 Some(JsValue::new(true))
             }
 
+            enum PushGlobalLeafOutcome {
+                Return(JsValue),
+                EnterAt {
+                    skip_pc: usize,
+                    pending_inc_global: Option<(usize, i32)>,
+                },
+                None,
+            }
+
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
+            fn try_exec_push_global_leaf(
+                ctx: &Context,
+                cb_ptr: *const CodeBlock,
+                ptr0: *const JsValue,
+                ptr1: Option<*const JsValue>,
+                caller_realm_addr: usize,
+                global_shape_addr: usize,
+                ic_epoch: &mut u64,
+                global_var_cache: &mut [GlobalBindingCacheEntry; 64],
+            ) -> PushGlobalLeafOutcome {
+                let g_obj_ref = unsafe { ctx.vm.frame().realm.global_object().as_ref_fast() };
+                let cb = unsafe { &*cb_ptr };
+                let ep = *ic_epoch;
+                match cb.leaf_fast_path {
+                    LeafFastPath::IncGlobalAndReturnArgIfNotInstanceOf {
+                        bind_idx: g_bind_u16,
+                        ctor_ic,
+                        body_pc,
+                    } => {
+                        let c_ic = unsafe { cb.ic.get_unchecked(usize::from(ctor_ic)) };
+                        if c_ic.is_absent_from_global_lexical(&ctx.vm.frame().realm)
+                            && let Some((_ctor_slot, _proto_addr, cached_lhs_shape)) = c_ic
+                                .lookup_global_instanceof_fast(
+                                    global_shape_addr,
+                                    ep,
+                                    &g_obj_ref.properties().storage,
+                                )
+                            && cached_lhs_shape != 0
+                            && let Some((g_slot, g_shape, _, _)) = resolve_global_var_slot(
+                                ctx,
+                                cb_ptr,
+                                usize::from(g_bind_u16),
+                                true,
+                                std::ptr::null(),
+                                ep,
+                                global_var_cache,
+                            )
+                            && g_shape == global_shape_addr
+                            && !g_obj_ref.is_prototype()
+                            && let Some(cur_i) = unsafe {
+                                g_obj_ref
+                                    .properties()
+                                    .storage
+                                    .get_unchecked(g_slot as usize)
+                            }
+                            .as_i32()
+                            && cur_i < i32::MAX
+                        {
+                            let a0 = unsafe { &*ptr0 };
+                            if !a0.is_object() {
+                                let res = a0.clone();
+                                let g_obj = ctx.vm.frame().realm.global_object();
+                                unsafe {
+                                    g_obj.with_mut_fast(|obj| {
+                                        *obj.properties_mut()
+                                            .storage
+                                            .get_unchecked_mut(g_slot as usize) =
+                                            JsValue::new(cur_i + 1);
+                                    });
+                                }
+                                return PushGlobalLeafOutcome::Return(res);
+                            }
+                            if let Some(a0_obj) = a0.as_object_borrowed()
+                                && std::ptr::fn_addr_eq(
+                                    a0_obj.vtable().__get_prototype_of__,
+                                    crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                        .__get_prototype_of__,
+                                )
+                                && unsafe { a0_obj.as_ref_fast().shape().to_addr_usize() }
+                                    == cached_lhs_shape
+                            {
+                                return PushGlobalLeafOutcome::EnterAt {
+                                    skip_pc: usize::from(body_pc),
+                                    pending_inc_global: Some((g_slot as usize, cur_i + 1)),
+                                };
+                            }
+                        }
+                        PushGlobalLeafOutcome::None
+                    }
+                    LeafFastPath::GuardPairHeadEq {
+                        first_arg,
+                        ctor_ic,
+                        prop_ic0,
+                        prop_ic1,
+                        not_first_pc,
+                        match_pc,
+                    } => {
+                        let c_ic = unsafe { cb.ic.get_unchecked(usize::from(ctor_ic)) };
+                        if c_ic.is_absent_from_global_lexical(&ctx.vm.frame().realm)
+                            && let Some((_ctor_slot, _proto_addr, cached_lhs_shape)) = c_ic
+                                .lookup_global_instanceof_fast(
+                                    global_shape_addr,
+                                    ep,
+                                    &g_obj_ref.properties().storage,
+                                )
+                            && cached_lhs_shape != 0
+                        {
+                            let undef = JsValue::undefined();
+                            let a0 = unsafe { &*ptr0 };
+                            let a1 = ptr1.map_or(&undef, |p| unsafe { &*p });
+                            let (first_v, second_v) =
+                                if first_arg == 0 { (a0, a1) } else { (a1, a0) };
+                            let ord_get_proto =
+                                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                    .__get_prototype_of__;
+                            if let Some(f_obj) = first_v.as_object_borrowed() {
+                                let f_lo = unsafe { f_obj.as_ref_fast() };
+                                if std::ptr::fn_addr_eq(
+                                    f_obj.vtable().__get_prototype_of__,
+                                    ord_get_proto,
+                                ) && f_lo.shape().to_addr_usize() == cached_lhs_shape
+                                {
+                                    if let Some(s_obj) = second_v.as_object_borrowed() {
+                                        let s_lo = unsafe { s_obj.as_ref_fast() };
+                                        if std::ptr::fn_addr_eq(
+                                            s_obj.vtable().__get_prototype_of__,
+                                            ord_get_proto,
+                                        ) && s_lo.shape().to_addr_usize() == cached_lhs_shape
+                                        {
+                                            let (a0_lo, a1_lo) = if first_arg == 0 {
+                                                (f_lo, s_lo)
+                                            } else {
+                                                (s_lo, f_lo)
+                                            };
+                                            let p_ic0 = unsafe {
+                                                cb.ic.get_unchecked(usize::from(prop_ic0))
+                                            };
+                                            let p_ic1 = unsafe {
+                                                cb.ic.get_unchecked(usize::from(prop_ic1))
+                                            };
+                                            if let (Some(s0), Some(s1)) = (
+                                                p_ic0.lookup_own_data_slot(cached_lhs_shape, ep),
+                                                p_ic1.lookup_own_data_slot(cached_lhs_shape, ep),
+                                            ) {
+                                                let v0 = unsafe {
+                                                    a0_lo.properties().storage.get_unchecked(s0)
+                                                };
+                                                let v1 = unsafe {
+                                                    a1_lo.properties().storage.get_unchecked(s1)
+                                                };
+                                                #[cfg(not(feature = "jsvalue-enum"))]
+                                                let eq = if v0.is_object()
+                                                    || v0.is_symbol()
+                                                    || v0.is_null()
+                                                    || v0.is_undefined()
+                                                    || v0.is_boolean()
+                                                {
+                                                    v0.to_raw_bits() == v1.to_raw_bits()
+                                                } else {
+                                                    v0.strict_equals(v1)
+                                                };
+                                                #[cfg(feature = "jsvalue-enum")]
+                                                let eq = v0.strict_equals(v1);
+                                                if !eq {
+                                                    return PushGlobalLeafOutcome::Return(
+                                                        JsValue::new(false),
+                                                    );
+                                                }
+                                                return PushGlobalLeafOutcome::EnterAt {
+                                                    skip_pc: usize::from(match_pc),
+                                                    pending_inc_global: None,
+                                                };
+                                            }
+                                            return PushGlobalLeafOutcome::None;
+                                        }
+                                    } else {
+                                        return PushGlobalLeafOutcome::Return(JsValue::new(false));
+                                    }
+                                }
+                            } else {
+                                if let Some(ref meta) = cb.guard_pair_bind
+                                    && !first_v.is_number()
+                                    && let Some(res) = try_exec_guard_pair_bind(
+                                        ctx,
+                                        cb_ptr,
+                                        ctor_ic,
+                                        **meta,
+                                        first_v,
+                                        second_v,
+                                        caller_realm_addr,
+                                        ep,
+                                        global_var_cache,
+                                    )
+                                {
+                                    *ic_epoch = boa_gc::collection_epoch();
+                                    return PushGlobalLeafOutcome::Return(res);
+                                }
+                                return PushGlobalLeafOutcome::EnterAt {
+                                    skip_pc: usize::from(not_first_pc),
+                                    pending_inc_global: None,
+                                };
+                            }
+                        }
+                        if let Some(res) = try_exec_leaf_free_or_closure_vals(
+                            cb_ptr,
+                            std::ptr::null(),
+                            Some(unsafe { &*ptr0 }),
+                            ptr1.map(|p| unsafe { &*p }),
+                            caller_realm_addr,
+                            ep,
+                            ctx,
+                        ) {
+                            PushGlobalLeafOutcome::Return(res)
+                        } else {
+                            PushGlobalLeafOutcome::None
+                        }
+                    }
+                    LeafFastPath::AssocSubstOrEnter {
+                        term_arg,
+                        ctor_ic,
+                        body_pc,
+                        ..
+                    } => {
+                        let t_ptr = if term_arg == 0 { Some(ptr0) } else { ptr1 };
+                        if let Some(tp) = t_ptr {
+                            let tv = unsafe { &*tp };
+                            if !tv.is_object() {
+                                if let Some(res) = try_exec_leaf_free_or_closure_vals(
+                                    cb_ptr,
+                                    std::ptr::null(),
+                                    Some(unsafe { &*ptr0 }),
+                                    ptr1.map(|p| unsafe { &*p }),
+                                    caller_realm_addr,
+                                    ep,
+                                    ctx,
+                                ) {
+                                    return PushGlobalLeafOutcome::Return(res);
+                                }
+                            } else {
+                                let c_ic = unsafe { cb.ic.get_unchecked(usize::from(ctor_ic)) };
+                                if c_ic.is_absent_from_global_lexical(&ctx.vm.frame().realm)
+                                    && let Some((_, _, cached_lhs_shape)) = c_ic
+                                        .lookup_global_instanceof_fast(
+                                            global_shape_addr,
+                                            ep,
+                                            &g_obj_ref.properties().storage,
+                                        )
+                                    && cached_lhs_shape != 0
+                                    && let Some(t_obj) = tv.as_object_borrowed()
+                                    && std::ptr::fn_addr_eq(
+                                        t_obj.vtable().__get_prototype_of__,
+                                        crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
+                                            .__get_prototype_of__,
+                                    )
+                                    && unsafe { t_obj.as_ref_fast().shape().to_addr_usize() }
+                                        == cached_lhs_shape
+                                {
+                                    return PushGlobalLeafOutcome::EnterAt {
+                                        skip_pc: usize::from(body_pc),
+                                        pending_inc_global: None,
+                                    };
+                                }
+                            }
+                        }
+                        PushGlobalLeafOutcome::None
+                    }
+                    _ => {
+                        if let Some(res) = try_exec_leaf_free_or_closure_vals(
+                            cb_ptr,
+                            std::ptr::null(),
+                            Some(unsafe { &*ptr0 }),
+                            ptr1.map(|p| unsafe { &*p }),
+                            caller_realm_addr,
+                            ep,
+                            ctx,
+                        ) {
+                            PushGlobalLeafOutcome::Return(res)
+                        } else {
+                            PushGlobalLeafOutcome::None
+                        }
+                    }
+                }
+            }
+
             #[inline(always)]
             fn try_exec_leaf_free_or_closure(
                 cb_ptr: *const CodeBlock,
@@ -6643,65 +6928,18 @@ impl Context {
                 macro_rules! finish_fast_return {
                     ($cur_ret_dst:expr, $cur_fp:expr, $result:expr) => {{
                         if $cur_ret_dst < RET_DIRECT_REG_BIT {
-                            let __rd = $cur_ret_dst as usize;
-                            let __is_false = $result.as_boolean() == Some(false);
                             unsafe {
                                 write_reg_cold(
                                     self.vm
                                         .stack
                                         .stack
                                         .as_mut_ptr()
-                                        .add(rp + __rd),
+                                        .add(rp + $cur_ret_dst as usize),
                                     $result,
                                 );
                                 fast_truncate_stack(&mut self.vm.stack.stack, $cur_fp);
                             }
-                            let __after = pc + 5;
-                            if __after + 27 <= bytes_len
-                                && unsafe { *bytes_ptr.add(__after) } == Opcode::StoreFalse as u8
-                                && {
-                                    let __eq_op = unsafe { *bytes_ptr.add(__after + 5) };
-                                    __eq_op == Opcode::StrictNotEq as u8
-                                        || __eq_op == Opcode::StrictEq as u8
-                                }
-                                && {
-                                    let __j_op = unsafe { *bytes_ptr.add(__after + 18) };
-                                    __j_op == Opcode::JumpIfFalse as u8
-                                        || __j_op == Opcode::JumpIfTrue as u8
-                                }
-                                && read_u32!(bytes_ptr, __after + 1)
-                                    == read_u32!(bytes_ptr, __after + 14)
-                                && read_u32!(bytes_ptr, __after + 10) as usize == __rd
-                                && read_u32!(bytes_ptr, __after + 6)
-                                    == read_u32!(bytes_ptr, __after + 23)
-                            {
-                                let __r_f = read_u32!(bytes_ptr, __after + 1) as usize;
-                                let __eq_dst = read_u32!(bytes_ptr, __after + 6) as usize;
-                                let __eq_op = unsafe { *bytes_ptr.add(__after + 5) };
-                                let __j_op = unsafe { *bytes_ptr.add(__after + 18) };
-                                let __res = if __eq_op == Opcode::StrictEq as u8 {
-                                    __is_false
-                                } else {
-                                    !__is_false
-                                };
-                                let __sp = self.vm.stack.stack.as_mut_ptr();
-                                unsafe {
-                                    write_reg_cold(__sp.add(rp + __r_f), JsValue::new(false));
-                                    write_reg_cold(__sp.add(rp + __eq_dst), JsValue::new(__res));
-                                }
-                                let __take = if __j_op == Opcode::JumpIfFalse as u8 {
-                                    !__res
-                                } else {
-                                    __res
-                                };
-                                pc = if __take {
-                                    read_u32!(bytes_ptr, __after + 19) as usize
-                                } else {
-                                    __after + 27
-                                };
-                            } else {
-                                pc = __after;
-                            }
+                            pc += 5;
                         } else if $cur_ret_dst < RET_DIRECT_DISCARD {
                             let dst_reg = ($cur_ret_dst & !RET_DIRECT_REG_BIT) as usize;
                             unsafe {
@@ -6900,118 +7138,24 @@ impl Context {
                         }
                         Opcode::StoreZero => {
                             let dst = read_u32!(bytes_ptr, pc + 1) as usize;
-                            let sp = self.vm.stack.stack.as_mut_ptr();
                             unsafe {
-                                write_reg_cold(sp.add(rp + dst), JsValue::new(0i32));
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(0i32),
+                                );
                             }
-                            let g_pc = pc + 5;
-                            if g_pc + 17 <= bytes_len
-                                && unsafe { *bytes_ptr.add(g_pc) } == Opcode::GetPropertyByValue as u8
-                                && read_u32!(bytes_ptr, g_pc + 5) as usize == dst
-                                && read_u32!(bytes_ptr, g_pc + 9) == read_u32!(bytes_ptr, g_pc + 13)
-                            {
-                                let obj_r = read_u32!(bytes_ptr, g_pc + 13) as usize;
-                                let val_opt = {
-                                    let base_ref =
-                                        unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
-                                    base_ref.as_object_borrowed().and_then(|obj_ref| {
-                                        if obj_ref.is_array() {
-                                            let borrowed = unsafe { obj_ref.as_ref_fast() };
-                                            borrowed
-                                                .properties()
-                                                .get_fast_indexed_property(0, false)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                };
-                                if let Some(val) = val_opt {
-                                    let g_dst = read_u32!(bytes_ptr, g_pc + 1) as usize;
-                                    let m_pc = g_pc + 17;
-                                    if m_pc + 9 <= bytes_len
-                                        && unsafe { *bytes_ptr.add(m_pc) } == Opcode::MoveTake as u8
-                                        && read_u32!(bytes_ptr, m_pc + 5) as usize == g_dst
-                                    {
-                                        let m_dst = read_u32!(bytes_ptr, m_pc + 1) as usize;
-                                        unsafe {
-                                            write_reg_cold(sp.add(rp + m_dst), val);
-                                            if m_dst != g_dst && !(*sp.add(rp + g_dst)).is_undefined()
-                                            {
-                                                write_reg_cold(
-                                                    sp.add(rp + g_dst),
-                                                    JsValue::undefined(),
-                                                );
-                                            }
-                                        }
-                                        pc = m_pc + 9;
-                                        continue;
-                                    }
-                                    unsafe {
-                                        write_reg_cold(sp.add(rp + g_dst), val);
-                                    }
-                                    pc = m_pc;
-                                    continue;
-                                }
-                            }
-                            pc = g_pc;
+                            pc += 5;
                             continue;
                         }
                         Opcode::StoreOne => {
                             let dst = read_u32!(bytes_ptr, pc + 1) as usize;
-                            let sp = self.vm.stack.stack.as_mut_ptr();
                             unsafe {
-                                write_reg_cold(sp.add(rp + dst), JsValue::new(1i32));
+                                write_reg_cold(
+                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                    JsValue::new(1i32),
+                                );
                             }
-                            let g_pc = pc + 5;
-                            if g_pc + 17 <= bytes_len
-                                && unsafe { *bytes_ptr.add(g_pc) } == Opcode::GetPropertyByValue as u8
-                                && read_u32!(bytes_ptr, g_pc + 5) as usize == dst
-                                && read_u32!(bytes_ptr, g_pc + 9) == read_u32!(bytes_ptr, g_pc + 13)
-                            {
-                                let obj_r = read_u32!(bytes_ptr, g_pc + 13) as usize;
-                                let val_opt = {
-                                    let base_ref =
-                                        unsafe { self.vm.stack.stack.get_unchecked(rp + obj_r) };
-                                    base_ref.as_object_borrowed().and_then(|obj_ref| {
-                                        if obj_ref.is_array() {
-                                            let borrowed = unsafe { obj_ref.as_ref_fast() };
-                                            borrowed
-                                                .properties()
-                                                .get_fast_indexed_property(1, false)
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                };
-                                if let Some(val) = val_opt {
-                                    let g_dst = read_u32!(bytes_ptr, g_pc + 1) as usize;
-                                    let m_pc = g_pc + 17;
-                                    if m_pc + 9 <= bytes_len
-                                        && unsafe { *bytes_ptr.add(m_pc) } == Opcode::MoveTake as u8
-                                        && read_u32!(bytes_ptr, m_pc + 5) as usize == g_dst
-                                    {
-                                        let m_dst = read_u32!(bytes_ptr, m_pc + 1) as usize;
-                                        unsafe {
-                                            write_reg_cold(sp.add(rp + m_dst), val);
-                                            if m_dst != g_dst && !(*sp.add(rp + g_dst)).is_undefined()
-                                            {
-                                                write_reg_cold(
-                                                    sp.add(rp + g_dst),
-                                                    JsValue::undefined(),
-                                                );
-                                            }
-                                        }
-                                        pc = m_pc + 9;
-                                        continue;
-                                    }
-                                    unsafe {
-                                        write_reg_cold(sp.add(rp + g_dst), val);
-                                    }
-                                    pc = m_pc;
-                                    continue;
-                                }
-                            }
-                            pc = g_pc;
+                            pc += 5;
                             continue;
                         }
                         Opcode::StoreInt8 => {
@@ -7195,55 +7339,11 @@ impl Context {
                                 fast_ret_val.write(JsValue::new(false));
                                 fast_ret_ready = true;
                             } else {
-                                let stack_ptr = self.vm.stack.stack.as_mut_ptr();
                                 unsafe {
-                                    write_reg_cold(stack_ptr.add(rp + dst), JsValue::new(false));
-                                }
-                                if next_pc + 13 <= bytes_len {
-                                    let eq_op = unsafe { *bytes_ptr.add(next_pc) };
-                                    if (eq_op == Opcode::StrictEq as u8
-                                        || eq_op == Opcode::StrictNotEq as u8)
-                                        && read_u32!(bytes_ptr, next_pc + 9) as usize == dst
-                                    {
-                                        let eq_dst = read_u32!(bytes_ptr, next_pc + 1) as usize;
-                                        let lhs_r = read_u32!(bytes_ptr, next_pc + 5) as usize;
-                                        let is_false = unsafe {
-                                            (*stack_ptr.add(rp + lhs_r)).as_boolean() == Some(false)
-                                        };
-                                        let res = if eq_op == Opcode::StrictEq as u8 {
-                                            is_false
-                                        } else {
-                                            !is_false
-                                        };
-                                        unsafe {
-                                            write_reg_cold(
-                                                stack_ptr.add(rp + eq_dst),
-                                                JsValue::new(res),
-                                            );
-                                        }
-                                        let j_pc = next_pc + 13;
-                                        if j_pc + 9 <= bytes_len {
-                                            let j_op = unsafe { *bytes_ptr.add(j_pc) };
-                                            if (j_op == Opcode::JumpIfFalse as u8
-                                                || j_op == Opcode::JumpIfTrue as u8)
-                                                && read_u32!(bytes_ptr, j_pc + 5) as usize == eq_dst
-                                            {
-                                                let take = if j_op == Opcode::JumpIfFalse as u8 {
-                                                    !res
-                                                } else {
-                                                    res
-                                                };
-                                                pc = if take {
-                                                    read_u32!(bytes_ptr, j_pc + 1) as usize
-                                                } else {
-                                                    j_pc + 9
-                                                };
-                                                continue;
-                                            }
-                                        }
-                                        pc = j_pc;
-                                        continue;
-                                    }
+                                    write_reg_cold(
+                                        self.vm.stack.stack.as_mut_ptr().add(rp + dst),
+                                        JsValue::new(false),
+                                    );
                                 }
                                 pc = next_pc;
                                 continue;
@@ -9343,7 +9443,6 @@ impl Context {
                                         {
                                             let move_dst =
                                                 read_u32!(bytes_ptr, next_pc + 1) as usize;
-                                            let is_null = result.is_null();
                                             let sp = self.vm.stack.stack.as_mut_ptr();
                                             unsafe {
                                                 write_reg_cold(sp.add(rp + move_dst), result);
@@ -9357,95 +9456,7 @@ impl Context {
                                                     }
                                                 }
                                             }
-                                            let after_m = next_pc + 9;
-                                            if after_m + 27 <= bytes_len
-                                                && unsafe { *bytes_ptr.add(after_m) }
-                                                    == Opcode::StoreNull as u8
-                                                && {
-                                                    let eq_op =
-                                                        unsafe { *bytes_ptr.add(after_m + 5) };
-                                                    eq_op == Opcode::StrictEq as u8
-                                                        || eq_op == Opcode::StrictNotEq as u8
-                                                }
-                                                && {
-                                                    let j_op =
-                                                        unsafe { *bytes_ptr.add(after_m + 18) };
-                                                    j_op == Opcode::JumpIfFalse as u8
-                                                        || j_op == Opcode::JumpIfTrue as u8
-                                                }
-                                                && read_u32!(bytes_ptr, after_m + 1)
-                                                    == read_u32!(bytes_ptr, after_m + 14)
-                                                && read_u32!(bytes_ptr, after_m + 10) as usize
-                                                    == move_dst
-                                                && read_u32!(bytes_ptr, after_m + 6)
-                                                    == read_u32!(bytes_ptr, after_m + 23)
-                                            {
-                                                let r_n =
-                                                    read_u32!(bytes_ptr, after_m + 1) as usize;
-                                                let eq_dst =
-                                                    read_u32!(bytes_ptr, after_m + 6) as usize;
-                                                let eq_op = unsafe { *bytes_ptr.add(after_m + 5) };
-                                                let j_op = unsafe { *bytes_ptr.add(after_m + 18) };
-                                                let res = if eq_op == Opcode::StrictEq as u8 {
-                                                    is_null
-                                                } else {
-                                                    !is_null
-                                                };
-                                                unsafe {
-                                                    write_reg_cold(
-                                                        sp.add(rp + r_n),
-                                                        JsValue::null(),
-                                                    );
-                                                    write_reg_cold(
-                                                        sp.add(rp + eq_dst),
-                                                        JsValue::new(res),
-                                                    );
-                                                }
-                                                let take = if j_op == Opcode::JumpIfFalse as u8 {
-                                                    !res
-                                                } else {
-                                                    res
-                                                };
-                                                pc = if take {
-                                                    read_u32!(bytes_ptr, after_m + 19) as usize
-                                                } else {
-                                                    after_m + 27
-                                                };
-                                                continue;
-                                            }
-                                            pc = after_m;
-                                            continue;
-                                        }
-                                        if trail_op == Opcode::Jump as u8
-                                            && unsafe {
-                                                (*code_block_ptr).collection_loop.is_none()
-                                                    && (*code_block_ptr).int_loops.is_none()
-                                            }
-                                        {
-                                            unsafe {
-                                                write_reg_cold(
-                                                    self.vm.stack.stack.as_mut_ptr().add(rp + dst),
-                                                    result,
-                                                );
-                                            }
-                                            let target = read_u32!(bytes_ptr, next_pc + 1) as usize;
-                                            if target <= next_pc {
-                                                safepoint!(safepoint_ticks);
-                                                if target < bytes_len
-                                                    && unsafe { *bytes_ptr.add(target) }
-                                                        == Opcode::IncrementLoopIteration as u8
-                                                    && loop_iter
-                                                        <= self
-                                                            .vm
-                                                            .runtime_limits
-                                                            .loop_iteration_limit()
-                                                {
-                                                    loop_iter = loop_iter.wrapping_add(1);
-                                                    pc = target + 1;
-                                                    continue;
-                                                }
-                                            }
-                                            pc = target;
+                                            pc = next_pc + 9;
                                             continue;
                                         }
                                     }
@@ -11188,399 +11199,27 @@ impl Context {
                                                                             None
                                                                         }
                                                                     }
-                                                                    LeafFastPath::IncGlobalAndReturnArgIfNotInstanceOf {
-                                                                        bind_idx: g_bind_u16,
-                                                                        ctor_ic,
-                                                                        body_pc,
-                                                                    } => {
-                                                                        let c_ic = unsafe {
-                                                                            cb.ic.get_unchecked(
-                                                                                usize::from(ctor_ic),
-                                                                            )
-                                                                        };
-                                                                        if c_ic
-                                                                            .is_absent_from_global_lexical(
-                                                                                &self
-                                                                                    .vm
-                                                                                    .frame()
-                                                                                    .realm,
-                                                                            )
-                                                                            && let Some((
-                                                                                _ctor_slot,
-                                                                                _proto_addr,
-                                                                                cached_lhs_shape,
-                                                                            )) = c_ic
-                                                                                .lookup_global_instanceof_fast(
-                                                                                    global_shape_addr,
-                                                                                    ic_epoch,
-                                                                                    &g_obj_ref
-                                                                                        .properties()
-                                                                                        .storage,
-                                                                                )
-                                                                            && cached_lhs_shape != 0
-                                                                            && let Some((
-                                                                                g_slot,
-                                                                                g_shape,
-                                                                                _,
-                                                                                _,
-                                                                            )) = resolve_global_var_slot(
-                                                                                self,
-                                                                                cb_ptr,
-                                                                                usize::from(g_bind_u16),
-                                                                                true,
-                                                                                std::ptr::null(),
-                                                                                ic_epoch,
-                                                                                &mut global_var_cache,
-                                                                            )
-                                                                            && g_shape == global_shape_addr
-                                                                            && !g_obj_ref.is_prototype()
-                                                                            && let Some(cur_i) = unsafe {
-                                                                                g_obj_ref
-                                                                                    .properties()
-                                                                                    .storage
-                                                                                    .get_unchecked(
-                                                                                        g_slot as usize,
-                                                                                    )
-                                                                            }
-                                                                            .as_i32()
-                                                                            && cur_i < i32::MAX
-                                                                        {
-                                                                            let a0 =
-                                                                                unsafe { &*ptr0 };
-                                                                            if !a0.is_object() {
-                                                                                let res = a0.clone();
-                                                                                let g_obj = self
-                                                                                    .vm
-                                                                                    .frame()
-                                                                                    .realm
-                                                                                    .global_object();
-                                                                                unsafe {
-                                                                                    g_obj.with_mut_fast(|obj| {
-                                                                                        *obj.properties_mut()
-                                                                                            .storage
-                                                                                            .get_unchecked_mut(g_slot as usize) =
-                                                                                            JsValue::new(cur_i + 1);
-                                                                                    });
-                                                                                }
-                                                                                Some(res)
-                                                                            } else if let Some(
-                                                                                a0_obj,
-                                                                            ) = a0
-                                                                                .as_object_borrowed()
-                                                                                && std::ptr::fn_addr_eq(
-                                                                                    a0_obj
-                                                                                        .vtable()
-                                                                                        .__get_prototype_of__,
-                                                                                    crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
-                                                                                        .__get_prototype_of__,
-                                                                                )
-                                                                                && unsafe {
-                                                                                    a0_obj
-                                                                                        .as_ref_fast()
-                                                                                        .shape()
-                                                                                        .to_addr_usize()
-                                                                                } == cached_lhs_shape
-                                                                            {
-                                                                                pending_inc_global = Some((
-                                                                                    g_slot as usize,
-                                                                                    cur_i + 1,
-                                                                                ));
-                                                                                guard_skip_pc =
-                                                                                    usize::from(body_pc);
-                                                                                None
-                                                                            } else {
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    }
-                                                                    LeafFastPath::GuardPairHeadEq {
-                                                                        first_arg,
-                                                                        ctor_ic,
-                                                                        prop_ic0,
-                                                                        prop_ic1,
-                                                                        not_first_pc,
-                                                                        match_pc,
-                                                                    } => {
-                                                                        let c_ic = unsafe {
-                                                                            cb.ic.get_unchecked(
-                                                                                usize::from(ctor_ic),
-                                                                            )
-                                                                        };
-                                                                        if c_ic
-                                                                            .is_absent_from_global_lexical(
-                                                                                &self
-                                                                                    .vm
-                                                                                    .frame()
-                                                                                    .realm,
-                                                                            )
-                                                                            && let Some((
-                                                                                _ctor_slot,
-                                                                                _proto_addr,
-                                                                                cached_lhs_shape,
-                                                                            )) = c_ic
-                                                                                .lookup_global_instanceof_fast(
-                                                                                    global_shape_addr,
-                                                                                    ic_epoch,
-                                                                                    &g_obj_ref
-                                                                                        .properties()
-                                                                                        .storage,
-                                                                                )
-                                                                            && cached_lhs_shape != 0
-                                                                        {
-                                                                            let undef =
-                                                                                JsValue::undefined(
-                                                                                );
-                                                                            let a0 =
-                                                                                unsafe { &*ptr0 };
-                                                                            let a1 = ptr1.map_or(
-                                                                                &undef,
-                                                                                |p| unsafe { &*p },
-                                                                            );
-                                                                            let (first_v, second_v) =
-                                                                                if first_arg == 0 {
-                                                                                    (a0, a1)
-                                                                                } else {
-                                                                                    (a1, a0)
-                                                                                };
-                                                                            let ord_get_proto =
-                                                                                crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
-                                                                                    .__get_prototype_of__;
-                                                                            if let Some(f_obj) =
-                                                                                first_v
-                                                                                    .as_object_borrowed()
-                                                                            {
-                                                                                let f_lo = unsafe {
-                                                                                    f_obj
-                                                                                        .as_ref_fast()
-                                                                                };
-                                                                                if std::ptr::fn_addr_eq(
-                                                                                    f_obj
-                                                                                        .vtable()
-                                                                                        .__get_prototype_of__,
-                                                                                    ord_get_proto,
-                                                                                ) && f_lo
-                                                                                    .shape()
-                                                                                    .to_addr_usize()
-                                                                                    == cached_lhs_shape
-                                                                                {
-                                                                                    if let Some(
-                                                                                        s_obj,
-                                                                                    ) = second_v
-                                                                                        .as_object_borrowed()
-                                                                                    {
-                                                                                        let s_lo = unsafe {
-                                                                                            s_obj.as_ref_fast()
-                                                                                        };
-                                                                                        if std::ptr::fn_addr_eq(
-                                                                                            s_obj.vtable().__get_prototype_of__,
-                                                                                            ord_get_proto,
-                                                                                        ) && s_lo.shape().to_addr_usize() == cached_lhs_shape
-                                                                                        {
-                                                                                            let (a0_lo, a1_lo) = if first_arg == 0 {
-                                                                                                (f_lo, s_lo)
-                                                                                            } else {
-                                                                                                (s_lo, f_lo)
-                                                                                            };
-                                                                                            let p_ic0 = unsafe {
-                                                                                                cb.ic.get_unchecked(usize::from(prop_ic0))
-                                                                                            };
-                                                                                            let p_ic1 = unsafe {
-                                                                                                cb.ic.get_unchecked(usize::from(prop_ic1))
-                                                                                            };
-                                                                                            if let (Some(s0), Some(s1)) = (
-                                                                                                p_ic0.lookup_own_data_slot(cached_lhs_shape, ic_epoch),
-                                                                                                p_ic1.lookup_own_data_slot(cached_lhs_shape, ic_epoch),
-                                                                                            ) {
-                                                                                                let v0 = unsafe {
-                                                                                                    a0_lo.properties().storage.get_unchecked(s0)
-                                                                                                };
-                                                                                                let v1 = unsafe {
-                                                                                                    a1_lo.properties().storage.get_unchecked(s1)
-                                                                                                };
-                                                                                                #[cfg(not(feature = "jsvalue-enum"))]
-                                                                                                let eq = if v0.is_object() || v0.is_symbol() || v0.is_null() || v0.is_undefined() || v0.is_boolean() {
-                                                                                                    v0.to_raw_bits() == v1.to_raw_bits()
-                                                                                                } else {
-                                                                                                    v0.strict_equals(v1)
-                                                                                                };
-                                                                                                #[cfg(feature = "jsvalue-enum")]
-                                                                                                let eq = v0.strict_equals(v1);
-                                                                                                if !eq {
-                                                                                                    Some(JsValue::new(false))
-                                                                                                } else {
-                                                                                                    guard_skip_pc = usize::from(match_pc);
-                                                                                                    None
-                                                                                                }
-                                                                                            } else {
-                                                                                                None
-                                                                                            }
-                                                                                        } else {
-                                                                                            try_exec_leaf_free_or_closure_vals(
-                                                                                                cb_ptr,
-                                                                                                std::ptr::null(),
-                                                                                                Some(a0),
-                                                                                                ptr1.map(|p| unsafe { &*p }),
-                                                                                                caller_realm_addr,
-                                                                                                ic_epoch,
-                                                                                                self,
-                                                                                            )
-                                                                                        }
-                                                                                    } else {
-                                                                                        Some(JsValue::new(false))
-                                                                                    }
-                                                                                } else {
-                                                                                    try_exec_leaf_free_or_closure_vals(
-                                                                                        cb_ptr,
-                                                                                        std::ptr::null(),
-                                                                                        Some(a0),
-                                                                                        ptr1.map(|p| unsafe { &*p }),
-                                                                                        caller_realm_addr,
-                                                                                        ic_epoch,
-                                                                                        self,
-                                                                                    )
-                                                                                }
-                                                                            } else {
-                                                                                // Non-object `first_v` is guaranteed not an instance
-                                                                                // of the default `OrdinaryHasInstance` constructor.
-                                                                                if let Some(ref meta) =
-                                                                                    cb.guard_pair_bind
-                                                                                    && !first_v
-                                                                                        .is_number()
-                                                                                {
-                                                                                    let meta_copy = **meta;
-                                                                                    if let Some(res) =
-                                                                                        try_exec_guard_pair_bind(
-                                                                                            self,
-                                                                                            cb_ptr,
-                                                                                            ctor_ic,
-                                                                                            meta_copy,
-                                                                                            first_v,
-                                                                                            second_v,
-                                                                                            caller_realm_addr,
-                                                                                            ic_epoch,
-                                                                                            &mut global_var_cache,
-                                                                                        )
-                                                                                    {
-                                                                                        ic_epoch = boa_gc::collection_epoch();
-                                                                                        Some(res)
-                                                                                    } else {
-                                                                                        guard_skip_pc =
-                                                                                            usize::from(
-                                                                                                not_first_pc,
-                                                                                            );
-                                                                                        None
-                                                                                    }
-                                                                                } else {
-                                                                                    guard_skip_pc =
-                                                                                        usize::from(
-                                                                                            not_first_pc,
-                                                                                        );
-                                                                                    None
-                                                                                }
-                                                                            }
-                                                                        } else {
-                                                                            try_exec_leaf_free_or_closure_vals(
-                                                                                cb_ptr,
-                                                                                std::ptr::null(),
-                                                                                Some(unsafe {
-                                                                                    &*ptr0
-                                                                                }),
-                                                                                ptr1.map(|p| unsafe {
-                                                                                    &*p
-                                                                                }),
-                                                                                caller_realm_addr,
-                                                                                ic_epoch,
-                                                                                self,
-                                                                            )
-                                                                        }
-                                                                    }
-                                                                    LeafFastPath::AssocSubstOrEnter {
-                                                                        term_arg,
-                                                                        ctor_ic,
-                                                                        body_pc,
-                                                                        ..
-                                                                    } => {
-                                                                        let t_ptr = if term_arg == 0 {
-                                                                            Some(ptr0)
-                                                                        } else {
-                                                                            ptr1
-                                                                        };
-                                                                        if let Some(tp) = t_ptr {
-                                                                            let tv = unsafe { &*tp };
-                                                                            if !tv.is_object() {
-                                                                                try_exec_leaf_free_or_closure_vals(
-                                                                                    cb_ptr,
-                                                                                    std::ptr::null(),
-                                                                                    Some(unsafe { &*ptr0 }),
-                                                                                    ptr1.map(|p| unsafe { &*p }),
-                                                                                    caller_realm_addr,
-                                                                                    ic_epoch,
-                                                                                    self,
-                                                                                )
-                                                                            } else {
-                                                                                let c_ic = unsafe {
-                                                                                    cb.ic.get_unchecked(
-                                                                                        usize::from(ctor_ic),
-                                                                                    )
-                                                                                };
-                                                                                if c_ic
-                                                                                    .is_absent_from_global_lexical(
-                                                                                        &self
-                                                                                            .vm
-                                                                                            .frame()
-                                                                                            .realm,
-                                                                                    )
-                                                                                    && let Some((
-                                                                                        _,
-                                                                                        _,
-                                                                                        cached_lhs_shape,
-                                                                                    )) = c_ic
-                                                                                        .lookup_global_instanceof_fast(
-                                                                                            global_shape_addr,
-                                                                                            ic_epoch,
-                                                                                            &g_obj_ref
-                                                                                                .properties()
-                                                                                                .storage,
-                                                                                        )
-                                                                                    && cached_lhs_shape != 0
-                                                                                    && let Some(t_obj) =
-                                                                                        tv.as_object_borrowed()
-                                                                                    && std::ptr::fn_addr_eq(
-                                                                                        t_obj
-                                                                                            .vtable()
-                                                                                            .__get_prototype_of__,
-                                                                                        crate::object::internal_methods::ORDINARY_INTERNAL_METHODS
-                                                                                            .__get_prototype_of__,
-                                                                                    )
-                                                                                    && unsafe {
-                                                                                        t_obj
-                                                                                            .as_ref_fast()
-                                                                                            .shape()
-                                                                                            .to_addr_usize()
-                                                                                    } == cached_lhs_shape
-                                                                                {
-                                                                                    guard_skip_pc =
-                                                                                        usize::from(body_pc);
-                                                                                }
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    }
-                                                                    _ => try_exec_leaf_free_or_closure_vals(
-                                                                        cb_ptr,
-                                                                        std::ptr::null(),
-                                                                        Some(unsafe { &*ptr0 }),
-                                                                        ptr1.map(|p| unsafe {
-                                                                            &*p
-                                                                        }),
-                                                                        caller_realm_addr,
-                                                                        ic_epoch,
+                                                                    _ => match try_exec_push_global_leaf(
                                                                         self,
-                                                                    ),
+                                                                        cb_ptr,
+                                                                        ptr0,
+                                                                        ptr1,
+                                                                        caller_realm_addr,
+                                                                        global_shape_addr,
+                                                                        &mut ic_epoch,
+                                                                        &mut global_var_cache,
+                                                                    ) {
+                                                                        PushGlobalLeafOutcome::Return(v) => Some(v),
+                                                                        PushGlobalLeafOutcome::EnterAt {
+                                                                            skip_pc,
+                                                                            pending_inc_global: pig,
+                                                                        } => {
+                                                                            guard_skip_pc = skip_pc;
+                                                                            pending_inc_global = pig;
+                                                                            None
+                                                                        }
+                                                                        PushGlobalLeafOutcome::None => None,
+                                                                    },
                                                                 };
                                                                 if let Some(leaf_res) = inline_leaf {
                                                                 let rd = peek_ret_dst!(
