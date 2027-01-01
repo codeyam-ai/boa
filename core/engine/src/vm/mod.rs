@@ -5282,47 +5282,6 @@ impl Context {
                     stack_size_limit: usize,
                     ic_epoch: &mut u64,
                 ) -> PushMethodResult {
-                    let obj_val = unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot) };
-                    let ic = unsafe { (&(*code_block_ptr).ic).get_unchecked(ic_idx) };
-                    let Some(obj_ref) = obj_val.as_object_borrowed() else {
-                        if obj_val.is_string() {
-                            let str_proto = ctx
-                                .vm
-                                .frame()
-                                .realm
-                                .intrinsics()
-                                .constructors()
-                                .string()
-                                .prototype();
-                            if let Some((slot, result)) = unsafe {
-                                str_proto.with_ref_fast(|obj| {
-                                    ic.get_value_fast(obj, *ic_epoch, &ctx.vm.megamorphic_cache)
-                                })
-                            } && (!slot.attributes.has_get() || !result.is_object())
-                            {
-                                let this_val =
-                                    unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot).clone() };
-                                ctx.vm.stack.stack.push(this_val);
-                                ctx.vm.stack.stack.push(result);
-                                return PushMethodResult::Done(op_end_pc);
-                            }
-                            if let Some(desc) = str_proto
-                                .borrow()
-                                .properties()
-                                .get(&crate::property::PropertyKey::String(ic.name.clone()))
-                                && let Some(val) = desc.value()
-                            {
-                                let result = val.clone();
-                                let this_val =
-                                    unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot).clone() };
-                                ctx.vm.stack.stack.push(this_val);
-                                ctx.vm.stack.stack.push(result);
-                                return PushMethodResult::Done(op_end_pc);
-                            }
-                        }
-                        return PushMethodResult::Miss;
-                    };
-
                     let next_b = if op_end_pc < bytes_len {
                         unsafe { *bytes_ptr.add(op_end_pc) }
                     } else {
@@ -5330,11 +5289,19 @@ impl Context {
                     };
 
                     #[cfg(not(feature = "jsvalue-enum"))]
-                    if next_b == Opcode::GetThisPropertyByName as u8
-                        || next_b == Opcode::GetThisProperty2 as u8
+                    if (next_b == Opcode::GetThisProperty2 as u8
                         || next_b == Opcode::GetPropertyByName as u8
+                        || (next_b == Opcode::GetThisPropertyByName as u8
+                            && op_end_pc + 14 < bytes_len
+                            && {
+                                let b2 = unsafe { *bytes_ptr.add(op_end_pc + 14) };
+                                b2 == Opcode::GetThisProperty2 as u8
+                                    || b2 == Opcode::GetPropertyByName as u8
+                                    || b2 == Opcode::GetThisPropertyByName as u8
+                            }))
+                        && unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot).is_object() }
                     {
-                        drop(obj_ref);
+                        let ic = unsafe { (&(*code_block_ptr).ic).get_unchecked(ic_idx) };
                         if let Some((leaf_res, next_pc)) =
                             collection_loop::try_exec_fused_method_call2_leaf(
                                 code_block_ptr,
@@ -5373,9 +5340,44 @@ impl Context {
                         }
                     }
 
-                    let Some(obj_ref) = (unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot) })
-                        .as_object_borrowed()
-                    else {
+                    let obj_val = unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot) };
+                    let ic = unsafe { (&(*code_block_ptr).ic).get_unchecked(ic_idx) };
+                    let Some(obj_ref) = obj_val.as_object_borrowed() else {
+                        if obj_val.is_string() {
+                            let str_proto = ctx
+                                .vm
+                                .frame()
+                                .realm
+                                .intrinsics()
+                                .constructors()
+                                .string()
+                                .prototype();
+                            if let Some((slot, result)) = unsafe {
+                                str_proto.with_ref_fast(|obj| {
+                                    ic.get_value_fast(obj, *ic_epoch, &ctx.vm.megamorphic_cache)
+                                })
+                            } && (!slot.attributes.has_get() || !result.is_object())
+                            {
+                                let this_val =
+                                    unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot).clone() };
+                                ctx.vm.stack.stack.push(this_val);
+                                ctx.vm.stack.stack.push(result);
+                                return PushMethodResult::Done(op_end_pc);
+                            }
+                            if let Some(desc) = str_proto
+                                .borrow()
+                                .properties()
+                                .get(&crate::property::PropertyKey::String(ic.name.clone()))
+                                && let Some(val) = desc.value()
+                            {
+                                let result = val.clone();
+                                let this_val =
+                                    unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot).clone() };
+                                ctx.vm.stack.stack.push(this_val);
+                                ctx.vm.stack.stack.push(result);
+                                return PushMethodResult::Done(op_end_pc);
+                            }
+                        }
                         return PushMethodResult::Miss;
                     };
 
