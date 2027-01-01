@@ -8359,21 +8359,25 @@ impl Context {
                                     }
                                     if next < l {
                                         safepoint!(safepoint_ticks);
-                                        if let Some(loops) =
-                                            unsafe { (*code_block_ptr).numeric_loops.as_deref() }
-                                            && let Some(next_pc) =
+                                        if unsafe { (*code_block_ptr).numeric_loops.is_some() } {
+                                            let env_tag = if cur_is_fast {
+                                                cur_env_ptr as usize
+                                            } else {
+                                                numeric_loop::ENV_TAG_SLOW_FRAME
+                                            };
+                                            if let Some(next_pc) =
                                                 numeric_loop::try_exec_numeric_loop(
-                                                    loops,
+                                                    self,
+                                                    code_block_ptr,
                                                     pc as u32,
-                                                    &mut self.vm.stack.stack,
                                                     rp,
                                                     &mut loop_iter,
-                                                    max,
-                                                    self.interrupt_hook.is_some(),
+                                                    env_tag,
                                                 )
-                                        {
-                                            pc = next_pc;
-                                            continue;
+                                            {
+                                                pc = next_pc;
+                                                continue;
+                                            }
                                         }
                                         if unsafe { (*code_block_ptr).int_loops.is_some() } {
                                             let env_tag = if cur_is_fast {
@@ -8424,21 +8428,25 @@ impl Context {
                                     }
                                     if next <= l {
                                         safepoint!(safepoint_ticks);
-                                        if let Some(loops) =
-                                            unsafe { (*code_block_ptr).numeric_loops.as_deref() }
-                                            && let Some(next_pc) =
+                                        if unsafe { (*code_block_ptr).numeric_loops.is_some() } {
+                                            let env_tag = if cur_is_fast {
+                                                cur_env_ptr as usize
+                                            } else {
+                                                numeric_loop::ENV_TAG_SLOW_FRAME
+                                            };
+                                            if let Some(next_pc) =
                                                 numeric_loop::try_exec_numeric_loop(
-                                                    loops,
+                                                    self,
+                                                    code_block_ptr,
                                                     pc as u32,
-                                                    &mut self.vm.stack.stack,
                                                     rp,
                                                     &mut loop_iter,
-                                                    max,
-                                                    self.interrupt_hook.is_some(),
+                                                    env_tag,
                                                 )
-                                        {
-                                            pc = next_pc;
-                                            continue;
+                                            {
+                                                pc = next_pc;
+                                                continue;
+                                            }
                                         }
                                         if unsafe { (*code_block_ptr).int_loops.is_some() } {
                                             let env_tag = if cur_is_fast {
@@ -8489,21 +8497,25 @@ impl Context {
                                     }
                                     if next > l {
                                         safepoint!(safepoint_ticks);
-                                        if let Some(loops) =
-                                            unsafe { (*code_block_ptr).numeric_loops.as_deref() }
-                                            && let Some(next_pc) =
+                                        if unsafe { (*code_block_ptr).numeric_loops.is_some() } {
+                                            let env_tag = if cur_is_fast {
+                                                cur_env_ptr as usize
+                                            } else {
+                                                numeric_loop::ENV_TAG_SLOW_FRAME
+                                            };
+                                            if let Some(next_pc) =
                                                 numeric_loop::try_exec_numeric_loop(
-                                                    loops,
+                                                    self,
+                                                    code_block_ptr,
                                                     pc as u32,
-                                                    &mut self.vm.stack.stack,
                                                     rp,
                                                     &mut loop_iter,
-                                                    max,
-                                                    self.interrupt_hook.is_some(),
+                                                    env_tag,
                                                 )
-                                        {
-                                            pc = next_pc;
-                                            continue;
+                                            {
+                                                pc = next_pc;
+                                                continue;
+                                            }
                                         }
                                         pc = target;
                                     } else {
@@ -8536,21 +8548,25 @@ impl Context {
                                     }
                                     if next >= l {
                                         safepoint!(safepoint_ticks);
-                                        if let Some(loops) =
-                                            unsafe { (*code_block_ptr).numeric_loops.as_deref() }
-                                            && let Some(next_pc) =
+                                        if unsafe { (*code_block_ptr).numeric_loops.is_some() } {
+                                            let env_tag = if cur_is_fast {
+                                                cur_env_ptr as usize
+                                            } else {
+                                                numeric_loop::ENV_TAG_SLOW_FRAME
+                                            };
+                                            if let Some(next_pc) =
                                                 numeric_loop::try_exec_numeric_loop(
-                                                    loops,
+                                                    self,
+                                                    code_block_ptr,
                                                     pc as u32,
-                                                    &mut self.vm.stack.stack,
                                                     rp,
                                                     &mut loop_iter,
-                                                    max,
-                                                    self.interrupt_hook.is_some(),
+                                                    env_tag,
                                                 )
-                                        {
-                                            pc = next_pc;
-                                            continue;
+                                            {
+                                                pc = next_pc;
+                                                continue;
+                                            }
                                         }
                                         pc = target;
                                     } else {
@@ -8560,80 +8576,23 @@ impl Context {
                                 }
                             }
                         }
-                        Opcode::LoopIncJumpIfLtBinding => {
-                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
-                            let c_r = read_u32!(bytes_ptr, pc + 5) as usize;
-                            let b_idx = read_u32!(bytes_ptr, pc + 9) as usize;
-                            let max = self.vm.runtime_limits.loop_iteration_limit();
-                            if loop_iter <= max {
-                                let locator = unsafe { &(*code_block_ptr).bindings[b_idx] };
-                                if !cur_is_fast
-                                    || matches!(
-                                        locator.scope(),
-                                        boa_ast::scope::BindingLocatorScope::GlobalDeclarative
-                                    )
-                                {
-                                    let c_i32 = unsafe {
-                                        self.vm.stack.stack.get_unchecked(rp + c_r).as_i32()
-                                    };
-                                    if let Some(c) = c_i32
-                                        && c < i32::MAX
-                                        && let Some(lim_val) = self.get_static_binding(locator)
-                                        && let Some(l) = lim_val.as_i32()
-                                    {
-                                        loop_iter = loop_iter.wrapping_add(1);
-                                        let next = c + 1;
-                                        unsafe {
-                                            *self.vm.stack.stack.get_unchecked_mut(rp + c_r) =
-                                                JsValue::new(next);
-                                        }
-                                        if next < l {
-                                            safepoint!(safepoint_ticks);
-                                            pc = target;
-                                        } else {
-                                            pc += 13;
-                                        }
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        Opcode::LoopIncJumpIfLeBinding => {
-                            let target = read_u32!(bytes_ptr, pc + 1) as usize;
-                            let c_r = read_u32!(bytes_ptr, pc + 5) as usize;
-                            let b_idx = read_u32!(bytes_ptr, pc + 9) as usize;
-                            let max = self.vm.runtime_limits.loop_iteration_limit();
-                            if loop_iter <= max {
-                                let locator = unsafe { &(*code_block_ptr).bindings[b_idx] };
-                                if !cur_is_fast
-                                    || matches!(
-                                        locator.scope(),
-                                        boa_ast::scope::BindingLocatorScope::GlobalDeclarative
-                                    )
-                                {
-                                    let c_i32 = unsafe {
-                                        self.vm.stack.stack.get_unchecked(rp + c_r).as_i32()
-                                    };
-                                    if let Some(c) = c_i32
-                                        && c < i32::MAX
-                                        && let Some(lim_val) = self.get_static_binding(locator)
-                                        && let Some(l) = lim_val.as_i32()
-                                    {
-                                        loop_iter = loop_iter.wrapping_add(1);
-                                        let next = c + 1;
-                                        unsafe {
-                                            *self.vm.stack.stack.get_unchecked_mut(rp + c_r) =
-                                                JsValue::new(next);
-                                        }
-                                        if next <= l {
-                                            safepoint!(safepoint_ticks);
-                                            pc = target;
-                                        } else {
-                                            pc += 13;
-                                        }
-                                        continue;
-                                    }
-                                }
+                        Opcode::LoopIncJumpIfLtBinding | Opcode::LoopIncJumpIfLeBinding => {
+                            let env_tag = if cur_is_fast {
+                                cur_env_ptr as usize
+                            } else {
+                                numeric_loop::ENV_TAG_SLOW_FRAME
+                            };
+                            if let Some(next_pc) = numeric_loop::exec_loop_inc_jump_binding(
+                                self,
+                                code_block_ptr,
+                                pc as u32,
+                                rp,
+                                &mut loop_iter,
+                                env_tag,
+                            ) {
+                                safepoint!(safepoint_ticks);
+                                pc = next_pc;
+                                continue;
                             }
                         }
                         Opcode::GetPropertyByName => {

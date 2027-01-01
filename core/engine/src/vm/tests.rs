@@ -1596,3 +1596,195 @@ fn int_loop_and_string_char_code_at_fast_paths() {
         TestAction::assert_eq("reassignOk", true),
     ]);
 }
+
+#[test]
+fn dense_array_closure_binding_clamp_and_branch_numeric_loops_preserve_semantics() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            // 1. Closure-captured LoopIncJumpIfLeBinding / LoopIncJumpIfLtBinding + GetName + DenseF64
+            function makeGrid(w, h) {
+                var width = w;
+                var height = h;
+                var rowSize = w + 2;
+                var size = (w + 2) * (h + 2);
+                function linSolve(x, x0, a, c) {
+                    var invC = 1 / c;
+                    for (var j = 1; j <= height; j++) {
+                        var lastRow = (j - 1) * rowSize;
+                        var currentRow = j * rowSize;
+                        var nextRow = (j + 1) * rowSize;
+                        var lastX = x[currentRow];
+                        ++currentRow;
+                        for (var i = 1; i <= width; i++)
+                            lastX = x[currentRow] = (x0[currentRow] + a * (lastX + x[++currentRow] + x[++lastRow] + x[++nextRow])) * invC;
+                    }
+                }
+                function advectClamp(d, d0, u, v, dt) {
+                    var Wdt0 = dt * width;
+                    var Hdt0 = dt * height;
+                    var Wp5 = width + 0.5;
+                    var Hp5 = height + 0.5;
+                    for (var j = 1; j <= height; j++) {
+                        var pos = j * rowSize;
+                        for (var i = 1; i <= width; i++) {
+                            var x = i - Wdt0 * u[++pos];
+                            var y = j - Hdt0 * v[pos];
+                            if (x < 0.5) x = 0.5;
+                            else if (x > Wp5) x = Wp5;
+                            var i0 = x | 0;
+                            var i1 = i0 + 1;
+                            if (y < 0.5) y = 0.5;
+                            else if (y > Hp5) y = Hp5;
+                            var j0 = y | 0;
+                            var j1 = j0 + 1;
+                            var s1 = x - i0;
+                            var s0 = 1 - s1;
+                            var t1 = y - j0;
+                            var t0 = 1 - t1;
+                            var row1 = j0 * rowSize;
+                            var row2 = j1 * rowSize;
+                            d[pos] = s0 * (t0 * d0[i0 + row1] + t1 * d0[i0 + row2])
+                                + s1 * (t0 * d0[i1 + row1] + t1 * d0[i1 + row2]);
+                        }
+                    }
+                }
+                function addFields(x, s, dt) {
+                    for (var i = 0; i < size; i++) x[i] += dt * s[i];
+                }
+                function resize(nw, nh) {
+                    width = nw;
+                    height = nh;
+                    rowSize = nw + 2;
+                    size = (nw + 2) * (nh + 2);
+                }
+                return { linSolve: linSolve, advectClamp: advectClamp, addFields: addFields, resize: resize, size: function () { return size; } };
+            }
+
+            var g = makeGrid(6, 6);
+            var n = g.size();
+            var xA = new Array(n), x0A = new Array(n), uA = new Array(n), vA = new Array(n), dA = new Array(n);
+            for (var k = 0; k < n; k++) { xA[k] = 0; x0A[k] = 0; uA[k] = 0; vA[k] = 0; dA[k] = 0; }
+            for (var k = 0; k < n; k++) {
+                xA[k] = (k % 7) * 0.25;
+                x0A[k] = (k % 5) * 0.5;
+                uA[k] = ((k % 3) - 1) * 1.5;
+                vA[k] = ((k % 4) - 2) * 0.75;
+            }
+            // Promote DenseI32 -> DenseF64 mid-loop in addFields and verify exact values
+            var ints = new Array(n);
+            for (var k = 0; k < n; k++) ints[k] = k;
+            g.addFields(ints, x0A, 0.25);
+            g.linSolve(xA, x0A, 1, 4);
+            g.advectClamp(dA, xA, uA, vA, 0.1);
+            var kernelOk = Number.isFinite(xA[10]) && Number.isFinite(dA[10]) && ints[1] === 1.125;
+
+            // 2. Closure binding reassignment observed by subsequent calls
+            g.resize(3, 3);
+            var small = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            var ones = small.slice().fill(1.5);
+            g.addFields(small, ones, 2.0);
+            var resizeOk = small[0] === 3.0 && small[24] === 3.0;
+
+            // 3. Aliased arrays (x === x0) preserve exact sequential read-after-write
+            function aliasAdd(a, b, len) {
+                for (var i = 1; i < len; i++) {
+                    a[i] = b[i - 1] + 0.5;
+                }
+            }
+            var al = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            aliasAdd(al, al, al.length);
+            var aliasOk = al[0] === 1.0 && al[1] === 1.5 && al[5] === 3.5;
+
+            // 4. Holey array + Array.prototype indexed property consultation
+            function sumDenseOrHoley(arr, len) {
+                var s = 0;
+                for (var i = 0; i < len; i++) {
+                    var v = arr[i];
+                    s += v === undefined ? 0 : v;
+                }
+                return s;
+            }
+            // Warm with dense array, then call with holey array when Array.prototype[2] exists
+            function sumDirect(arr, len) {
+                var s = 0;
+                for (var i = 0; i < len; i++) s += arr[i];
+                return s;
+            }
+            var denseArr = [1.5, 2.5, 3.5, 4.5];
+            var warmSum = sumDirect(denseArr, 4);
+            var holeyArr = new Array(4);
+            holeyArr[0] = 1.5;
+            holeyArr[1] = 2.5;
+            holeyArr[3] = 4.5;
+            Object.defineProperty(Array.prototype, "2", { value: 100.5, configurable: true });
+            var holeyProtoSum = sumDirect(holeyArr, 4);
+            delete Array.prototype[2];
+            var holeyNoProtoSum = sumDirect(holeyArr, 4);
+            var holeyOk = warmSum === 12.0 && holeyProtoSum === 109.0 && Number.isNaN(holeyNoProtoSum);
+
+            // 5. Frozen / non-writable array bails out and throws in strict mode
+            function writeStrict(arr, len) {
+                "use strict";
+                for (var i = 0; i < len; i++) arr[i] = i + 0.5;
+            }
+            var mut = [0.0, 0.0, 0.0, 0.0];
+            writeStrict(mut, 4);
+            var frozen = Object.freeze([1.0, 2.0, 3.0, 4.0]);
+            var frozenThrew = false;
+            try { writeStrict(frozen, 4); } catch (e) { frozenThrew = e instanceof TypeError; }
+            var frozenOk = mut[3] === 3.5 && frozenThrew && frozen[0] === 1.0;
+
+            // 6. Clamp edge cases: NaN, -0.0, +0.0, Infinity, -Infinity
+            function clampArr(arr, hi, len) {
+                for (var i = 0; i < len; i++) {
+                    var v = arr[i];
+                    if (v < 0.5) v = 0.5;
+                    else if (v > hi) v = hi;
+                    arr[i] = v;
+                }
+            }
+            var cArr = [-Infinity, -0.0, 0.25, 0.5, 2.5, 10.0, Infinity, NaN];
+            clampArr(cArr, 5.5, cArr.length);
+            var clampOk = cArr[0] === 0.5 && cArr[1] === 0.5 && cArr[2] === 0.5
+                && cArr[3] === 0.5 && cArr[4] === 2.5 && cArr[5] === 5.5
+                && cArr[6] === 5.5 && Number.isNaN(cArr[7]);
+
+            // 7. General forward if/else branch (non-clamp) in NumericLoop
+            function piecewise(arr, len) {
+                var sum = 0.0;
+                for (var i = 0; i < len; i++) {
+                    var v = arr[i];
+                    if (v < 0.0) {
+                        v = -v * 2.0;
+                    } else if (v <= 5.0) {
+                        v = v + 1.0;
+                    } else {
+                        v = v * 0.5;
+                    }
+                    arr[i] = v;
+                    sum += v;
+                }
+                return sum;
+            }
+            var pw = [-3.0, 0.0, 2.5, 10.0];
+            var pwSum = piecewise(pw, 4);
+            var branchOk = pw[0] === 6.0 && pw[1] === 1.0 && pw[2] === 3.5 && pw[3] === 5.0 && pwSum === 15.5;
+
+            // 8. DenseI32 storing -0.0 bails out and preserves -0.0
+            function storeNegZero(arr, val, len) {
+                for (var i = 0; i < len; i++) arr[i] = val;
+            }
+            var nz = [1, 2, 3, 4];
+            storeNegZero(nz, -0.0, 4);
+            var negZeroOk = Object.is(nz[0], -0.0) && Object.is(nz[3], -0.0);
+        "#}),
+        TestAction::assert_eq("kernelOk", true),
+        TestAction::assert_eq("resizeOk", true),
+        TestAction::assert_eq("aliasOk", true),
+        TestAction::assert_eq("holeyOk", true),
+        TestAction::assert_eq("frozenOk", true),
+        TestAction::assert_eq("clampOk", true),
+        TestAction::assert_eq("branchOk", true),
+        TestAction::assert_eq("negZeroOk", true),
+    ]);
+}
