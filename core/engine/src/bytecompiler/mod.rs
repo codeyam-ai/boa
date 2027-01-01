@@ -5589,6 +5589,22 @@ impl<'ctx> ByteCompiler<'ctx> {
             None
         };
 
+        let int_loops = if self.has_loop {
+            let numeric_backedges: Vec<u32> = numeric_loops
+                .as_deref()
+                .map_or_else(Vec::new, |ls| ls.iter().map(|l| l.backedge_pc).collect());
+            crate::vm::int_loop::try_compile_int_loops(
+                &bytecode,
+                register_count,
+                &bindings,
+                &ic,
+                &self.handlers,
+                &numeric_backedges,
+            )
+        } else {
+            None
+        };
+
         CodeBlock {
             length: self.length,
             register_count,
@@ -5600,6 +5616,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             collection_loop,
             int_expr,
             numeric_loops,
+            int_loops,
             graph_walk: self.graph_walk,
             leaf_ctor,
             this_mode: self.this_mode,

@@ -921,7 +921,9 @@ impl OrdinaryObject {
         {
             return context.vm.obj_to_string_slice_val.get();
         }
-        Self::obj_to_string_slice_fast_check_slow(context, ic_epoch, realm_addr, gshape, glex_slots, g_ic)
+        Self::obj_to_string_slice_fast_check_slow(
+            context, ic_epoch, realm_addr, gshape, glex_slots, g_ic,
+        )
     }
 
     #[cold]
@@ -936,7 +938,12 @@ impl OrdinaryObject {
     ) -> bool {
         let frame = context.vm.frame();
         let gobj = unsafe { frame.realm.global_object().as_ref_fast() };
-        let obj_ctor = frame.realm.intrinsics().constructors().object().constructor();
+        let obj_ctor = frame
+            .realm
+            .intrinsics()
+            .constructors()
+            .object()
+            .constructor();
         let g_val_ok = g_ic.is_absent_from_global_lexical(&frame.realm)
             && if let Some(gs) = g_ic.lookup_own_data_slot(gshape, ic_epoch) {
                 unsafe { gobj.properties().storage.get_unchecked(gs) }
@@ -1256,6 +1263,119 @@ impl OrdinaryObject {
         found
     }
 
+    /// Returns `Some(char_code_at_fn)` when `%String.prototype%.charCodeAt` is the unmodified
+    /// intrinsic `String::char_code_at`, cached per `(epoch, realm)`.
+    #[inline]
+    pub(crate) fn str_proto_char_code_at_if_intrinsic(context: &Context) -> Option<JsValue> {
+        let epoch = boa_gc::collection_epoch();
+        let realm_addr = context.vm.frame().realm.addr() as usize;
+        if context.vm.str_proto_char_code_at_epoch.get() == epoch
+            && context.vm.str_proto_char_code_at_realm.get() == realm_addr
+        {
+            return context.vm.str_proto_char_code_at_val.borrow().clone();
+        }
+        let found = Self::lookup_str_proto_intrinsic(
+            context,
+            js_string!("charCodeAt"),
+            crate::builtins::String::char_code_at,
+        );
+        context.vm.str_proto_char_code_at_epoch.set(epoch);
+        context.vm.str_proto_char_code_at_realm.set(realm_addr);
+        *context.vm.str_proto_char_code_at_val.borrow_mut() = found.clone();
+        found
+    }
+
+    /// Returns `true` when `%String.prototype%.charCodeAt` is the unmodified intrinsic
+    /// `String::char_code_at` (without cloning the function object on cache hit).
+    #[inline]
+    pub(crate) fn is_str_proto_char_code_at_intrinsic(context: &Context) -> bool {
+        let epoch = boa_gc::collection_epoch();
+        let realm_addr = context.vm.frame().realm.addr() as usize;
+        if context.vm.str_proto_char_code_at_epoch.get() == epoch
+            && context.vm.str_proto_char_code_at_realm.get() == realm_addr
+        {
+            return context.vm.str_proto_char_code_at_val.borrow().is_some();
+        }
+        Self::str_proto_char_code_at_if_intrinsic(context).is_some()
+    }
+
+    /// Returns `Some(char_at_fn)` when `%String.prototype%.charAt` is the unmodified
+    /// intrinsic `String::char_at`, cached per `(epoch, realm)`.
+    #[inline]
+    pub(crate) fn str_proto_char_at_if_intrinsic(context: &Context) -> Option<JsValue> {
+        let epoch = boa_gc::collection_epoch();
+        let realm_addr = context.vm.frame().realm.addr() as usize;
+        if context.vm.str_proto_char_at_epoch.get() == epoch
+            && context.vm.str_proto_char_at_realm.get() == realm_addr
+        {
+            return context.vm.str_proto_char_at_val.borrow().clone();
+        }
+        let found = Self::lookup_str_proto_intrinsic(
+            context,
+            js_string!("charAt"),
+            crate::builtins::String::char_at,
+        );
+        context.vm.str_proto_char_at_epoch.set(epoch);
+        context.vm.str_proto_char_at_realm.set(realm_addr);
+        *context.vm.str_proto_char_at_val.borrow_mut() = found.clone();
+        found
+    }
+
+    /// Returns `true` when `%String.prototype%.charAt` is the unmodified intrinsic
+    /// `String::char_at` (without cloning the function object on cache hit).
+    #[inline]
+    pub(crate) fn is_str_proto_char_at_intrinsic(context: &Context) -> bool {
+        let epoch = boa_gc::collection_epoch();
+        let realm_addr = context.vm.frame().realm.addr() as usize;
+        if context.vm.str_proto_char_at_epoch.get() == epoch
+            && context.vm.str_proto_char_at_realm.get() == realm_addr
+        {
+            return context.vm.str_proto_char_at_val.borrow().is_some();
+        }
+        Self::str_proto_char_at_if_intrinsic(context).is_some()
+    }
+
+    #[cold]
+    fn lookup_str_proto_intrinsic(
+        context: &Context,
+        name: JsString,
+        expected: crate::native_function::NativeFunctionPointer,
+    ) -> Option<JsValue> {
+        let native_call: fn(
+            &JsObject,
+            usize,
+            &mut crate::object::internal_methods::InternalMethodCallContext<'_>,
+        ) -> JsResult<crate::object::internal_methods::CallValue> =
+            crate::native_function::native_function_call;
+        let str_proto = context
+            .vm
+            .frame()
+            .realm
+            .intrinsics()
+            .constructors()
+            .string()
+            .prototype_ref();
+        let sp = str_proto.borrow();
+        sp.mark_as_prototype();
+        sp.properties()
+            .get(&PropertyKey::String(name))
+            .and_then(|d| d.value().cloned())
+            .filter(|v| {
+                v.as_object_borrowed().is_some_and(|fo| {
+                    std::ptr::fn_addr_eq(fo.vtable().__call__, native_call)
+                        && fo
+                            .downcast_ref::<crate::native_function::NativeFunctionObject>()
+                            .is_some_and(|nf| {
+                                nf.constructor.is_none()
+                                    && nf
+                                        .f
+                                        .as_fn_ptr()
+                                        .is_some_and(|p| std::ptr::fn_addr_eq(p, expected))
+                            })
+                })
+            })
+    }
+
     /// Parses a canonical ECMAScript array-index string (`"0"` or `[1-9][0-9]*` `< 2^32 - 1`).
     #[inline]
     pub(crate) fn parse_array_index_str(s: &JsString) -> Option<u32> {
@@ -1522,7 +1642,12 @@ impl OrdinaryObject {
                 }
             }
             if let Some(idx) = Self::parse_array_index_str(&s) {
-                return Some(obj.borrow().properties().indexed_properties.contains_key(idx));
+                return Some(
+                    obj.borrow()
+                        .properties()
+                        .indexed_properties
+                        .contains_key(idx),
+                );
             }
             {
                 let borrowed = obj.borrow();

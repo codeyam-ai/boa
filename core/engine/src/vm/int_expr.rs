@@ -786,7 +786,10 @@ pub(crate) fn i64_to_js_value(v: i64) -> JsValue {
 /// an [`IntExprProgram`], without cloning or touching any GC reference count.
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn extract_int_expr_cb(val: &JsValue, caller_realm_addr: usize) -> Option<*const CodeBlock> {
+pub(crate) fn extract_int_expr_cb(
+    val: &JsValue,
+    caller_realm_addr: usize,
+) -> Option<*const CodeBlock> {
     let func_obj = val.as_object_borrowed()?;
     let ordinary_call: fn(
         &crate::JsObject,
@@ -1104,6 +1107,17 @@ fn eval_int_expr_inner(
             }
         }
     }
+}
+
+/// Evaluates a call-free [`IntExprProgram`] directly on unboxed `i64` arguments.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) fn eval_int_expr_no_calls(
+    cb: &CodeBlock,
+    prog: &IntExprProgram,
+    args: &[i64],
+) -> Option<i64> {
+    eval_int_expr_inner(cb, prog, args, None, 0)
 }
 
 /// Evaluates an [`IntExprProgram`] on unboxed `i64` arguments.

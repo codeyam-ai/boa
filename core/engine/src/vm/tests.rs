@@ -1487,3 +1487,112 @@ fn collection_loop_branch_affine_filter_push_and_fused_method_leaf_semantics() {
         TestAction::assert_eq("guardsOk", true),
     ]);
 }
+
+#[test]
+fn int_loop_and_string_char_code_at_fast_paths() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            var chrsz = 8;
+            function safe_add(x, y) {
+                return ((x & 0xffffffff) + (y & 0xffffffff)) & 0xffffffff;
+            }
+            function rol(num, cnt) {
+                return (num << cnt) | (num >>> (32 - cnt));
+            }
+            function pick_k(t) {
+                return (t < 20) ? 1518500249 : (t < 40) ? 1859775393 : -1894007588;
+            }
+            function pack_str(str) {
+                var bin = Array();
+                var mask = (1 << chrsz) - 1;
+                for (var i = 0; i < str.length * chrsz; i += chrsz) {
+                    bin[i >> 5] |= (str.charCodeAt(i / chrsz) & mask) << (32 - chrsz - i % 32);
+                }
+                return bin;
+            }
+
+            // 1. Flat ASCII, rope-concatenated ASCII, and UTF-16 string packing stay dense & exact
+            var rope = "Two households, both alike in dignity.\n";
+            for (var r = 0; r < 4; r++) rope += rope;
+            var packed = pack_str(rope);
+            var packedAgain = pack_str(rope);
+            var ropeOk = packed.length === Math.ceil(rope.length / 4)
+                && packed[0] === packedAgain[0]
+                && packed[packed.length - 1] === packedAgain[packedAgain.length - 1]
+                && ((packed[0] >>> 24) & 0xff) === 84; // 'T'
+
+            // UTF-16 string with chrsz=16
+            chrsz = 16;
+            var u16 = "\u0102\u0304\u0506\u0708";
+            var u16Packed = pack_str(u16);
+            var u16Ok = u16Packed.length === 2
+                && u16Packed[0] === 0x01020304
+                && u16Packed[1] === 0x05060708;
+            chrsz = 8;
+
+            // 2. Branchy counted loop with nested IntExpr calls, GetByValImm, dense append, and hole bailout
+            function mix_block(x) {
+                var w = Array(80);
+                var a = 1732584193, b = -271733879, c = -1732584194, d = 271733878;
+                for (var j = 0; j < 80; j++) {
+                    if (j < 16) w[j] = x[j];
+                    else w[j] = rol(w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16], 1);
+                    var t = safe_add(safe_add(rol(a, 5), pick_k(j)), safe_add(d, w[j]));
+                    d = c; c = rol(b, 30); b = a; a = t;
+                }
+                return [a, b, c, d, w[79]];
+            }
+            var blk = [];
+            for (var k = 0; k < 16; k++) blk[k] = (k + 1) * 0x01020304;
+            var m1 = mix_block(blk);
+            var m2 = mix_block(blk);
+            // Hole in HoleyDenseI32 bails cleanly to interpreter
+            var holey = [1, 2, 3];
+            holey[15] = 42;
+            var mh = mix_block(holey);
+            var mixOk = m1[0] === m2[0] && m1[4] === m2[4] && typeof mh[0] === "number" && !Number.isNaN(mh[0]);
+
+            // 3. Aliased arrays (x === w) preserve exact read-after-write semantics
+            function alias_shift(a, b) {
+                for (var i = 1; i < 16; i++) {
+                    b[i] = safe_add(a[i - 1], 1);
+                }
+                return b[15];
+            }
+            var aliased = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            var aliasOk = alias_shift(aliased, aliased) === 16;
+
+            // 4. Direct CallMethod1 charCodeAt/charAt + String.prototype monkey-patch invalidation
+            function read_chars(s) {
+                var sum = 0;
+                var out = "";
+                for (var i = 0; i < s.length; i++) {
+                    sum += s.charCodeAt(i);
+                    out += s.charAt(i);
+                }
+                return out === s && sum > 0 && Number.isNaN(s.charCodeAt(-1)) && Number.isNaN(s.charCodeAt(s.length)) && s.charAt(s.length) === "";
+            }
+            var charFastOk = read_chars("abcdef") && read_chars("\u03b1\u03b2\u03b3");
+            var origCharCodeAt = String.prototype.charCodeAt;
+            String.prototype.charCodeAt = function () { return 42; };
+            var patchOk = "abc".charCodeAt(0) === 42 && pack_str("abcd")[0] === 0x2a2a2a2a;
+            String.prototype.charCodeAt = origCharCodeAt;
+            var restoreOk = "A".charCodeAt(0) === 65;
+
+            // 5. Global IntExpr callee reassignment invalidates IntLoop entry cache
+            var origSafeAdd = safe_add;
+            safe_add = function (x, y) { return (x - y) | 0; };
+            var mSub = mix_block(blk);
+            safe_add = origSafeAdd;
+            var reassignOk = mSub[0] !== m1[0];
+        "#}),
+        TestAction::assert_eq("ropeOk", true),
+        TestAction::assert_eq("u16Ok", true),
+        TestAction::assert_eq("mixOk", true),
+        TestAction::assert_eq("aliasOk", true),
+        TestAction::assert_eq("charFastOk", true),
+        TestAction::assert_eq("patchOk", true),
+        TestAction::assert_eq("restoreOk", true),
+        TestAction::assert_eq("reassignOk", true),
+    ]);
+}

@@ -253,6 +253,7 @@ impl FunctionCompiler {
             collection_loop: None,
             int_expr: None,
             numeric_loops: None,
+            int_loops: None,
             graph_walk: None,
             leaf_ctor: crate::vm::LeafCtorFastPath::default(),
             this_mode,

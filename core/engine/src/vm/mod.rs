@@ -52,6 +52,7 @@ mod completion_record;
 pub(crate) mod graph_walk;
 pub(crate) mod inline_cache;
 pub(crate) mod int_expr;
+pub(crate) mod int_loop;
 pub(crate) mod numeric_loop;
 mod runtime_limits;
 
@@ -194,6 +195,16 @@ pub struct Vm {
     pub(crate) str_proto_slice_epoch: std::cell::Cell<u64>,
     pub(crate) str_proto_slice_realm: std::cell::Cell<usize>,
     pub(crate) str_proto_slice_val: std::cell::Cell<bool>,
+
+    /// Epoch-keyed cache for `%String.prototype%.charCodeAt` being the intrinsic `String::char_code_at`.
+    pub(crate) str_proto_char_code_at_epoch: std::cell::Cell<u64>,
+    pub(crate) str_proto_char_code_at_realm: std::cell::Cell<usize>,
+    pub(crate) str_proto_char_code_at_val: std::cell::RefCell<Option<JsValue>>,
+
+    /// Epoch-keyed cache for `%String.prototype%.charAt` being the intrinsic `String::char_at`.
+    pub(crate) str_proto_char_at_epoch: std::cell::Cell<u64>,
+    pub(crate) str_proto_char_at_realm: std::cell::Cell<usize>,
+    pub(crate) str_proto_char_at_val: std::cell::RefCell<Option<JsValue>>,
 
     /// Epoch-keyed cache for core built-in prototypes having no `@@toStringTag`.
     pub(crate) builtin_protos_no_tag_epoch: std::cell::Cell<u64>,
@@ -643,6 +654,12 @@ impl Vm {
             str_proto_slice_epoch: std::cell::Cell::new(u64::MAX),
             str_proto_slice_realm: std::cell::Cell::new(0),
             str_proto_slice_val: std::cell::Cell::new(false),
+            str_proto_char_code_at_epoch: std::cell::Cell::new(u64::MAX),
+            str_proto_char_code_at_realm: std::cell::Cell::new(0),
+            str_proto_char_code_at_val: std::cell::RefCell::new(None),
+            str_proto_char_at_epoch: std::cell::Cell::new(u64::MAX),
+            str_proto_char_at_realm: std::cell::Cell::new(0),
+            str_proto_char_at_val: std::cell::RefCell::new(None),
             builtin_protos_no_tag_epoch: std::cell::Cell::new(u64::MAX),
             builtin_protos_no_tag_realm: std::cell::Cell::new(0),
             builtin_protos_no_tag_val: std::cell::Cell::new(false),
@@ -5022,7 +5039,59 @@ impl Context {
                         .to_addr_usize();
                     let ic = unsafe { &(*code_block_ptr).ic[ic_idx] };
                     let stack = &ctx.vm.stack.stack;
-                    let obj_ref = unsafe { stack.get_unchecked(obj_idx) }.as_object_borrowed()?;
+                    let obj_val = unsafe { stack.get_unchecked(obj_idx) };
+                    if let Some(s) = obj_val.as_string() {
+                        let pos_opt = {
+                            let arg = unsafe { stack.get_unchecked(arg_idx) };
+                            if let Some(i) = arg.as_i32() {
+                                Some(i64::from(i))
+                            } else if let Some(n) = arg.as_number_cheap() {
+                                if n.is_nan() {
+                                    Some(0)
+                                } else if n.is_finite() {
+                                    Some(n.trunc() as i64)
+                                } else {
+                                    Some(-1)
+                                }
+                            } else if arg.is_undefined() {
+                                Some(0)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(pos) = pos_opt {
+                            if ic.name == crate::js_str!("charCodeAt")
+                                && crate::builtins::OrdinaryObject::is_str_proto_char_code_at_intrinsic(ctx)
+                            {
+                                return Some(if pos >= 0 && (pos as usize) < s.len() {
+                                    JsValue::from(i32::from(unsafe {
+                                        s.code_unit_at(pos as usize).unwrap_unchecked()
+                                    }))
+                                } else {
+                                    JsValue::nan()
+                                });
+                            }
+                            if ic.name == crate::js_str!("charAt")
+                                && crate::builtins::OrdinaryObject::is_str_proto_char_at_intrinsic(
+                                    ctx,
+                                )
+                            {
+                                return Some(if pos >= 0 && (pos as usize) < s.len() {
+                                    let cu =
+                                        unsafe { s.code_unit_at(pos as usize).unwrap_unchecked() };
+                                    if cu < 128 {
+                                        crate::string::StaticJsStrings::ascii_char(cu as u8).into()
+                                    } else {
+                                        JsString::from(&[cu][..]).into()
+                                    }
+                                } else {
+                                    crate::js_string!().into()
+                                });
+                            }
+                        }
+                        return None;
+                    }
+                    let obj_ref = obj_val.as_object_borrowed()?;
                     let native_call: fn(
                         &JsObject,
                         usize,
@@ -5344,6 +5413,22 @@ impl Context {
                     let ic = unsafe { (&(*code_block_ptr).ic).get_unchecked(ic_idx) };
                     let Some(obj_ref) = obj_val.as_object_borrowed() else {
                         if obj_val.is_string() {
+                            let fast_str_fn = if ic.name == crate::js_str!("charCodeAt") {
+                                crate::builtins::OrdinaryObject::str_proto_char_code_at_if_intrinsic(
+                                    ctx,
+                                )
+                            } else if ic.name == crate::js_str!("charAt") {
+                                crate::builtins::OrdinaryObject::str_proto_char_at_if_intrinsic(ctx)
+                            } else {
+                                None
+                            };
+                            if let Some(str_fn) = fast_str_fn {
+                                let this_val =
+                                    unsafe { ctx.vm.stack.stack.get_unchecked(obj_slot).clone() };
+                                ctx.vm.stack.stack.push(this_val);
+                                ctx.vm.stack.stack.push(str_fn);
+                                return PushMethodResult::Done(op_end_pc);
+                            }
                             let str_proto = ctx
                                 .vm
                                 .frame()
@@ -7794,6 +7879,24 @@ impl Context {
                                         continue;
                                     }
                                 }
+                                if unsafe { (*code_block_ptr).int_loops.is_some() } && target < pc {
+                                    let env_tag = if cur_is_fast {
+                                        cur_env_ptr as usize
+                                    } else {
+                                        int_loop::ENV_TAG_SLOW_FRAME
+                                    };
+                                    if let Some(next_pc) = int_loop::try_exec_int_loop(
+                                        self,
+                                        code_block_ptr,
+                                        pc as u32,
+                                        rp,
+                                        &mut loop_iter,
+                                        env_tag,
+                                    ) {
+                                        pc = next_pc;
+                                        continue;
+                                    }
+                                }
                             }
                             pc = target;
                             continue;
@@ -8272,6 +8375,24 @@ impl Context {
                                             pc = next_pc;
                                             continue;
                                         }
+                                        if unsafe { (*code_block_ptr).int_loops.is_some() } {
+                                            let env_tag = if cur_is_fast {
+                                                cur_env_ptr as usize
+                                            } else {
+                                                int_loop::ENV_TAG_SLOW_FRAME
+                                            };
+                                            if let Some(next_pc) = int_loop::try_exec_int_loop(
+                                                self,
+                                                code_block_ptr,
+                                                pc as u32,
+                                                rp,
+                                                &mut loop_iter,
+                                                env_tag,
+                                            ) {
+                                                pc = next_pc;
+                                                continue;
+                                            }
+                                        }
                                         pc = target;
                                     } else {
                                         pc += 13;
@@ -8318,6 +8439,24 @@ impl Context {
                                         {
                                             pc = next_pc;
                                             continue;
+                                        }
+                                        if unsafe { (*code_block_ptr).int_loops.is_some() } {
+                                            let env_tag = if cur_is_fast {
+                                                cur_env_ptr as usize
+                                            } else {
+                                                int_loop::ENV_TAG_SLOW_FRAME
+                                            };
+                                            if let Some(next_pc) = int_loop::try_exec_int_loop(
+                                                self,
+                                                code_block_ptr,
+                                                pc as u32,
+                                                rp,
+                                                &mut loop_iter,
+                                                env_tag,
+                                            ) {
+                                                pc = next_pc;
+                                                continue;
+                                            }
                                         }
                                         pc = target;
                                     } else {

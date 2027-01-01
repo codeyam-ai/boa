@@ -38,6 +38,8 @@ pub(crate) struct RopeString {
     depth: u16,
     /// `true` when every leaf in this rope is Latin1.
     is_latin1: bool,
+    /// Cached raw data pointer once flattened, skipping the secondary `SequenceString` vtable hop.
+    flat_ptr: Cell<*const u8>,
     /// Unflattened children or cached flat [`JsString`].
     inner: UnsafeCell<RopeInner>,
 }
@@ -64,6 +66,7 @@ impl RopeString {
             refcount: Cell::new(1),
             depth,
             is_latin1,
+            flat_ptr: Cell::new(ptr::null()),
             inner: UnsafeCell::new(RopeInner::Concat { left, right }),
         });
 
@@ -271,10 +274,13 @@ fn rope_flatten(this: &RopeString) -> JsStr<'static> {
     let flat = unsafe { JsString::from_ptr(ptr.cast()) };
     // SAFETY: `flat` will live inside `this.inner` until `this` is dropped (refcount == 0).
     let flat_str = unsafe { flat.as_str().as_static() };
+    // SAFETY: `ptr.add(data_offset)` is the contiguous Latin1/UTF-16 buffer owned by `flat`.
+    let flat_data_ptr = unsafe { ptr.as_ptr().add(data_offset) }.cast_const();
 
     // SAFETY: `RopeString` is `!Sync`, no references into `this.inner` are alive here,
     // and once transitioned to `RopeInner::Flat`, `this.inner` is never mutated again.
     let old = unsafe { std::mem::replace(&mut *this.inner.get(), RopeInner::Flat(flat)) };
+    this.flat_ptr.set(flat_data_ptr);
     drop_rope_inner(old);
 
     flat_str
@@ -313,11 +319,21 @@ fn rope_drop(vtable: NonNull<JsStringVTable>) {
 fn rope_as_str(vtable: NonNull<JsStringVTable>) -> JsStr<'static> {
     // SAFETY: `vtable` belongs to a valid `RopeString`.
     let this: &RopeString = unsafe { vtable.cast().as_ref() };
-    // SAFETY: `RopeString` is `!Sync`; once `Flat`, `inner` is immutable until drop.
-    unsafe {
-        if let RopeInner::Flat(ref flat) = *this.inner.get() {
-            return flat.as_str().as_static();
-        }
+    let flat_ptr = this.flat_ptr.get();
+    if !flat_ptr.is_null() {
+        return if this.is_latin1 {
+            // SAFETY: `flat_ptr` is populated only after `RopeInner::Flat(flat)` is stored
+            // and points to `this.vtable.len` contiguous Latin1 bytes for the lifetime of `this`.
+            let slice = unsafe { std::slice::from_raw_parts(flat_ptr, this.vtable.len) };
+            JsStr::latin1(slice)
+        } else {
+            // SAFETY: `flat_ptr` is populated only after `RopeInner::Flat(flat)` is stored
+            // and points to `this.vtable.len` contiguous UTF-16 code units for the lifetime of `this`.
+            #[allow(clippy::cast_ptr_alignment)]
+            let slice =
+                unsafe { std::slice::from_raw_parts(flat_ptr.cast::<u16>(), this.vtable.len) };
+            JsStr::utf16(slice)
+        };
     }
     rope_flatten(this)
 }
