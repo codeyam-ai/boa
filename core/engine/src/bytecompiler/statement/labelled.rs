@@ -7,25 +7,37 @@ use boa_ast::{
 impl ByteCompiler<'_> {
     /// Compile a [`Labelled`] `boa_ast` node
     pub(crate) fn compile_labelled(&mut self, labelled: &Labelled, use_expr: bool) {
-        let labelled_loc = self.next_opcode_location();
-        self.push_labelled_control_info(labelled.label(), labelled_loc, use_expr);
+        let mut labels = Vec::new();
+        let mut current = labelled;
+        loop {
+            let label = current.label();
+            let labelled_loc = self.next_opcode_location();
+            self.push_labelled_control_info(label, labelled_loc, use_expr);
+            labels.push(label);
 
-        match labelled.item() {
+            if let LabelledItem::Statement(Statement::Labelled(inner)) = current.item() {
+                current = inner;
+            } else {
+                break;
+            }
+        }
+
+        match current.item() {
             LabelledItem::Statement(stmt) => match stmt {
                 Statement::ForLoop(for_loop) => {
-                    self.compile_for_loop(for_loop, Some(labelled.label()), use_expr);
+                    self.compile_for_loop(for_loop, &labels, use_expr);
                 }
                 Statement::ForInLoop(for_in_loop) => {
-                    self.compile_for_in_loop(for_in_loop, Some(labelled.label()), use_expr);
+                    self.compile_for_in_loop(for_in_loop, &labels, use_expr);
                 }
                 Statement::ForOfLoop(for_of_loop) => {
-                    self.compile_for_of_loop(for_of_loop, Some(labelled.label()), use_expr);
+                    self.compile_for_of_loop(for_of_loop, &labels, use_expr);
                 }
                 Statement::WhileLoop(while_loop) => {
-                    self.compile_while_loop(while_loop, Some(labelled.label()), use_expr);
+                    self.compile_while_loop(while_loop, &labels, use_expr);
                 }
                 Statement::DoWhileLoop(do_while_loop) => {
-                    self.compile_do_while_loop(do_while_loop, Some(labelled.label()), use_expr);
+                    self.compile_do_while_loop(do_while_loop, &labels, use_expr);
                 }
                 stmt => self.compile_stmt(stmt, use_expr, true),
             },
@@ -36,6 +48,8 @@ impl ByteCompiler<'_> {
             }
         }
 
-        self.pop_labelled_control_info();
+        for _ in 0..labels.len() {
+            self.pop_labelled_control_info();
+        }
     }
 }

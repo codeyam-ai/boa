@@ -23,12 +23,7 @@ use crate::{
 };
 
 impl ByteCompiler<'_> {
-    pub(crate) fn compile_for_loop(
-        &mut self,
-        for_loop: &ForLoop,
-        label: Option<Sym>,
-        use_expr: bool,
-    ) {
+    pub(crate) fn compile_for_loop(&mut self, for_loop: &ForLoop, labels: &[Sym], use_expr: bool) {
         self.has_loop = true;
         let using_kind = match for_loop.init() {
             Some(ForLoopInitializer::Lexical(decl)) => decl.declaration().using_kind(),
@@ -52,7 +47,7 @@ impl ByteCompiler<'_> {
 
             self.compile_with_dispose_scope(use_expr, is_async, |compiler| {
                 compiler.compile_lexical_decl(decl.declaration());
-                compiler.compile_for_loop_body(for_loop, label, use_expr, None);
+                compiler.compile_for_loop_body(for_loop, labels, use_expr, None);
             });
 
             if let Some(outer_scope_local) = outer_scope_local {
@@ -108,7 +103,7 @@ impl ByteCompiler<'_> {
             }
         }
 
-        self.compile_for_loop_body(for_loop, label, use_expr, let_binding_indices);
+        self.compile_for_loop_body(for_loop, labels, use_expr, let_binding_indices);
 
         if let Some(outer_scope_local) = outer_scope_local {
             self.lexical_scope = outer_scope_local;
@@ -119,7 +114,7 @@ impl ByteCompiler<'_> {
     fn compile_for_loop_body(
         &mut self,
         for_loop: &ForLoop,
-        label: Option<Sym>,
+        labels: &[Sym],
         use_expr: bool,
         let_binding_indices: Option<(Vec<BindingKind>, Option<u32>)>,
     ) {
@@ -133,7 +128,7 @@ impl ByteCompiler<'_> {
         // into a single entry guard plus a fused `Loop{Inc,Dec}JumpIf*` tail superinstruction.
         if !self.in_with
             && !matches!(let_binding_indices, Some((_, Some(_))))
-            && self.try_compile_fused_for_loop_body(for_loop, label, use_expr, hoisted.as_ref())
+            && self.try_compile_fused_for_loop_body(for_loop, labels, use_expr, hoisted.as_ref())
         {
             if let Some(hoisted) = hoisted {
                 self.register_allocator.dealloc(hoisted.register);
@@ -168,7 +163,7 @@ impl ByteCompiler<'_> {
 
         self.current_jump_control_mut()
             .expect("jump_control must exist as it was just pushed")
-            .set_label(label);
+            .set_labels(labels);
         self.current_jump_control_mut()
             .expect("jump_control must exist as it was just pushed")
             .set_start_address(start_address);
@@ -222,7 +217,7 @@ impl ByteCompiler<'_> {
     fn try_compile_fused_for_loop_body(
         &mut self,
         for_loop: &ForLoop,
-        label: Option<Sym>,
+        labels: &[Sym],
         use_expr: bool,
         hoisted: Option<&HoistedOperand>,
     ) -> bool {
@@ -317,7 +312,7 @@ impl ByteCompiler<'_> {
 
         self.current_jump_control_mut()
             .expect("jump_control must exist as it was just pushed")
-            .set_label(label);
+            .set_labels(labels);
 
         let exit_index = match fused_limit {
             FusedLimit::Reg(limit_op) => {
@@ -519,7 +514,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_for_in_loop(
         &mut self,
         for_in_loop: &ForInLoop,
-        label: Option<Sym>,
+        labels: &[Sym],
         use_expr: bool,
     ) {
         self.has_loop = true;
@@ -546,7 +541,7 @@ impl ByteCompiler<'_> {
         self.register_allocator.dealloc(value);
 
         let start_address = self.next_opcode_location();
-        self.push_loop_control_info_for_of_in_loop(label, start_address, use_expr);
+        self.push_loop_control_info_for_of_in_loop(labels, start_address, use_expr);
         self.bytecode.emit_increment_loop_iteration();
 
         self.bytecode.emit_iterator_next();
@@ -638,7 +633,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_for_of_loop(
         &mut self,
         for_of_loop: &ForOfLoop,
-        label: Option<Sym>,
+        labels: &[Sym],
         use_expr: bool,
     ) {
         self.has_loop = true;
@@ -657,9 +652,9 @@ impl ByteCompiler<'_> {
 
         let start_address = self.next_opcode_location();
         if for_of_loop.r#await() {
-            self.push_loop_control_info_for_await_of_loop(label, start_address, use_expr);
+            self.push_loop_control_info_for_await_of_loop(labels, start_address, use_expr);
         } else {
-            self.push_loop_control_info_for_of_in_loop(label, start_address, use_expr);
+            self.push_loop_control_info_for_of_in_loop(labels, start_address, use_expr);
         }
         self.bytecode.emit_increment_loop_iteration();
 
@@ -858,7 +853,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_while_loop(
         &mut self,
         while_loop: &WhileLoop,
-        label: Option<Sym>,
+        labels: &[Sym],
         use_expr: bool,
     ) {
         self.has_loop = true;
@@ -867,7 +862,7 @@ impl ByteCompiler<'_> {
 
         let start_address = self.next_opcode_location();
         self.bytecode.emit_increment_loop_iteration();
-        self.push_loop_control_info(label, start_address, use_expr);
+        self.push_loop_control_info(labels, start_address, use_expr);
 
         let exit = self.compile_condition_and_branch(while_loop.condition(), hoisted.as_ref());
 
@@ -886,7 +881,7 @@ impl ByteCompiler<'_> {
     pub(crate) fn compile_do_while_loop(
         &mut self,
         do_while_loop: &DoWhileLoop,
-        label: Option<Sym>,
+        labels: &[Sym],
         use_expr: bool,
     ) {
         self.has_loop = true;
@@ -897,7 +892,7 @@ impl ByteCompiler<'_> {
 
         let start_address = self.next_opcode_location();
 
-        self.push_loop_control_info(label, start_address, use_expr);
+        self.push_loop_control_info(labels, start_address, use_expr);
 
         let condition_label_address = self.next_opcode_location();
         self.bytecode.emit_increment_loop_iteration();

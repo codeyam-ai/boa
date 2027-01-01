@@ -359,3 +359,11 @@ fn reject_const_no_init_for_loop() {
 fn reject_for_await_in_loop() {
     check_invalid_script("for await (x in [1,2,3]);");
 }
+
+/// Checks rejection of trailing comma after object rest element in for-of/for-in assignment patterns.
+#[test]
+fn reject_object_rest_trailing_comma_in_for_in_of() {
+    check_invalid_script("var rest; for ({...rest,} of [{}]) ;");
+    check_invalid_script("var rest; for ({...rest,} in [{}]) ;");
+    check_invalid_script("var rest; ({...rest,} = {});");
+}

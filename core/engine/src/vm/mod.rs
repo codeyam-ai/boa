@@ -1404,6 +1404,37 @@ impl Context {
             }
 
             #[inline]
+            fn is_es6_tail_call_at(
+                caller_cb: &CodeBlock,
+                bytes_ptr: *const u8,
+                bytes_len: usize,
+                call_pc: usize,
+                next_pc: usize,
+                flags: CallFrameFlags,
+            ) -> bool {
+                if !caller_cb.flags.get().contains(CodeBlockFlags::STRICT)
+                    || flags.intersects(
+                        CallFrameFlags::CONSTRUCT
+                            | CallFrameFlags::EXIT_EARLY
+                            | CallFrameFlags::REUSE_ON_RETURN,
+                    )
+                {
+                    return false;
+                }
+                if !(next_pc + 10 <= bytes_len
+                    && unsafe { *bytes_ptr.add(next_pc) } == Opcode::PopIntoRegister as u8
+                    && unsafe { *bytes_ptr.add(next_pc + 5) } == Opcode::ReturnValue as u8
+                    && unsafe { bytes_ptr.add(next_pc + 1).cast::<u32>().read_unaligned() }
+                        == unsafe { bytes_ptr.add(next_pc + 6).cast::<u32>().read_unaligned() })
+                {
+                    return false;
+                }
+                !caller_cb.handlers.iter().any(|h| {
+                    (h.start.as_u32() as usize) <= call_pc && call_pc < (h.end.as_u32() as usize)
+                })
+            }
+
+            #[inline]
             fn extract_fast_ordinary_or_closure(
                 func_val: &JsValue,
                 caller_realm_addr: usize,
@@ -4963,7 +4994,7 @@ impl Context {
                 let caller_realm_addr = self.vm.frame().realm.addr() as usize;
                 let recursion_limit = self.vm.runtime_limits.recursion_limit();
                 let stack_size_limit = self.vm.runtime_limits.stack_size_limit();
-                let base_frame_depth = (self.vm.frames.len() - 1) + self.vm.host_call_depth;
+                let mut base_frame_depth = (self.vm.frames.len() - 1) + self.vm.host_call_depth;
                 let (
                     mut fp,
                     mut rp,
@@ -10490,6 +10521,14 @@ impl Context {
                                                                         <= stack_size_limit
                                                                     && (!cur_is_fast
                                                                         || !fast_frames.is_full())
+                                                                    && !is_es6_tail_call_at(
+                                                                        unsafe { &*code_block_ptr },
+                                                                        bytes_ptr,
+                                                                        bytes_len,
+                                                                        call_next_pc - 5,
+                                                                        call_next_pc,
+                                                                        flags,
+                                                                    )
                                                                 {
                                                                     let param_count = cb
                                                                         .simple_param_count
@@ -13289,12 +13328,30 @@ impl Context {
                                     }
                                     continue;
                                 }
+                                let is_es6_tail_call = is_es6_tail_call_at(
+                                    unsafe { &*code_block_ptr },
+                                    bytes_ptr,
+                                    bytes_len,
+                                    pc,
+                                    next_pc,
+                                    flags,
+                                );
                                 let depth =
                                     base_frame_depth + fast_frames.len() + usize::from(cur_is_fast);
-                                if depth < recursion_limit
+                                let can_tail_replace = is_es6_tail_call
+                                    && (cur_is_fast
+                                        || (self.vm.frames.len() > 1
+                                            && self.vm.frames[self.vm.frames.len() - 2].realm.addr()
+                                                as usize
+                                                == caller_realm_addr
+                                            && fast_locators.is_empty()))
+                                    && fp + 2 + call_args + cb.register_count as usize
+                                        <= stack_size_limit;
+                                let can_normal_fast = !can_tail_replace
+                                    && depth < recursion_limit
                                     && stack_len + cb.register_count as usize <= stack_size_limit
-                                    && (!cur_is_fast || !fast_frames.is_full())
-                                {
+                                    && (!cur_is_fast || !fast_frames.is_full());
+                                if can_tail_replace || can_normal_fast {
                                     let is_lexical = cb.this_mode
                                         == crate::builtins::function::ThisMode::Lexical;
                                     let is_strict = cb.flags.get().contains(CodeBlockFlags::STRICT);
@@ -13316,6 +13373,105 @@ impl Context {
                                         }
                                     };
                                     if let Some(new_flags) = callee_flags {
+                                        if can_tail_replace {
+                                            if cur_is_fast {
+                                                if !fast_iterators.is_empty() {
+                                                    let cur_depth = (fast_frames.len() + 1) as u16;
+                                                    while fast_iterators
+                                                        .last()
+                                                        .is_some_and(|(d, _)| *d >= cur_depth)
+                                                    {
+                                                        if let Some((_, mut it)) =
+                                                            fast_iterators.pop()
+                                                        {
+                                                            it.recycle_fast_for_in(&self.vm);
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                let popped =
+                                                    self.vm.frames.pop().expect("frame must exist");
+                                                base_frame_depth -= 1;
+                                                ret_dst = if popped.direct_ret_dst
+                                                    == CallFrame::DIRECT_RET_STACK
+                                                {
+                                                    RET_TO_STACK
+                                                } else if popped.direct_ret_dst
+                                                    == CallFrame::DIRECT_RET_DISCARD
+                                                {
+                                                    RET_DIRECT_DISCARD
+                                                } else {
+                                                    RET_DIRECT_REG_BIT | popped.direct_ret_dst
+                                                };
+                                                cur_is_fast = true;
+                                            }
+                                            if !self.vm.return_value.is_undefined() {
+                                                unsafe {
+                                                    write_reg_cold(
+                                                        &raw mut self.vm.return_value,
+                                                        JsValue::undefined(),
+                                                    );
+                                                }
+                                            }
+                                            let total_slots = 2 + call_args;
+                                            if base > fp {
+                                                let ptr = self.vm.stack.stack.as_mut_ptr();
+                                                for i in 0..total_slots {
+                                                    unsafe {
+                                                        let val = std::mem::replace(
+                                                            &mut *ptr.add(base + i),
+                                                            JsValue::undefined(),
+                                                        );
+                                                        write_reg_cold(ptr.add(fp + i), val);
+                                                    }
+                                                }
+                                                unsafe {
+                                                    fast_truncate_stack(
+                                                        &mut self.vm.stack.stack,
+                                                        fp + total_slots,
+                                                    );
+                                                }
+                                            }
+                                            let new_rp = fp + total_slots;
+                                            fast_push_undefineds(
+                                                &mut self.vm.stack.stack,
+                                                cb.register_count as usize,
+                                            );
+                                            let param_count = cb.simple_param_count as usize;
+                                            let entry_pc = if param_count > 0 {
+                                                let n = call_args.min(param_count);
+                                                let stack_ptr = self.vm.stack.stack.as_mut_ptr();
+                                                for i in 0..n {
+                                                    let r = cb.simple_param_regs[i] as usize;
+                                                    unsafe {
+                                                        let arg = std::mem::replace(
+                                                            &mut *stack_ptr.add(fp + 2 + i),
+                                                            JsValue::undefined(),
+                                                        );
+                                                        std::ptr::write(
+                                                            stack_ptr.add(new_rp + r),
+                                                            arg,
+                                                        );
+                                                    }
+                                                }
+                                                param_count * 9
+                                            } else {
+                                                0
+                                            };
+                                            this_slot = fp;
+                                            rp = new_rp;
+                                            arg_count = call_args;
+                                            pc = entry_pc;
+                                            loop_iter = 0;
+                                            flags = new_flags;
+                                            code_block_ptr = cb_ptr;
+                                            cur_func_bits = crate::value::RawJsValueBits::EMPTY;
+                                            cur_env_ptr = callee_env_ptr;
+                                            let bytes = &cb.bytecode.bytes;
+                                            bytes_ptr = bytes.as_ptr();
+                                            bytes_len = bytes.len();
+                                            continue;
+                                        }
                                         let allow_tail = cur_is_fast
                                             && !flags.contains(CallFrameFlags::CONSTRUCT);
                                         let callee_ret_dst = peek_ret_dst_tail!(

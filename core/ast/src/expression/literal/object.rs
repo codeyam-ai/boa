@@ -38,10 +38,19 @@ use core::{fmt::Write as _, ops::ControlFlow};
 /// [primitive]: https://developer.mozilla.org/en-US/docs/Glossary/primitive
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ObjectLiteral {
     properties: Box<[PropertyDefinition]>,
     span: Span,
+    #[cfg_attr(feature = "serde", serde(default))]
+    has_trailing_comma_after_spread: bool,
+}
+
+impl PartialEq for ObjectLiteral {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.properties == other.properties && self.span == other.span
+    }
 }
 
 impl ObjectLiteral {
@@ -55,7 +64,16 @@ impl ObjectLiteral {
         Self {
             properties: properties.into(),
             span,
+            has_trailing_comma_after_spread: false,
         }
+    }
+
+    /// Marks whether a trailing comma appeared after a trailing spread property.
+    #[inline]
+    #[must_use]
+    pub const fn with_trailing_comma_after_spread(mut self, value: bool) -> Self {
+        self.has_trailing_comma_after_spread = value;
+        self
     }
 
     /// Gets the object literal properties
@@ -181,6 +199,9 @@ impl ObjectLiteral {
                     _ => return None,
                 },
                 PropertyDefinition::SpreadObject(spread) => {
+                    if self.has_trailing_comma_after_spread || i + 1 != self.properties.len() {
+                        return None;
+                    }
                     match spread {
                         Expression::Identifier(ident) => {
                             bindings.push(ObjectPatternElement::RestProperty { ident: *ident });
@@ -191,9 +212,6 @@ impl ObjectLiteral {
                             });
                         }
                         _ => return None,
-                    }
-                    if i + 1 != self.properties.len() {
-                        return None;
                     }
                 }
                 PropertyDefinition::MethodDefinition(_) => return None,

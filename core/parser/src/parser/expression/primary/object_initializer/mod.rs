@@ -85,11 +85,13 @@ where
 
         let mut has_proto = false;
         let mut duplicate_proto_position = None;
+        let mut has_trailing_comma = false;
 
         let end = loop {
             if let Some(token) = cursor.next_if(Punctuator::CloseBlock, interner)? {
                 break token.span().end();
             }
+            has_trailing_comma = false;
 
             let position = cursor.peek(0, interner).or_abrupt()?.span().start();
 
@@ -121,6 +123,7 @@ where
                     "object literal",
                 ));
             }
+            has_trailing_comma = true;
         };
 
         if let Some(position) = duplicate_proto_position
@@ -135,8 +138,14 @@ where
             ));
         }
 
+        let trailing_comma_after_spread = has_trailing_comma
+            && matches!(
+                elements.last(),
+                Some(PropertyDefinitionNode::SpreadObject(_))
+            );
         let start = open_block_token.span().start();
-        Ok(literal::ObjectLiteral::new(elements, Span::new(start, end)))
+        Ok(literal::ObjectLiteral::new(elements, Span::new(start, end))
+            .with_trailing_comma_after_spread(trailing_comma_after_spread))
     }
 }
 

@@ -16,7 +16,7 @@ use crate::{
 };
 use bitflags::bitflags;
 use boa_interner::Sym;
-use thin_vec::thin_vec;
+use thin_vec::{ThinVec, thin_vec};
 
 /// An actions to be performed for the local control flow.
 #[derive(Debug, Clone, Copy)]
@@ -229,7 +229,7 @@ impl JumpRecord {
 /// Boa's `ByteCompiler` jump information tracking struct.
 #[derive(Debug)]
 pub(crate) struct JumpControlInfo {
-    label: Option<Sym>,
+    labels: ThinVec<Sym>,
     start_address: Address,
     pub(crate) flags: JumpControlInfoFlags,
     pub(crate) jumps: Vec<JumpRecord>,
@@ -267,7 +267,7 @@ bitflags! {
 impl JumpControlInfo {
     fn new(current_open_environments_count: u32) -> Self {
         Self {
-            label: None,
+            labels: ThinVec::new(),
             start_address: ByteCompiler::DUMMY_ADDRESS,
             flags: JumpControlInfoFlags::default(),
             jumps: Vec::new(),
@@ -276,8 +276,15 @@ impl JumpControlInfo {
         }
     }
 
-    pub(crate) const fn with_label(mut self, label: Option<Sym>) -> Self {
-        self.label = label;
+    pub(crate) fn with_label(mut self, label: Option<Sym>) -> Self {
+        if let Some(label) = label {
+            self.labels.push(label);
+        }
+        self
+    }
+
+    pub(crate) fn with_labels(mut self, labels: &[Sym]) -> Self {
+        self.labels.extend_from_slice(labels);
         self
     }
 
@@ -320,8 +327,12 @@ impl JumpControlInfo {
 
 /// ---- `JumpControlInfo` const fn methods ----
 impl JumpControlInfo {
-    pub(crate) const fn label(&self) -> Option<Sym> {
-        self.label
+    pub(crate) fn label(&self) -> Option<Sym> {
+        self.labels.first().copied()
+    }
+
+    pub(crate) fn has_label(&self, label: Sym) -> bool {
+        self.labels.contains(&label)
     }
 
     pub(crate) const fn start_address(&self) -> Address {
@@ -363,10 +374,10 @@ impl JumpControlInfo {
 
 /// ---- `JumpControlInfo` interaction methods ----
 impl JumpControlInfo {
-    /// Sets the `label` field of `JumpControlInfo`.
-    pub(crate) fn set_label(&mut self, label: Option<Sym>) {
-        assert!(self.label.is_none());
-        self.label = label;
+    /// Sets the `labels` field of `JumpControlInfo`.
+    pub(crate) fn set_labels(&mut self, labels: &[Sym]) {
+        assert!(self.labels.is_empty());
+        self.labels.extend_from_slice(labels);
     }
 
     /// Sets the `start_address` field of `JumpControlInfo`.
@@ -486,13 +497,13 @@ impl ByteCompiler<'_> {
     /// Pushes an `WhileStatement`, `ForStatement` or `DoWhileStatement`'s `JumpControlInfo` on to the `jump_info` stack.
     pub(crate) fn push_loop_control_info(
         &mut self,
-        label: Option<Sym>,
+        labels: &[Sym],
         start_address: Address,
         use_expr: bool,
     ) {
         let new_info = JumpControlInfo::new(self.current_open_environments_count)
             .with_loop_flag(true)
-            .with_label(label)
+            .with_labels(labels)
             .with_start_address(start_address);
 
         self.push_control_info(new_info, use_expr);
@@ -501,13 +512,13 @@ impl ByteCompiler<'_> {
     /// Pushes a `ForInOfStatement`'s `JumpControlInfo` on to the `jump_info` stack.
     pub(crate) fn push_loop_control_info_for_of_in_loop(
         &mut self,
-        label: Option<Sym>,
+        labels: &[Sym],
         start_address: Address,
         use_expr: bool,
     ) {
         let new_info = JumpControlInfo::new(self.current_open_environments_count)
             .with_loop_flag(true)
-            .with_label(label)
+            .with_labels(labels)
             .with_start_address(start_address)
             .with_iterator_loop(true);
 
@@ -516,13 +527,13 @@ impl ByteCompiler<'_> {
 
     pub(crate) fn push_loop_control_info_for_await_of_loop(
         &mut self,
-        label: Option<Sym>,
+        labels: &[Sym],
         start_address: Address,
         use_expr: bool,
     ) {
         let new_info = JumpControlInfo::new(self.current_open_environments_count)
             .with_loop_flag(true)
-            .with_label(label)
+            .with_labels(labels)
             .with_start_address(start_address)
             .with_iterator_loop(true)
             .with_for_await_of_loop(true);

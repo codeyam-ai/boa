@@ -504,3 +504,68 @@ fn break_labelled_try_statement() {
         js_str!("foo"),
     )]);
 }
+
+#[test]
+fn labeled_continue_outer_label_in_label_set() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            var count = 0, i;
+            a: b: for (i = 0; i < 3; i++) {
+                count++;
+                continue a;
+                count += 100;
+            }
+            var nested = 0;
+            outer1: outer2: for (i = 0; i < 3; i++) {
+                inner1: inner2: for (var j = 0; j < 3; j++) {
+                    nested++;
+                    if (j === 1) continue outer1;
+                    continue inner1;
+                    nested += 100;
+                }
+            }
+            count * 100 + nested;
+        "#},
+        306,
+    )]);
+}
+
+#[test]
+fn proper_tail_calls_strict_control_flow() {
+    run_test_actions([
+        TestAction::assert_eq(
+            indoc! {r#"
+                "use strict";
+                var done = 0;
+                (function f(n) {
+                    if (n === 0) { done += 1; return 42; }
+                    switch (n % 3) {
+                        case 0:
+                            try { throw null; } catch (err) { return f(n - 1); }
+                        case 1:
+                            try {} finally { return f(n - 1); }
+                        default:
+                            for (let x = 0; ;) { return f(n - 1); }
+                    }
+                })(20000);
+            "#},
+            42,
+        ),
+        // Ensure a call inside a `try` block is NOT treated as a tail call (catch must run).
+        TestAction::assert_eq(
+            indoc! {r#"
+                "use strict";
+                function boom() { throw "caught"; }
+                function wrapper() {
+                    try {
+                        return boom();
+                    } catch (e) {
+                        return e;
+                    }
+                }
+                wrapper();
+            "#},
+            js_str!("caught"),
+        ),
+    ]);
+}
