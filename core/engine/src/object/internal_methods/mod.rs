@@ -738,6 +738,113 @@ pub(crate) fn ordinary_has_property(
     }
 }
 
+/// Checks whether `getter` is a realm's `%ThrowTypeError%` intrinsic.
+fn is_throw_type_error(getter: &JsObject, context: &Context) -> bool {
+    if JsObject::equals(
+        getter,
+        &context.intrinsics().objects().throw_type_error().into(),
+    ) {
+        return true;
+    }
+    getter
+        .downcast_ref::<crate::native_function::NativeFunctionObject>()
+        .and_then(|f| f.realm.clone())
+        .is_some_and(|realm| {
+            JsObject::equals(
+                getter,
+                &realm.intrinsics().objects().throw_type_error().into(),
+            )
+        })
+}
+
+/// Resolves legacy `Function.prototype.caller` for non-strict ordinary functions
+/// without modifying `%Function.prototype%.caller` (`%ThrowTypeError%`).
+///
+/// Per ECMA-262 §16.2 (Forbidden Extensions) and browser web compatibility:
+/// - Strict functions, arrow functions, methods, classes, generators, async
+///   functions, bound functions, and built-ins fall through to `%ThrowTypeError%`.
+/// - Non-strict ordinary functions walk the active call stack to return their
+///   immediate same-realm, non-strict, non-generator, non-async ordinary caller
+///   function, or `null` if none / restricted / script / eval.
+fn try_intercept_sloppy_caller_get(
+    key: &PropertyKey,
+    getter: &JsValue,
+    receiver: &JsValue,
+    context: &mut InternalMethodPropertyContext<'_>,
+) -> Option<JsValue> {
+    let PropertyKey::String(key_str) = key else {
+        return None;
+    };
+    if *key_str != boa_macros::js_str!("caller") {
+        return None;
+    }
+    let getter_obj = getter.as_object()?;
+    if !is_throw_type_error(&getter_obj, context) {
+        return None;
+    }
+
+    // Never install `%ThrowTypeError%` in an inline cache for `"caller"`,
+    // because sloppy ordinary functions resolve `.caller` dynamically.
+    context.slot().attributes = SlotAttributes::FOUND | SlotAttributes::NOT_CACHEABLE;
+
+    let receiver_obj = receiver.as_object()?;
+    let receiver_realm = {
+        let ord = receiver_obj.downcast_ref::<crate::builtins::function::OrdinaryFunction>()?;
+        let code = ord.codeblock();
+        if code.strict()
+            || !code.has_prototype_property()
+            || code.is_class_constructor()
+            || code.is_generator()
+            || code.is_async()
+        {
+            return None;
+        }
+        ord.realm().clone()
+    };
+
+    let frames = &context.vm.frames;
+    let stack = &context.vm.stack;
+    // Frame 0 is the dummy sentinel frame.
+    let mut active_idx = None;
+    for idx in (1..frames.len()).rev() {
+        if let Some(frame_fn) = stack.get_function(&frames[idx])
+            && JsObject::equals(&frame_fn, &receiver_obj)
+        {
+            active_idx = Some(idx);
+            break;
+        }
+    }
+
+    let Some(idx) = active_idx else {
+        return Some(JsValue::null());
+    };
+    if idx <= 1 {
+        return Some(JsValue::null());
+    }
+
+    let Some(caller_fn) = stack.get_function(&frames[idx - 1]) else {
+        return Some(JsValue::null());
+    };
+
+    let caller_allowed = {
+        let Some(caller_ord) =
+            caller_fn.downcast_ref::<crate::builtins::function::OrdinaryFunction>()
+        else {
+            return Some(JsValue::null());
+        };
+        let caller_code = caller_ord.codeblock();
+        !caller_code.strict()
+            && !caller_code.is_generator()
+            && !caller_code.is_async()
+            && *caller_ord.realm() == receiver_realm
+    };
+    if !caller_allowed {
+        return Some(JsValue::null());
+    }
+
+    Some(caller_fn.into())
+}
+
 /// Abstract operation `OrdinaryGet`.
 ///
 /// More information:
@@ -777,6 +884,11 @@ pub(crate) fn ordinary_get(
                 // 5. Assert: IsAccessorDescriptor(desc) is true.
                 // 6. Let getter be desc.[[Get]].
                 DescriptorKind::Accessor { get: Some(get), .. } if !get.is_undefined() => {
+                    if let Some(caller_val) =
+                        try_intercept_sloppy_caller_get(key, get, &receiver, context)
+                    {
+                        return Ok(caller_val);
+                    }
                     // 8. Return ? Call(getter, Receiver).
                     get.call(&receiver, &[], context)
                 }
@@ -830,6 +942,11 @@ pub(crate) fn ordinary_try_get(
                 // 5. Assert: IsAccessorDescriptor(desc) is true.
                 // 6. Let getter be desc.[[Get]].
                 DescriptorKind::Accessor { get: Some(get), .. } if !get.is_undefined() => {
+                    if let Some(caller_val) =
+                        try_intercept_sloppy_caller_get(key, get, &receiver, context)
+                    {
+                        return Ok(Some(caller_val));
+                    }
                     // 8. Return ? Call(getter, Receiver).
                     get.call(&receiver, &[], context).map(Some)
                 }

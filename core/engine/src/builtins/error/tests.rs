@@ -68,3 +68,37 @@ fn error_lengths() {
         TestAction::assert_eq("AggregateError.length", 2),
     ]);
 }
+
+#[test]
+fn error_prototype_stack_accessor() {
+    run_test_actions([
+        TestAction::assert_eq(
+            "Object.getOwnPropertyDescriptor(Error.prototype, 'stack').set.length",
+            1,
+        ),
+        TestAction::assert_native_error(
+            "Object.getOwnPropertyDescriptor(Error.prototype, 'stack').get.call(undefined)",
+            crate::JsNativeErrorKind::Type,
+            "Error.prototype.stack getter requires that 'this' be an Object",
+        ),
+        TestAction::assert_native_error(
+            "Object.getOwnPropertyDescriptor(Error.prototype, 'stack').set.call(new Error(), 123)",
+            crate::JsNativeErrorKind::Type,
+            "Error.prototype.stack setter requires a String value",
+        ),
+        TestAction::assert_native_error(
+            "Error.prototype.stack = 'x'",
+            crate::JsNativeErrorKind::Type,
+            "Cannot set property directly on the prototype",
+        ),
+        TestAction::assert_eq(
+            indoc! {r#"
+                const err = new Error('boom');
+                const set = Object.getOwnPropertyDescriptor(Error.prototype, 'stack').set;
+                const ret = set.call(err, 'custom');
+                ret === undefined && err.stack === 'custom'
+            "#},
+            true,
+        ),
+    ]);
+}

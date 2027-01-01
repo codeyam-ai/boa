@@ -160,40 +160,21 @@ pub(super) fn register_legacy_accessors<'realm>(
         .name(js_string!("set input"))
         .length(1)
         .build();
-    let get_input_alias_fn = BuiltInBuilder::callable(realm, get_input)
-        .name(js_string!("get $_"))
-        .build();
-    let set_input_alias_fn = BuiltInBuilder::callable(realm, set_input)
-        .name(js_string!("set $_"))
-        .length(1)
-        .build();
 
     let get_last_match_fn = BuiltInBuilder::callable(realm, get_last_match)
         .name(js_string!("get lastMatch"))
-        .build();
-    let get_last_match_alias_fn = BuiltInBuilder::callable(realm, get_last_match)
-        .name(js_string!("get $&"))
         .build();
 
     let get_last_paren_fn = BuiltInBuilder::callable(realm, get_last_paren)
         .name(js_string!("get lastParen"))
         .build();
-    let get_last_paren_alias_fn = BuiltInBuilder::callable(realm, get_last_paren)
-        .name(js_string!("get $+"))
-        .build();
 
     let get_left_context_fn = BuiltInBuilder::callable(realm, get_left_context)
         .name(js_string!("get leftContext"))
         .build();
-    let get_left_context_alias_fn = BuiltInBuilder::callable(realm, get_left_context)
-        .name(js_string!("get $`"))
-        .build();
 
     let get_right_context_fn = BuiltInBuilder::callable(realm, get_right_context)
         .name(js_string!("get rightContext"))
-        .build();
-    let get_right_context_alias_fn = BuiltInBuilder::callable(realm, get_right_context)
-        .name(js_string!("get $'"))
         .build();
 
     let get_p1 = BuiltInBuilder::callable(realm, get_paren::<0>)
@@ -227,54 +208,44 @@ pub(super) fn register_legacy_accessors<'realm>(
     builder
         .static_accessor(
             js_string!("input"),
+            Some(get_input_fn.clone()),
+            Some(set_input_fn.clone()),
+            attrs,
+        )
+        .static_accessor(
+            js_string!("$_"),
             Some(get_input_fn),
             Some(set_input_fn),
             attrs,
         )
         .static_accessor(
-            js_string!("$_"),
-            Some(get_input_alias_fn),
-            Some(set_input_alias_fn),
-            attrs,
-        )
-        .static_accessor(
             js_string!("lastMatch"),
-            Some(get_last_match_fn),
+            Some(get_last_match_fn.clone()),
             None,
             attrs,
         )
-        .static_accessor(js_string!("$&"), Some(get_last_match_alias_fn), None, attrs)
+        .static_accessor(js_string!("$&"), Some(get_last_match_fn), None, attrs)
         .static_accessor(
             js_string!("lastParen"),
-            Some(get_last_paren_fn),
+            Some(get_last_paren_fn.clone()),
             None,
             attrs,
         )
-        .static_accessor(js_string!("$+"), Some(get_last_paren_alias_fn), None, attrs)
+        .static_accessor(js_string!("$+"), Some(get_last_paren_fn), None, attrs)
         .static_accessor(
             js_string!("leftContext"),
-            Some(get_left_context_fn),
+            Some(get_left_context_fn.clone()),
             None,
             attrs,
         )
-        .static_accessor(
-            js_string!("$`"),
-            Some(get_left_context_alias_fn),
-            None,
-            attrs,
-        )
+        .static_accessor(js_string!("$`"), Some(get_left_context_fn), None, attrs)
         .static_accessor(
             js_string!("rightContext"),
-            Some(get_right_context_fn),
+            Some(get_right_context_fn.clone()),
             None,
             attrs,
         )
-        .static_accessor(
-            js_string!("$'"),
-            Some(get_right_context_alias_fn),
-            None,
-            attrs,
-        )
+        .static_accessor(js_string!("$'"), Some(get_right_context_fn), None, attrs)
         .static_accessor(js_string!("$1"), Some(get_p1), None, attrs)
         .static_accessor(js_string!("$2"), Some(get_p2), None, attrs)
         .static_accessor(js_string!("$3"), Some(get_p3), None, attrs)

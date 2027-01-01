@@ -194,3 +194,55 @@ fn function_constructor_early_errors_super() {
         ),
     ]);
 }
+
+#[test]
+fn function_prototype_to_string_native_syntax() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            Object.defineProperty(Math.sin, 'name', { value: 'invalid name!' });
+            Math.sin.toString()
+        "#},
+        js_str!("function () { [native code] }"),
+    )]);
+}
+
+#[cfg(feature = "annex-b")]
+#[test]
+fn regexp_legacy_alias_getter_to_string() {
+    run_test_actions([TestAction::assert_eq(
+        indoc! {r#"
+            const desc = Object.getOwnPropertyDescriptor(RegExp, '$&');
+            const lastMatchDesc = Object.getOwnPropertyDescriptor(RegExp, 'lastMatch');
+            desc.get === lastMatchDesc.get && desc.get.toString() === 'function get lastMatch() { [native code] }'
+        "#},
+        true,
+    )]);
+}
+
+#[test]
+fn sloppy_function_caller_preserves_throw_type_error() {
+    run_test_actions([
+        TestAction::assert_eq(
+            indoc! {r#"
+                function g() { return g.caller; }
+                function f() { return g(); }
+                function strictOuter() { "use strict"; return f(); }
+                strictOuter() === f && g.caller === null
+            "#},
+            true,
+        ),
+        TestAction::assert_eq(
+            indoc! {r#"
+                function g() { return g.caller; }
+                function strictDirect() { "use strict"; return g(); }
+                strictDirect() === null
+            "#},
+            true,
+        ),
+        TestAction::assert_native_error(
+            "(function() { 'use strict'; return (function s() { return s.caller; })(); })()",
+            JsNativeErrorKind::Type,
+            "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
+        ),
+    ]);
+}

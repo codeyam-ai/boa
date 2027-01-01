@@ -1568,9 +1568,15 @@ impl BuiltInFunctionObject {
                     value.to_string(context)?
                 }
             };
-            return Ok(
-                js_string!(js_str!("function "), &name, js_str!("() { [native code] }")).into(),
-            );
+            if is_valid_native_function_name(&name) {
+                return Ok(js_string!(
+                    js_str!("function "),
+                    &name,
+                    js_str!("() { [native code] }")
+                )
+                .into());
+            }
+            return Ok(js_string!("function () { [native code] }").into());
         } else if object.is::<Proxy>() || object.is::<BoundFunction>() {
             return Ok(js_string!("function () { [native code] }").into());
         }
@@ -1608,6 +1614,65 @@ impl BuiltInFunctionObject {
     fn prototype(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
         Ok(JsValue::undefined())
     }
+}
+
+/// Returns whether `name` conforms to `NativeFunctionAccessor_opt PropertyName_opt`
+/// in ECMAScript's `NativeFunction` grammar for `Function.prototype.toString()`.
+fn is_valid_native_function_name(name: &JsString) -> bool {
+    let Ok(s) = name.to_std_string() else {
+        return false;
+    };
+    if s.is_empty() {
+        return true;
+    }
+    let prop = if let Some(rest) = s.strip_prefix("get ").or_else(|| s.strip_prefix("set ")) {
+        if rest.is_empty() {
+            return false;
+        }
+        rest
+    } else {
+        s.as_str()
+    };
+
+    if prop.starts_with('[') && prop.ends_with(']') {
+        let mut depth = 0usize;
+        for (idx, ch) in prop.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    if depth == 0 && idx + 1 != prop.len() {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return depth == 0;
+    }
+
+    let mut chars = prop.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_start = if first.is_ascii() {
+        first.is_ascii_alphabetic() || matches!(first, '_' | '$')
+    } else {
+        first.is_alphabetic()
+    };
+    if !valid_start {
+        return false;
+    }
+    chars.all(|ch| {
+        if ch.is_ascii() {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')
+        } else {
+            matches!(ch, '\u{200C}' | '\u{200D}') || ch.is_alphanumeric()
+        }
+    })
 }
 
 /// Abstract operation `SetFunctionName`
