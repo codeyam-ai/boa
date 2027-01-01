@@ -508,16 +508,6 @@ impl SharedShape {
         let inner = unsafe { std::ptr::read(&md.inner) };
         Gc::into_raw(inner).cast()
     }
-
-    /// Reconstructs a [`SharedShape`] from a pointer returned by [`Self::into_raw_nonnull`].
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    pub(crate) unsafe fn from_raw_nonnull(ptr: std::ptr::NonNull<u8>) -> Self {
-        Self {
-            // SAFETY: Caller guarantees `ptr` came from `SharedShape::into_raw_nonnull`.
-            inner: unsafe { Gc::from_raw(ptr.cast()) },
-        }
-    }
 }
 
 /// Represents a weak reference to [`SharedShape`].

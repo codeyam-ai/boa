@@ -315,12 +315,33 @@ pub(crate) enum LeafFastPath {
         not_first_pc: u16,
         match_pc: u16,
     },
+    /// Entry is `if (!(arg[term_arg] instanceof GlobalCtor)) { var t = assocFn(arg[term_arg], arg[alist_arg]); return t !== false ? t.<val_prop> : arg[term_arg]; } else { ...body_pc... }`.
+    /// When `arg[term_arg]` is a primitive and `assocFn` resolves to an `AssocListLookup`, executes
+    /// the lookup and returns `t.<val_prop>` or `arg[term_arg]` without pushing a frame; when
+    /// `arg[term_arg]` matches `GlobalCtor`'s cached direct-instance shape, enters at `body_pc`.
+    AssocSubstOrEnter {
+        alist_arg: u8,
+        term_arg: u8,
+        ctor_ic: u16,
+        assoc_ic: u16,
+        val_ic: u16,
+        body_pc: u16,
+    },
     /// Body is `if (this.<cond> == Global.<member>) { this.<d1>.<p> = this.<a1>.<p> * this.<b1>.<p> + this.<c1>.<p>; } else { this.<d2>.<p> = (this.<a2>.<p> - this.<c2>.<p>) / this.<b2>.<p>; }`
     /// with IC metadata stored out-of-line in [`CodeBlock::branch_affine`].
     BranchThisPropAffine,
     /// Body is `var excl = arg0.<p1>; var cc = arg0.<p2>; for (var i = 0; i < cc.<size>(); i++) { var c = cc.<at>(i); if (c != excl && c.<pred>()) arg1.<add>(c); }`
     /// with IC metadata stored out-of-line in [`CodeBlock::filter_push`].
     FilterObjCollectionPush,
+}
+
+/// Out-of-line metadata for [`LeafFastPath::GuardPairHeadEq`] when its non-instance
+/// branch checks `var t = assocFn(arg[first], globalList); if (t !== false) ... else if (isNumFn(arg[first])) ... else { globalList = new C(new C(arg[first], arg[second]), globalList); return true; }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuardPairBindMeta {
+    pub(crate) assoc_ic: u16,
+    pub(crate) is_num_ic: u16,
+    pub(crate) global_bind: u16,
 }
 
 /// Out-of-line metadata for [`LeafFastPath::FilterObjCollectionPush`].
@@ -395,6 +416,7 @@ impl LeafFastPath {
                 | Self::IncGlobalAndReturnArgIfNotInstanceOf { .. }
                 | Self::AssocListLookup { .. }
                 | Self::GuardPairHeadEq { .. }
+                | Self::AssocSubstOrEnter { .. }
         )
     }
 }
@@ -489,6 +511,10 @@ pub struct CodeBlock {
     /// Optional out-of-line metadata for [`LeafFastPath::FilterObjCollectionPush`].
     #[unsafe_ignore_trace]
     pub(crate) filter_push: Option<Box<FilterObjCollectionPush>>,
+
+    /// Optional out-of-line metadata for [`LeafFastPath::GuardPairHeadEq`] non-instance bind fast path.
+    #[unsafe_ignore_trace]
+    pub(crate) guard_pair_bind: Option<Box<GuardPairBindMeta>>,
 
     /// Optional precompiled indexed-collection method-dispatch loop descriptor.
     #[unsafe_ignore_trace]
@@ -600,6 +626,7 @@ impl CodeBlock {
             leaf_fast_path: LeafFastPath::None,
             branch_affine: None,
             filter_push: None,
+            guard_pair_bind: None,
             collection_loop: None,
             int_expr: None,
             numeric_loops: None,

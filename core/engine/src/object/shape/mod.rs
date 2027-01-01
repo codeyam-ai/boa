@@ -75,6 +75,15 @@ enum ShapeRef<'a> {
 }
 
 impl Shape {
+    /// Returns the untagged raw `GcBox` pointer (valid for both `SharedShape` and `UniqueShape`).
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn untagged_box_ptr(&self) -> std::ptr::NonNull<u8> {
+        self.tagged.map_addr(|a| unsafe {
+            std::num::NonZeroUsize::new_unchecked(a.get() & !UNIQUE_SHAPE_TAG)
+        })
+    }
+
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn as_ref(&self) -> ShapeRef<'_> {
@@ -85,9 +94,7 @@ impl Shape {
         } else {
             // SAFETY: Clearing tag bit 0 yields the aligned non-null `GcBox` pointer from
             // `UniqueShape::into_raw_nonnull`. `ManuallyDrop` borrows without changing refcount.
-            let raw = self.tagged.map_addr(|a| unsafe {
-                std::num::NonZeroUsize::new_unchecked(a.get() & !UNIQUE_SHAPE_TAG)
-            });
+            let raw = self.untagged_box_ptr();
             ShapeRef::Unique(std::mem::ManuallyDrop::new(unsafe {
                 UniqueShape::from_raw_nonnull(raw)
             }))
@@ -108,9 +115,11 @@ impl Clone for Shape {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn clone(&self) -> Self {
-        match self.as_ref() {
-            ShapeRef::Shared(s) => s.clone().into(),
-            ShapeRef::Unique(u) => (*u).clone().into(),
+        // SAFETY: Both `SharedShape` and `UniqueShape` are single-`Gc` wrappers whose
+        // untagged pointer addresses a live `GcBox` with `GcHeader` at offset 0.
+        unsafe { boa_gc::raw_gc_box_inc_ref_count(self.untagged_box_ptr()) };
+        Self {
+            tagged: self.tagged,
         }
     }
 }
@@ -122,16 +131,8 @@ impl Drop for Shape {
         // Both `SharedShape` and `UniqueShape` hold only a `Gc<...>` handle; during GC sweep
         // dropping them is a no-op, so skip invoking `Gc::drop` / `finalizer_safe_slow`.
         if !boa_gc::is_sweeping_thread() {
-            if ((self.tagged.as_ptr() as usize) & UNIQUE_SHAPE_TAG) == 0 {
-                // SAFETY: `self.tagged` owns a `SharedShape` refcount and is never used after Drop.
-                drop(unsafe { SharedShape::from_raw_nonnull(self.tagged) });
-            } else {
-                // SAFETY: Clearing tag bit 0 restores the owned `UniqueShape` pointer.
-                let raw = self.tagged.map_addr(|a| unsafe {
-                    std::num::NonZeroUsize::new_unchecked(a.get() & !UNIQUE_SHAPE_TAG)
-                });
-                drop(unsafe { UniqueShape::from_raw_nonnull(raw) });
-            }
+            // SAFETY: `self` owns one GC root refcount on the untagged `GcBox` and is being dropped.
+            unsafe { boa_gc::raw_gc_box_dec_ref_count(self.untagged_box_ptr()) };
         }
     }
 }
@@ -176,28 +177,22 @@ unsafe impl Trace for Shape {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     unsafe fn trace_non_roots(&self) {
-        match self.as_ref() {
-            ShapeRef::Shared(s) => unsafe { s.trace_non_roots() },
-            ShapeRef::Unique(u) => unsafe { (*u).trace_non_roots() },
-        }
+        // SAFETY: Untagged pointer addresses a live `GcBox` with `GcHeader` at offset 0.
+        unsafe { boa_gc::raw_gc_box_inc_non_root_count(self.untagged_box_ptr()) };
     }
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
     unsafe fn trace_non_roots_minor(&self) {
-        match self.as_ref() {
-            ShapeRef::Shared(s) => unsafe { s.trace_non_roots_minor() },
-            ShapeRef::Unique(u) => unsafe { (*u).trace_non_roots_minor() },
-        }
+        // SAFETY: Untagged pointer addresses a live `GcBox` with `GcHeader` at offset 0.
+        unsafe { boa_gc::raw_gc_box_inc_non_root_count_minor(self.untagged_box_ptr()) };
     }
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn run_finalizer(&self) {
-        match self.as_ref() {
-            ShapeRef::Shared(s) => s.run_finalizer(),
-            ShapeRef::Unique(u) => (*u).run_finalizer(),
-        }
+        // SAFETY: Untagged pointer addresses a live `GcBox` with `GcHeader` at offset 0.
+        unsafe { boa_gc::raw_gc_box_dec_ref_count(self.untagged_box_ptr()) };
     }
 }
 

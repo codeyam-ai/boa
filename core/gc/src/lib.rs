@@ -985,6 +985,50 @@ pub fn is_sweeping_thread() -> bool {
     SWEEPING_THREADS.load(Ordering::Relaxed) != 0 && GC_DROPPING.with(Cell::get)
 }
 
+/// Increments the GC root reference count of a raw `GcBox` pointer without knowing `T`.
+///
+/// # Safety
+/// `ptr` must point to the start of a valid, live `GcBox<T>` (whose first field is `GcHeader`).
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub unsafe fn raw_gc_box_inc_ref_count(ptr: NonNull<u8>) {
+    // SAFETY: `GcBox<T>` is `#[repr(C)]` with `GcHeader` at offset 0.
+    unsafe { (*ptr.cast::<internals::GcHeader>().as_ptr()).inc_ref_count() };
+}
+
+/// Decrements the GC root reference count of a raw `GcBox` pointer without knowing `T`.
+///
+/// # Safety
+/// `ptr` must point to the start of a valid, live `GcBox<T>` with a non-zero root ref count.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub unsafe fn raw_gc_box_dec_ref_count(ptr: NonNull<u8>) {
+    // SAFETY: `GcBox<T>` is `#[repr(C)]` with `GcHeader` at offset 0.
+    unsafe { (*ptr.cast::<internals::GcHeader>().as_ptr()).dec_ref_count() };
+}
+
+/// Increments the non-root count of a raw `GcBox` pointer during major GC tracing.
+///
+/// # Safety
+/// `ptr` must point to the start of a valid, live `GcBox<T>`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub unsafe fn raw_gc_box_inc_non_root_count(ptr: NonNull<u8>) {
+    // SAFETY: `GcBox<T>` is `#[repr(C)]` with `GcHeader` at offset 0.
+    unsafe { (*ptr.cast::<internals::GcHeader>().as_ptr()).inc_non_root_count() };
+}
+
+/// Increments the non-root count of a raw `GcBox` pointer if it is in the young generation.
+///
+/// # Safety
+/// `ptr` must point to the start of a valid, live `GcBox<T>`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub unsafe fn raw_gc_box_inc_non_root_count_minor(ptr: NonNull<u8>) {
+    // SAFETY: `GcBox<T>` is `#[repr(C)]` with `GcHeader` at offset 0.
+    unsafe { (*ptr.cast::<internals::GcHeader>().as_ptr()).inc_non_root_count_minor() };
+}
+
 #[cold]
 #[inline(never)]
 fn finalizer_safe_slow() -> bool {

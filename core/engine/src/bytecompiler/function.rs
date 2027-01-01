@@ -250,6 +250,7 @@ impl FunctionCompiler {
             leaf_fast_path: crate::vm::LeafFastPath::None,
             branch_affine: None,
             filter_push: None,
+            guard_pair_bind: None,
             collection_loop: None,
             int_expr: None,
             numeric_loops: None,
