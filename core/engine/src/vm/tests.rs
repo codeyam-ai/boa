@@ -1933,3 +1933,253 @@ fn flat_int_expr_and_large_int_loop_preserve_semantics() {
         TestAction::assert_eq("md5_ff(1, 2, 3, 4, 5, 7, -680876936) === exact7", true),
     ]);
 }
+
+#[test]
+fn numeric_loop_dot4x4_pack4_proven_bounds_and_typed_array_edge_cases() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function convolve(src, out, line, coeff, width, height, hook) {
+                var rgba;
+                var prev_src_r, prev_src_g, prev_src_b, prev_src_a;
+                var curr_src_r, curr_src_g, curr_src_b, curr_src_a;
+                var curr_out_r, curr_out_g, curr_out_b, curr_out_a;
+                var prev_out_r, prev_out_g, prev_out_b, prev_out_a;
+                var prev_prev_out_r, prev_prev_out_g, prev_prev_out_b, prev_prev_out_a;
+                var src_index, out_index, line_index, i, j;
+                var coeff_a0, coeff_a1, coeff_b1, coeff_b2;
+
+                for (i = 0; i < height; i++) {
+                    if (hook) hook(i);
+                    src_index = i * width;
+                    out_index = i;
+                    line_index = 0;
+
+                    rgba = src[src_index];
+                    prev_src_r = rgba & 0xff;
+                    prev_src_g = (rgba >> 8) & 0xff;
+                    prev_src_b = (rgba >> 16) & 0xff;
+                    prev_src_a = (rgba >> 24) & 0xff;
+
+                    prev_prev_out_r = prev_src_r * coeff[6];
+                    prev_prev_out_g = prev_src_g * coeff[6];
+                    prev_prev_out_b = prev_src_b * coeff[6];
+                    prev_prev_out_a = prev_src_a * coeff[6];
+
+                    prev_out_r = prev_prev_out_r;
+                    prev_out_g = prev_prev_out_g;
+                    prev_out_b = prev_prev_out_b;
+                    prev_out_a = prev_prev_out_a;
+
+                    coeff_a0 = coeff[0];
+                    coeff_a1 = coeff[1];
+                    coeff_b1 = coeff[4];
+                    coeff_b2 = coeff[5];
+
+                    for (j = 0; j < width; j++) {
+                        rgba = src[src_index];
+                        curr_src_r = rgba & 0xff;
+                        curr_src_g = (rgba >> 8) & 0xff;
+                        curr_src_b = (rgba >> 16) & 0xff;
+                        curr_src_a = (rgba >> 24) & 0xff;
+
+                        curr_out_r = curr_src_r * coeff_a0 + prev_src_r * coeff_a1 + prev_out_r * coeff_b1 + prev_prev_out_r * coeff_b2;
+                        curr_out_g = curr_src_g * coeff_a0 + prev_src_g * coeff_a1 + prev_out_g * coeff_b1 + prev_prev_out_g * coeff_b2;
+                        curr_out_b = curr_src_b * coeff_a0 + prev_src_b * coeff_a1 + prev_out_b * coeff_b1 + prev_prev_out_b * coeff_b2;
+                        curr_out_a = curr_src_a * coeff_a0 + prev_src_a * coeff_a1 + prev_out_a * coeff_b1 + prev_prev_out_a * coeff_b2;
+
+                        prev_prev_out_r = prev_out_r;
+                        prev_prev_out_g = prev_out_g;
+                        prev_prev_out_b = prev_out_b;
+                        prev_prev_out_a = prev_out_a;
+
+                        prev_out_r = curr_out_r;
+                        prev_out_g = curr_out_g;
+                        prev_out_b = curr_out_b;
+                        prev_out_a = curr_out_a;
+
+                        prev_src_r = curr_src_r;
+                        prev_src_g = curr_src_g;
+                        prev_src_b = curr_src_b;
+                        prev_src_a = curr_src_a;
+
+                        line[line_index] = prev_out_r;
+                        line[line_index + 1] = prev_out_g;
+                        line[line_index + 2] = prev_out_b;
+                        line[line_index + 3] = prev_out_a;
+                        line_index += 4;
+                        src_index++;
+                    }
+
+                    src_index--;
+                    line_index -= 4;
+                    out_index += height * (width - 1);
+
+                    rgba = src[src_index];
+                    prev_src_r = rgba & 0xff;
+                    prev_src_g = (rgba >> 8) & 0xff;
+                    prev_src_b = (rgba >> 16) & 0xff;
+                    prev_src_a = (rgba >> 24) & 0xff;
+
+                    prev_prev_out_r = prev_src_r * coeff[7];
+                    prev_prev_out_g = prev_src_g * coeff[7];
+                    prev_prev_out_b = prev_src_b * coeff[7];
+                    prev_prev_out_a = prev_src_a * coeff[7];
+
+                    prev_out_r = prev_prev_out_r;
+                    prev_out_g = prev_prev_out_g;
+                    prev_out_b = prev_prev_out_b;
+                    prev_out_a = prev_prev_out_a;
+
+                    curr_src_r = prev_src_r;
+                    curr_src_g = prev_src_g;
+                    curr_src_b = prev_src_b;
+                    curr_src_a = prev_src_a;
+
+                    coeff_a0 = coeff[2];
+                    coeff_a1 = coeff[3];
+
+                    for (j = width - 1; j >= 0; j--) {
+                        curr_out_r = curr_src_r * coeff_a0 + prev_src_r * coeff_a1 + prev_out_r * coeff_b1 + prev_prev_out_r * coeff_b2;
+                        curr_out_g = curr_src_g * coeff_a0 + prev_src_g * coeff_a1 + prev_out_g * coeff_b1 + prev_prev_out_g * coeff_b2;
+                        curr_out_b = curr_src_b * coeff_a0 + prev_src_b * coeff_a1 + prev_out_b * coeff_b1 + prev_prev_out_b * coeff_b2;
+                        curr_out_a = curr_src_a * coeff_a0 + prev_src_a * coeff_a1 + prev_out_a * coeff_b1 + prev_prev_out_a * coeff_b2;
+
+                        prev_prev_out_r = prev_out_r;
+                        prev_prev_out_g = prev_out_g;
+                        prev_prev_out_b = prev_out_b;
+                        prev_prev_out_a = prev_out_a;
+
+                        prev_out_r = curr_out_r;
+                        prev_out_g = curr_out_g;
+                        prev_out_b = curr_out_b;
+                        prev_out_a = curr_out_a;
+
+                        prev_src_r = curr_src_r;
+                        prev_src_g = curr_src_g;
+                        prev_src_b = curr_src_b;
+                        prev_src_a = curr_src_a;
+
+                        rgba = src[src_index];
+                        curr_src_r = rgba & 0xff;
+                        curr_src_g = (rgba >> 8) & 0xff;
+                        curr_src_b = (rgba >> 16) & 0xff;
+                        curr_src_a = (rgba >> 24) & 0xff;
+
+                        rgba = ((line[line_index] + prev_out_r) << 0) +
+                            ((line[line_index + 1] + prev_out_g) << 8) +
+                            ((line[line_index + 2] + prev_out_b) << 16) +
+                            ((line[line_index + 3] + prev_out_a) << 24);
+
+                        out[out_index] = rgba;
+                        src_index--;
+                        line_index -= 4;
+                        out_index -= height;
+                    }
+                }
+            }
+
+            var refBody = convolve
+                .toString()
+                .replace(/^function[^{]*\{/, "var noop = function () {};")
+                .replace(/\}$/, "")
+                .replace(/(for \(j =[^)]+\) \{)/g, "$1 noop();");
+            var convolveRef = new Function("src", "out", "line", "coeff", "width", "height", "hook", refBody);
+
+            // 1. Uint32Array 0xffffffff + high-bit pixels, exact parity with interpreter
+            var W = 10, H = 6;
+            var src1 = new Uint32Array(W * H);
+            for (var k = 0; k < src1.length; k++) {
+                src1[k] = k % 3 === 0 ? 0xffffffff : (k % 3 === 1 ? 0x80000001 : ((k * 0x01020304) >>> 0));
+            }
+            var coeff = new Float32Array([0.125, -0.0625, 0.25, -0.03125, 0.75, -0.1875, 0.142857, 0.5]);
+            var outF = new Uint32Array(W * H), outR = new Uint32Array(W * H);
+            var lineF = new Float32Array(W * 4), lineR = new Float32Array(W * 4);
+            convolve(src1, outF, lineF, coeff, W, H, null);
+            convolveRef(src1, outR, lineR, coeff, W, H, null);
+            var parityOk = outF.every(function (v, idx) { return v === outR[idx]; });
+
+            // 2. Float32Array store of NaN, -0, Infinity, and f32-distinct rounding (1.337)
+            var specCoeff = new Float32Array([1, 0, 1, 0, 0, 0, 0, 0]);
+            var specSrc = new Uint32Array([0xffffffff, 0x01020304, 0x00000000, 0x807f0100]);
+            var specLine = new Float32Array(16);
+            var specOut = new Uint32Array(4);
+            // Drive special values through StoreTa4 / LoadTa4AddPackStore
+            function storeSpecial(f32, vals, n) {
+                var li = 0;
+                for (var i = 0; i < n; i++) {
+                    f32[li] = vals[0];
+                    f32[li + 1] = vals[1];
+                    f32[li + 2] = vals[2];
+                    f32[li + 3] = vals[3];
+                    li += 4;
+                }
+            }
+            var f32Spec = new Float32Array(16);
+            storeSpecial(f32Spec, [NaN, -0.0, Infinity, 1.337], 4);
+            var f32SpecialOk = Number.isNaN(f32Spec[0])
+                && Object.is(f32Spec[1], -0.0)
+                && f32Spec[2] === Infinity
+                && f32Spec[3] === Math.fround(1.337)
+                && f32Spec[15] === Math.fround(1.337);
+
+            // Also push NaN / Infinity / >2^31 through LoadTa4AddPackStore slow fallback
+            var bigCoeff = new Float32Array([1e12, 0, 1e12, 0, 0, 0, 0, 0]);
+            var outBigF = new Uint32Array(4), outBigR = new Uint32Array(4);
+            var lineBigF = new Float32Array(16), lineBigR = new Float32Array(16);
+            convolve(specSrc, outBigF, lineBigF, bigCoeff, 4, 1, null);
+            convolveRef(specSrc, outBigR, lineBigR, bigCoeff, 4, 1, null);
+            var bigFallbackOk = outBigF.every(function (v, idx) { return v === outBigR[idx]; });
+
+            // 3. Receiver swapped from Uint32Array to plain Array between calls on the same hot function
+            var plainSrc = Array.from(src1.subarray(0, 16));
+            var plainOutF = new Array(16).fill(0);
+            var plainOutR = new Array(16).fill(0);
+            var plainLineF = new Array(16).fill(0);
+            var plainLineR = new Array(16).fill(0);
+            convolve(plainSrc, plainOutF, plainLineF, coeff, 4, 4, null);
+            convolveRef(plainSrc, plainOutR, plainLineR, coeff, 4, 4, null);
+            var swapToArrayOk = plainOutF.every(function (v, idx) { return v === plainOutR[idx]; });
+
+            // 4. Mid-outer-loop ArrayBuffer.prototype.transfer() detaches TypedArray between iterations
+            var detachBuf = new ArrayBuffer(W * H * 4);
+            var detachSrc = new Uint32Array(detachBuf);
+            detachSrc.set(src1);
+            var detachOut = new Uint32Array(W * H);
+            var detachLine = new Float32Array(W * 4);
+            convolve(detachSrc, detachOut, detachLine, coeff, W, H, function (row) {
+                if (row === 1) detachBuf.transfer();
+            });
+            var detachOk = detachSrc.length === 0 && detachOut[0] === outR[0];
+
+            // 5. Mid-loop OOB on last iteration forces proven-bounds rejection & exact bailout
+            var oobSrc = new Uint32Array([0x04030201, 0x08070605, 0x0c0b0a09]);
+            var oobOutF = new Uint32Array(4), oobOutR = new Uint32Array(4);
+            var oobLineF = new Float32Array(16), oobLineR = new Float32Array(16);
+            convolve(oobSrc, oobOutF, oobLineF, coeff, 4, 1, null);
+            convolveRef(oobSrc, oobOutR, oobLineR, coeff, 4, 1, null);
+            var oobOk = oobOutF.every(function (v, idx) { return v === oobOutR[idx]; });
+
+            // 6. Overlapping ArrayBuffer views aliasing src, line, and out in streaming filter
+            var aliasAb = new ArrayBuffer(256);
+            var aliasRefAb = new ArrayBuffer(256);
+            var aSrc = new Uint32Array(aliasAb, 0, 16);
+            var aOut = new Uint32Array(aliasAb, 16, 16);
+            var aLine = new Float32Array(aliasAb, 32, 16);
+            var rSrc = new Uint32Array(aliasRefAb, 0, 16);
+            var rOut = new Uint32Array(aliasRefAb, 16, 16);
+            var rLine = new Float32Array(aliasRefAb, 32, 16);
+            for (var ai = 0; ai < 16; ai++) { aSrc[ai] = rSrc[ai] = (ai + 1) * 0x01020304; }
+            convolve(aSrc, aOut, aLine, coeff, 4, 4, null);
+            convolveRef(rSrc, rOut, rLine, coeff, 4, 4, null);
+            var aliasBytesF = new Uint8Array(aliasAb), aliasBytesR = new Uint8Array(aliasRefAb);
+            var aliasOk = aliasBytesF.every(function (b, idx) { return b === aliasBytesR[idx]; });
+        "#}),
+        TestAction::assert_eq("parityOk", true),
+        TestAction::assert_eq("f32SpecialOk", true),
+        TestAction::assert_eq("bigFallbackOk", true),
+        TestAction::assert_eq("swapToArrayOk", true),
+        TestAction::assert_eq("detachOk", true),
+        TestAction::assert_eq("oobOk", true),
+        TestAction::assert_eq("aliasOk", true),
+    ]);
+}

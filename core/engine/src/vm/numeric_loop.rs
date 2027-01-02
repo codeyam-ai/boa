@@ -285,6 +285,43 @@ pub(crate) enum NumericOp {
         idx: u8,
         take_val: bool,
     },
+    /// Peephole-fused `LoadTa(t, ta, idx, offset)` + `UnpackBytes4(t, [d0..d3])`.
+    LoadTaUnpackBytes4 {
+        ta: u8,
+        idx: u8,
+        offset: i8,
+        pool_idx: u16,
+    },
+    /// Peephole-fused 4 parallel `Dot4` ops sharing 4 weights (with optional state shift).
+    Dot4x4 {
+        idx: u16,
+    },
+    /// Straight-line 4-register copy `[d0, s0, d1, s1, d2, s2, d3, s3]` in `dot4_pool[idx]`.
+    Move4 {
+        idx: u16,
+    },
+    /// Peephole-fused 4 contiguous loads + add + shift + integer sum pack into `dst`.
+    LoadTa4AddPack {
+        dst: u8,
+        ta: u8,
+        idx: u8,
+        pool_idx: u16,
+    },
+    /// Peephole-fused 4 contiguous loads + add + shift + integer sum pack stored into `ta_dst[idx_dst]`.
+    LoadTa4AddPackStore {
+        ta_src: u8,
+        idx_src: u8,
+        ta_dst: u8,
+        idx_dst: u8,
+        pool_idx: u16,
+    },
+    /// Peephole-fused dual index update `r0 += imm0; r1 += imm1` (`r0 != r1`).
+    Step2 {
+        r0: u8,
+        imm0: i8,
+        r1: u8,
+        imm1: i8,
+    },
     /// Unconditional forward jump within the loop body.
     Jump {
         target_op: u16,
@@ -322,6 +359,51 @@ pub(crate) enum NumericOp {
 
 const _: () = assert!(size_of::<NumericOp>() <= 8);
 
+/// Four parallel 4-term non-FMA dot products sharing 4 weight registers,
+/// optionally fused with a trailing 4-lane state-shift (`shift_dst = dst; dst = result`)
+/// and a secondary 4-lane state copy (`shift2_dst = shift2_src`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Dot4x4Plan {
+    pub(crate) dst: [u8; 4],
+    pub(crate) w: [u8; 4],
+    pub(crate) a0: [u8; 4],
+    pub(crate) a1: [u8; 4],
+    pub(crate) a2: [u8; 4],
+    pub(crate) a3: [u8; 4],
+    pub(crate) shift_dst: [u8; 4],
+    pub(crate) shift2_dst: [u8; 4],
+    pub(crate) shift2_src: [u8; 4],
+    pub(crate) has_shift: bool,
+    pub(crate) has_shift2: bool,
+}
+
+/// Fused 4-element contiguous load + add + shift + integer sum pack.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pack4Plan {
+    pub(crate) addend: [u8; 4],
+    pub(crate) shift: [u8; 4],
+}
+
+/// Loop-invariant per-iteration stride for an affine index register.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum IndexStep {
+    Const(i16),
+    RegPos(u8),
+    RegNeg(u8),
+}
+
+/// Entry-time range-check descriptor proving an array access stays in bounds
+/// and integer-indexed across every iteration of a straight-line counted loop.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BoundsCheckPlan {
+    pub(crate) ta: u8,
+    pub(crate) idx_slot: u8,
+    pub(crate) step: IndexStep,
+    pub(crate) min_off: i8,
+    pub(crate) max_off: i8,
+    pub(crate) written_before: bool,
+}
+
 /// Precompiled numeric / `TypedArray` / dense `Array` inner loop attached to a [`CodeBlock`].
 #[derive(Clone, Debug)]
 pub(crate) struct NumericLoop {
@@ -333,6 +415,7 @@ pub(crate) struct NumericLoop {
     pub(crate) limit_slot: u8,
     pub(crate) limit_is_binding: bool,
     pub(crate) has_branches: bool,
+    pub(crate) counter_read_in_body: bool,
     pub(crate) ta_written_mask: u8,
     pub(crate) input_mask: u64,
     pub(crate) written_mask: u64,
@@ -348,6 +431,9 @@ pub(crate) struct NumericLoop {
     pub(crate) move_pool: Box<[(u8, u8)]>,
     pub(crate) dot4_pool: Box<[[u8; 8]]>,
     pub(crate) u8x4_pool: Box<[[u8; 4]]>,
+    pub(crate) dot4x4_pool: Box<[Dot4x4Plan]>,
+    pub(crate) pack4_pool: Box<[Pack4Plan]>,
+    pub(crate) bounds_checks: Option<Box<[BoundsCheckPlan]>>,
     /// Basic-block boundaries for loops with forward branches (`len == num_blocks + 1`, last == `ops.len()`).
     pub(crate) block_starts: Box<[u16]>,
     pub(crate) block_written: Box<[u64]>,
@@ -786,21 +872,40 @@ fn is_slot_dead_after(
     move_pool: &[(u8, u8)],
     dot4_pool: &[[u8; 8]],
     u8x4_pool: &[[u8; 4]],
+    dot4x4_pool: &[Dot4x4Plan],
+    pack4_pool: &[Pack4Plan],
 ) -> bool {
     let op_reads = |op: NumericOp| -> bool {
         let mut read = false;
-        for_each_op_read(op, move_pool, dot4_pool, u8x4_pool, |r| {
-            if r == slot {
-                read = true;
-            }
-        });
+        for_each_op_read(
+            op,
+            move_pool,
+            dot4_pool,
+            u8x4_pool,
+            dot4x4_pool,
+            pack4_pool,
+            |r| {
+                if r == slot {
+                    read = true;
+                }
+            },
+        );
         read
     };
     let op_writes = |op: NumericOp| -> bool {
         let mut def = 0u64;
         let mut wr = 0u64;
         let mut tk = 0u64;
-        apply_op_writes(op, move_pool, u8x4_pool, &mut def, &mut wr, &mut tk);
+        apply_op_writes(
+            op,
+            move_pool,
+            dot4_pool,
+            u8x4_pool,
+            dot4x4_pool,
+            &mut def,
+            &mut wr,
+            &mut tk,
+        );
         (wr >> slot) & 1 != 0
     };
 
@@ -833,7 +938,7 @@ fn is_slot_dead_after(
 /// Every fusion preserves exact ECMAScript IEEE-754 and bailout semantics: an
 /// intermediate register `t` is elided only when `t` is overwritten by the fused
 /// instruction or proven dead after the fused consumer across the entire CFG.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn peephole_optimize(
     mut ops: Vec<NumericOp>,
     mut orig_pcs: Vec<u32>,
@@ -843,6 +948,8 @@ fn peephole_optimize(
     move_pool: &mut Vec<(u8, u8)>,
     dot4_pool: &mut Vec<[u8; 8]>,
     u8x4_pool: &mut Vec<[u8; 4]>,
+    dot4x4_pool: &mut Vec<Dot4x4Plan>,
+    pack4_pool: &mut Vec<Pack4Plan>,
 ) -> (Vec<NumericOp>, Vec<u32>) {
     // Pass 1: Fuse `Dot4`, `UnpackBytes4`, `ConstI16 + Sub -> AddI16`, and `Add + ToInt32/ShlImm -> AddShlImm`.
     let mut out_ops = Vec::with_capacity(ops.len());
@@ -893,6 +1000,8 @@ fn peephole_optimize(
                     move_pool,
                     dot4_pool,
                     u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
                 ))
             && (t2 == t3
                 || t2 == dst
@@ -906,6 +1015,8 @@ fn peephole_optimize(
                     move_pool,
                     dot4_pool,
                     u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
                 ))
             && (t3 == dst
                 || is_slot_dead_after(
@@ -918,6 +1029,8 @@ fn peephole_optimize(
                     move_pool,
                     dot4_pool,
                     u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
                 ))
             && let Ok(pool_idx) = u16::try_from(dot4_pool.len())
         {
@@ -989,6 +1102,8 @@ fn peephole_optimize(
                     move_pool,
                     dot4_pool,
                     u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
                 ))
         {
             out_ops.push(NumericOp::AddI16 {
@@ -1022,6 +1137,8 @@ fn peephole_optimize(
                         move_pool,
                         dot4_pool,
                         u8x4_pool,
+                        dot4x4_pool,
+                        pack4_pool,
                     ))
             {
                 out_ops.push(NumericOp::AddShlImm { dst, a, b, shift });
@@ -1039,16 +1156,48 @@ fn peephole_optimize(
     ops = out_ops;
     orig_pcs = out_pcs;
 
-    // Pass 2: Fuse `AddShlImm(t, a, b, s)` + `Add(dst, acc, t)` -> `AccAddShlImm`,
-    // `IncLoadTa(t, ta, idx)` + `Add(dst, acc, t)` -> `IncLoadAdd`,
-    // `AddMul(t, acc, a, b)` + `Mul(dst, t, c)` -> `AddMulMul`,
-    // `StoreTa(val, ta, idx, 0)` + `Move/MoveTake(dst, val)` -> `StoreMove`,
-    // contiguous `StoreTa(v0..v3, ta, idx, 0..=3)` -> `StoreTa4`,
-    // and runs of >= 2 `Move`/`MoveTake` ops -> `MoveRun`.
+    // Pass 2: Fuse `IncLoadAdd`, `AddMulMul`, `StoreMove`, `AccAddShlImm`, `StoreTa4`,
+    // `LoadTaUnpackBytes4`, `Step2`, and `MoveRun`/`Move4`.
     let mut out_ops2 = Vec::with_capacity(ops.len());
     let mut out_pcs2 = Vec::with_capacity(orig_pcs.len());
     let mut j = 0;
     while j < ops.len() {
+        // `LoadTa(t, ta, idx, offset)` + `UnpackBytes4(t, pool_idx)` -> `LoadTaUnpackBytes4`.
+        if j + 1 < ops.len()
+            && let NumericOp::LoadTa {
+                dst: t,
+                ta,
+                idx,
+                offset,
+            } = ops[j]
+            && let NumericOp::UnpackBytes4 { src, idx: pool_idx } = ops[j + 1]
+            && src == t
+            && (u8x4_pool[pool_idx as usize].contains(&t)
+                || is_slot_dead_after(
+                    &ops,
+                    t,
+                    j + 1,
+                    scalar_regs,
+                    decoded,
+                    backedge_idx,
+                    move_pool,
+                    dot4_pool,
+                    u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
+                ))
+        {
+            out_ops2.push(NumericOp::LoadTaUnpackBytes4 {
+                ta,
+                idx,
+                offset,
+                pool_idx,
+            });
+            out_pcs2.push(orig_pcs[j]);
+            j += 2;
+            continue;
+        }
+
         // `IncLoadTa(t, ta, idx)` + `Add(dst, acc, t)` -> `IncLoadAdd`.
         if j + 1 < ops.len()
             && let NumericOp::IncLoadTa { dst: t, ta, idx } = ops[j]
@@ -1071,6 +1220,8 @@ fn peephole_optimize(
                     move_pool,
                     dot4_pool,
                     u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
                 ))
         {
             let acc = if add_a == t { add_b } else { add_a };
@@ -1101,6 +1252,8 @@ fn peephole_optimize(
                     move_pool,
                     dot4_pool,
                     u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
                 ))
             && let Ok(pool_idx) = u16::try_from(u8x4_pool.len())
         {
@@ -1164,6 +1317,8 @@ fn peephole_optimize(
                     move_pool,
                     dot4_pool,
                     u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
                 ))
             && let Ok(pool_idx) = u16::try_from(u8x4_pool.len())
         {
@@ -1220,7 +1375,36 @@ fn peephole_optimize(
             continue;
         }
 
-        // Run of >= 2 consecutive `Move` / `MoveTake` instructions -> `MoveRun`.
+        // Two consecutive independent self-increments `r0 += imm0; r1 += imm1` -> `Step2`.
+        if j + 1 < ops.len()
+            && let NumericOp::AddI16 {
+                dst: r0,
+                src: s0,
+                imm: imm0,
+            } = ops[j]
+            && r0 == s0
+            && let Ok(imm0_i8) = i8::try_from(imm0)
+            && let NumericOp::AddI16 {
+                dst: r1,
+                src: s1,
+                imm: imm1,
+            } = ops[j + 1]
+            && r1 == s1
+            && r0 != r1
+            && let Ok(imm1_i8) = i8::try_from(imm1)
+        {
+            out_ops2.push(NumericOp::Step2 {
+                r0,
+                imm0: imm0_i8,
+                r1,
+                imm1: imm1_i8,
+            });
+            out_pcs2.push(orig_pcs[j]);
+            j += 2;
+            continue;
+        }
+
+        // Run of >= 2 consecutive `Move` / `MoveTake` instructions -> `Move4` / `MoveRun`.
         if matches!(ops[j], NumericOp::Move { .. } | NumericOp::MoveTake { .. }) {
             let mut end = j + 1;
             while end < ops.len()
@@ -1232,6 +1416,21 @@ fn peephole_optimize(
                 end += 1;
             }
             let run_len = end - j;
+            if run_len == 4
+                && let [
+                    NumericOp::Move { dst: d0, src: s0 },
+                    NumericOp::Move { dst: d1, src: s1 },
+                    NumericOp::Move { dst: d2, src: s2 },
+                    NumericOp::Move { dst: d3, src: s3 },
+                ] = ops[j..end]
+                && let Ok(pool_idx) = u16::try_from(dot4_pool.len())
+            {
+                dot4_pool.push([d0, s0, d1, s1, d2, s2, d3, s3]);
+                out_ops2.push(NumericOp::Move4 { idx: pool_idx });
+                out_pcs2.push(orig_pcs[j]);
+                j = end;
+                continue;
+            }
             if run_len >= 2
                 && let Ok(start) = u16::try_from(move_pool.len())
                 && let Ok(len) = u16::try_from(run_len)
@@ -1257,7 +1456,569 @@ fn peephole_optimize(
         j += 1;
     }
 
-    (out_ops2, out_pcs2)
+    ops = out_ops2;
+    orig_pcs = out_pcs2;
+
+    // Pass 3: Fuse 4 parallel `Dot4`s with shared weights -> `Dot4x4` (and optional trailing
+    // 8-move shift from `MoveRun`), and 4 contiguous `LoadTa` + `AddShlImm`/`AccAddShlImm`
+    // (+ optional `StoreTa`) -> `LoadTa4AddPack` / `LoadTa4AddPackStore`.
+    let mut out_ops3 = Vec::with_capacity(ops.len());
+    let mut out_pcs3 = Vec::with_capacity(orig_pcs.len());
+    let mut k = 0;
+    while k < ops.len() {
+        // 4 consecutive `Dot4` ops sharing the same 4 weights -> `Dot4x4`.
+        if k + 3 < ops.len()
+            && let NumericOp::Dot4 { dst: d0, idx: p0 } = ops[k]
+            && let NumericOp::Dot4 { dst: d1, idx: p1 } = ops[k + 1]
+            && let NumericOp::Dot4 { dst: d2, idx: p2 } = ops[k + 2]
+            && let NumericOp::Dot4 { dst: d3, idx: p3 } = ops[k + 3]
+        {
+            let dst = [d0, d1, d2, d3];
+            let entries = [
+                dot4_pool[p0 as usize],
+                dot4_pool[p1 as usize],
+                dot4_pool[p2 as usize],
+                dot4_pool[p3 as usize],
+            ];
+            let mut w = [0u8; 4];
+            let mut a = [[0u8; 4]; 4];
+            let mut shared_ok = true;
+            for term in 0..4 {
+                let x0 = entries[0][term * 2];
+                let y0 = entries[0][term * 2 + 1];
+                let match_weight = |cand: u8| -> Option<[u8; 4]> {
+                    let mut vals = [0u8; 4];
+                    for lane in 0..4 {
+                        let lx = entries[lane][term * 2];
+                        let ly = entries[lane][term * 2 + 1];
+                        if ly == cand {
+                            vals[lane] = lx;
+                        } else if lx == cand {
+                            vals[lane] = ly;
+                        } else {
+                            return None;
+                        }
+                    }
+                    Some(vals)
+                };
+                if let Some(vals) = match_weight(y0) {
+                    w[term] = y0;
+                    a[term] = vals;
+                } else if let Some(vals) = match_weight(x0) {
+                    w[term] = x0;
+                    a[term] = vals;
+                } else {
+                    shared_ok = false;
+                    break;
+                }
+            }
+            if shared_ok {
+                // Verify no earlier lane's destination is read by any later lane.
+                let mut indep_ok = true;
+                for lane in 0..3 {
+                    let d = dst[lane];
+                    if w.contains(&d) {
+                        indep_ok = false;
+                        break;
+                    }
+                    for later in (lane + 1)..4 {
+                        if a[0][later] == d
+                            || a[1][later] == d
+                            || a[2][later] == d
+                            || a[3][later] == d
+                        {
+                            indep_ok = false;
+                            break;
+                        }
+                    }
+                    if !indep_ok {
+                        break;
+                    }
+                }
+                if indep_ok && let Ok(plan_idx) = u16::try_from(dot4x4_pool.len()) {
+                    let mut plan = Dot4x4Plan {
+                        dst,
+                        w,
+                        a0: a[0],
+                        a1: a[1],
+                        a2: a[2],
+                        a3: a[3],
+                        shift_dst: [0; 4],
+                        shift2_dst: [0; 4],
+                        shift2_src: [0; 4],
+                        has_shift: false,
+                        has_shift2: false,
+                    };
+
+                    // Check if immediately followed by a `MoveRun` whose first 8 moves
+                    // shift `ppo[0..4] = po[0..4]; po[0..4] = dst[0..4]` with `dst[0..4]` dead
+                    // (stripping `MOVE_TAKE_BIT` since `po` is overwritten immediately and `dst` is dead).
+                    let mut consumed_move_run = false;
+                    let mut trailing_op: Option<NumericOp> = None;
+                    if k + 4 < ops.len()
+                        && let NumericOp::MoveRun { start, len } = ops[k + 4]
+                        && len >= 8
+                    {
+                        let s = start as usize;
+                        let l = len as usize;
+                        let mv = &move_pool[s..s + l];
+                        let ppo = [mv[0].0, mv[1].0, mv[2].0, mv[3].0];
+                        let po_src = [
+                            mv[0].1 & !MOVE_TAKE_BIT,
+                            mv[1].1 & !MOVE_TAKE_BIT,
+                            mv[2].1 & !MOVE_TAKE_BIT,
+                            mv[3].1 & !MOVE_TAKE_BIT,
+                        ];
+                        let po_dst = [mv[4].0, mv[5].0, mv[6].0, mv[7].0];
+                        let co_src = [
+                            mv[4].1 & !MOVE_TAKE_BIT,
+                            mv[5].1 & !MOVE_TAKE_BIT,
+                            mv[6].1 & !MOVE_TAKE_BIT,
+                            mv[7].1 & !MOVE_TAKE_BIT,
+                        ];
+                        let distinct4 = |v: [u8; 4]| {
+                            v[0] != v[1]
+                                && v[0] != v[2]
+                                && v[0] != v[3]
+                                && v[1] != v[2]
+                                && v[1] != v[3]
+                                && v[2] != v[3]
+                        };
+                        let tail = &mv[8..];
+                        if po_src == po_dst
+                            && co_src == dst
+                            && distinct4(ppo)
+                            && distinct4(po_dst)
+                            && distinct4(dst)
+                            && !ppo.iter().any(|x| po_dst.contains(x) || dst.contains(x))
+                            && !po_dst.iter().any(|x| dst.contains(x))
+                            && !tail
+                                .iter()
+                                .any(|&(_, src)| dst.contains(&(src & !MOVE_TAKE_BIT)))
+                            && dst.iter().all(|&d| {
+                                tail.iter().any(|&(td, _)| td == d)
+                                    || is_slot_dead_after(
+                                        &ops,
+                                        d,
+                                        k + 4,
+                                        scalar_regs,
+                                        decoded,
+                                        backedge_idx,
+                                        move_pool,
+                                        dot4_pool,
+                                        u8x4_pool,
+                                        dot4x4_pool,
+                                        pack4_pool,
+                                    )
+                            })
+                        {
+                            plan.shift_dst = ppo;
+                            plan.dst = po_dst;
+                            plan.has_shift = true;
+                            consumed_move_run = true;
+                            let rem = l - 8;
+                            // If exactly 4 trailing moves form a clean 4-lane copy `s2d = s2s`
+                            // (with any `MoveTake` sources proven dead after `k + 4`), fold them
+                            // into `Dot4x4` directly so the entire `MoveRun` disappears.
+                            if rem == 4 {
+                                let s2d = [tail[0].0, tail[1].0, tail[2].0, tail[3].0];
+                                let s2s = [
+                                    tail[0].1 & !MOVE_TAKE_BIT,
+                                    tail[1].1 & !MOVE_TAKE_BIT,
+                                    tail[2].1 & !MOVE_TAKE_BIT,
+                                    tail[3].1 & !MOVE_TAKE_BIT,
+                                ];
+                                let tail_takes_ok = tail.iter().all(|&(_, raw_s)| {
+                                    raw_s & MOVE_TAKE_BIT == 0
+                                        || is_slot_dead_after(
+                                            &ops,
+                                            raw_s & !MOVE_TAKE_BIT,
+                                            k + 4,
+                                            scalar_regs,
+                                            decoded,
+                                            backedge_idx,
+                                            move_pool,
+                                            dot4_pool,
+                                            u8x4_pool,
+                                            dot4x4_pool,
+                                            pack4_pool,
+                                        )
+                                });
+                                if distinct4(s2d)
+                                    && distinct4(s2s)
+                                    && !s2d.iter().any(|x| s2s.contains(x))
+                                    && !s2s.iter().any(|x| ppo.contains(x) || po_dst.contains(x))
+                                    && tail_takes_ok
+                                {
+                                    plan.shift2_dst = s2d;
+                                    plan.shift2_src = s2s;
+                                    plan.has_shift2 = true;
+                                } else if tail_takes_ok
+                                    && let Ok(m4_idx) = u16::try_from(dot4_pool.len())
+                                {
+                                    dot4_pool.push([
+                                        s2d[0], s2s[0], s2d[1], s2s[1], s2d[2], s2s[2], s2d[3],
+                                        s2s[3],
+                                    ]);
+                                    trailing_op = Some(NumericOp::Move4 { idx: m4_idx });
+                                } else {
+                                    trailing_op = Some(NumericOp::MoveRun {
+                                        start: start + 8,
+                                        len: len - 8,
+                                    });
+                                }
+                            } else if rem >= 2 {
+                                trailing_op = Some(NumericOp::MoveRun {
+                                    start: start + 8,
+                                    len: len - 8,
+                                });
+                            } else if rem == 1 {
+                                let (td, ts) = tail[0];
+                                trailing_op = Some(if ts & MOVE_TAKE_BIT != 0 {
+                                    NumericOp::MoveTake {
+                                        dst: td,
+                                        src: ts & !MOVE_TAKE_BIT,
+                                    }
+                                } else {
+                                    NumericOp::Move { dst: td, src: ts }
+                                });
+                            }
+                        }
+                    }
+
+                    dot4x4_pool.push(plan);
+                    out_ops3.push(NumericOp::Dot4x4 { idx: plan_idx });
+                    out_pcs3.push(orig_pcs[k]);
+                    if consumed_move_run {
+                        if let Some(top) = trailing_op {
+                            out_ops3.push(top);
+                            out_pcs3.push(orig_pcs[k + 4]);
+                        }
+                        k += 5;
+                    } else {
+                        k += 4;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // 4 contiguous loads + add + shift + integer sum pack -> `LoadTa4AddPack` / `LoadTa4AddPackStore`.
+        if k + 7 < ops.len()
+            && let NumericOp::LoadTa {
+                dst: t0,
+                ta,
+                idx,
+                offset: 0,
+            } = ops[k]
+            && let NumericOp::AddShlImm {
+                dst: s0,
+                a: a0,
+                b: b0,
+                shift: sh0,
+            } = ops[k + 1]
+            && ((a0 == t0 && b0 != t0) || (b0 == t0 && a0 != t0))
+            && let NumericOp::LoadTa {
+                dst: t1,
+                ta: ta1,
+                idx: idx1,
+                offset: 1,
+            } = ops[k + 2]
+            && ta1 == ta
+            && idx1 == idx
+            && let NumericOp::AccAddShlImm { dst: s1, idx: p1 } = ops[k + 3]
+            && let NumericOp::LoadTa {
+                dst: t2,
+                ta: ta2,
+                idx: idx2,
+                offset: 2,
+            } = ops[k + 4]
+            && ta2 == ta
+            && idx2 == idx
+            && let NumericOp::AccAddShlImm { dst: s2, idx: p2 } = ops[k + 5]
+            && let NumericOp::LoadTa {
+                dst: t3,
+                ta: ta3,
+                idx: idx3,
+                offset: 3,
+            } = ops[k + 6]
+            && ta3 == ta
+            && idx3 == idx
+            && let NumericOp::AccAddShlImm { dst, idx: p3 } = ops[k + 7]
+        {
+            let add0 = if a0 == t0 { b0 } else { a0 };
+            let [acc1, a1, b1, sh1] = u8x4_pool[p1 as usize];
+            let [acc2, a2, b2, sh2] = u8x4_pool[p2 as usize];
+            let [acc3, a3, b3, sh3] = u8x4_pool[p3 as usize];
+            let m1 = acc1 == s0 && ((a1 == t1 && b1 != t1) || (b1 == t1 && a1 != t1));
+            let m2 = acc2 == s1 && ((a2 == t2 && b2 != t2) || (b2 == t2 && a2 != t2));
+            let m3 = acc3 == s2 && ((a3 == t3 && b3 != t3) || (b3 == t3 && a3 != t3));
+            if m1 && m2 && m3 {
+                let add1 = if a1 == t1 { b1 } else { a1 };
+                let add2 = if a2 == t2 { b2 } else { a2 };
+                let add3 = if a3 == t3 { b3 } else { a3 };
+                let inputs = [idx, add0, add1, add2, add3];
+                let temps = [
+                    (t0, k + 1),
+                    (s0, k + 3),
+                    (t1, k + 3),
+                    (s1, k + 5),
+                    (t2, k + 5),
+                    (s2, k + 7),
+                    (t3, k + 7),
+                ];
+                let mut temps_ok = temps.iter().all(|&(t, _)| !inputs.contains(&t));
+                if temps_ok {
+                    // Check each temp is overwritten later in the 8 ops or dead after its last use.
+                    let written_in_group = [t0, s0, t1, s1, t2, s2, t3, dst];
+                    for (pos, &(t, last_use)) in temps.iter().enumerate() {
+                        let overwritten_later = written_in_group[(pos + 1)..].contains(&t);
+                        if !overwritten_later
+                            && !is_slot_dead_after(
+                                &ops,
+                                t,
+                                last_use,
+                                scalar_regs,
+                                decoded,
+                                backedge_idx,
+                                move_pool,
+                                dot4_pool,
+                                u8x4_pool,
+                                dot4x4_pool,
+                                pack4_pool,
+                            )
+                        {
+                            temps_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if temps_ok && let Ok(pool_idx) = u16::try_from(pack4_pool.len()) {
+                    // Check if immediately followed by `StoreTa(dst, ta_dst, idx_dst, 0)` with `dst` dead.
+                    if k + 8 < ops.len()
+                        && let NumericOp::StoreTa {
+                            val,
+                            ta: ta_dst,
+                            idx: idx_dst,
+                            offset: 0,
+                        } = ops[k + 8]
+                        && val == dst
+                        && !temps.iter().any(|&(t, _)| t == idx_dst)
+                        && dst != idx_dst
+                        && is_slot_dead_after(
+                            &ops,
+                            dst,
+                            k + 8,
+                            scalar_regs,
+                            decoded,
+                            backedge_idx,
+                            move_pool,
+                            dot4_pool,
+                            u8x4_pool,
+                            dot4x4_pool,
+                            pack4_pool,
+                        )
+                    {
+                        pack4_pool.push(Pack4Plan {
+                            addend: [add0, add1, add2, add3],
+                            shift: [sh0, sh1, sh2, sh3],
+                        });
+                        out_ops3.push(NumericOp::LoadTa4AddPackStore {
+                            ta_src: ta,
+                            idx_src: idx,
+                            ta_dst,
+                            idx_dst,
+                            pool_idx,
+                        });
+                        out_pcs3.push(orig_pcs[k]);
+                        k += 9;
+                        continue;
+                    }
+
+                    pack4_pool.push(Pack4Plan {
+                        addend: [add0, add1, add2, add3],
+                        shift: [sh0, sh1, sh2, sh3],
+                    });
+                    out_ops3.push(NumericOp::LoadTa4AddPack {
+                        dst,
+                        ta,
+                        idx,
+                        pool_idx,
+                    });
+                    out_pcs3.push(orig_pcs[k]);
+                    k += 8;
+                    continue;
+                }
+            }
+        }
+
+        out_ops3.push(ops[k]);
+        out_pcs3.push(orig_pcs[k]);
+        k += 1;
+    }
+
+    (out_ops3, out_pcs3)
+}
+
+/// Analyzes a straight-line loop's array accesses to determine whether every
+/// element index is an affine induction variable whose range can be validated
+/// once at loop entry (eliminating per-iteration bounds/integer checks).
+fn analyze_straight_line_bounds(
+    ops: &[NumericOp],
+    counter_slot: u8,
+    limit_slot: u8,
+    limit_is_binding: bool,
+    written_mask: u64,
+    move_pool: &[(u8, u8)],
+    dot4_pool: &[[u8; 8]],
+    u8x4_pool: &[[u8; 4]],
+    dot4x4_pool: &[Dot4x4Plan],
+) -> Option<Box<[BoundsCheckPlan]>> {
+    // Reject if the loop body writes the loop counter or scalar limit.
+    let mut body_written = 0u64;
+    let mut tmp_def = 0u64;
+    let mut tmp_taken = 0u64;
+    for &op in ops {
+        apply_op_writes(
+            op,
+            move_pool,
+            dot4_pool,
+            u8x4_pool,
+            dot4x4_pool,
+            &mut tmp_def,
+            &mut body_written,
+            &mut tmp_taken,
+        );
+    }
+    if (body_written >> counter_slot) & 1 != 0 {
+        return None;
+    }
+    if !limit_is_binding && (body_written >> limit_slot) & 1 != 0 {
+        return None;
+    }
+
+    // Track single affine update per scalar slot: `(write_count, op_idx, step)`.
+    let mut write_count = [0u8; MAX_SCALARS];
+    let mut write_pos = [0usize; MAX_SCALARS];
+    let mut write_step = [None::<IndexStep>; MAX_SCALARS];
+
+    for (op_idx, &op) in ops.iter().enumerate() {
+        let mut op_def = 0u64;
+        let mut op_wr = 0u64;
+        let mut op_tk = 0u64;
+        apply_op_writes(
+            op,
+            move_pool,
+            dot4_pool,
+            u8x4_pool,
+            dot4x4_pool,
+            &mut op_def,
+            &mut op_wr,
+            &mut op_tk,
+        );
+        let mut m = op_wr;
+        while m != 0 {
+            let slot = m.trailing_zeros() as usize;
+            m &= m - 1;
+            write_count[slot] = write_count[slot].saturating_add(1);
+            write_pos[slot] = op_idx;
+        }
+        match op {
+            NumericOp::AddI16 { dst, src, imm } if dst == src => {
+                write_step[dst as usize] = Some(IndexStep::Const(imm));
+            }
+            NumericOp::Step2 { r0, imm0, r1, imm1 } => {
+                write_step[r0 as usize] = Some(IndexStep::Const(i16::from(imm0)));
+                write_step[r1 as usize] = Some(IndexStep::Const(i16::from(imm1)));
+            }
+            NumericOp::Add { dst, a, b } => {
+                if dst == a && b != dst && (written_mask >> b) & 1 == 0 {
+                    write_step[dst as usize] = Some(IndexStep::RegPos(b));
+                } else if dst == b && a != dst && (written_mask >> a) & 1 == 0 {
+                    write_step[dst as usize] = Some(IndexStep::RegPos(a));
+                }
+            }
+            NumericOp::Sub { dst, a, b }
+                if dst == a && b != dst && (written_mask >> b) & 1 == 0 =>
+            {
+                write_step[dst as usize] = Some(IndexStep::RegNeg(b));
+            }
+            _ => {}
+        }
+    }
+
+    let mut checks: Vec<BoundsCheckPlan> = Vec::new();
+    let mut push_access = |ta: u8, idx_slot: u8, min_off: i8, max_off: i8, op_idx: usize| -> bool {
+        let s = idx_slot as usize;
+        let (step, written_before) = if write_count[s] == 0 {
+            (IndexStep::Const(0), false)
+        } else if write_count[s] == 1 {
+            let Some(st) = write_step[s] else {
+                return false;
+            };
+            (st, write_pos[s] < op_idx)
+        } else {
+            return false;
+        };
+        checks.push(BoundsCheckPlan {
+            ta,
+            idx_slot,
+            step,
+            min_off,
+            max_off,
+            written_before,
+        });
+        true
+    };
+
+    for (op_idx, &op) in ops.iter().enumerate() {
+        match op {
+            NumericOp::LoadTa {
+                ta, idx, offset, ..
+            }
+            | NumericOp::StoreTa {
+                ta, idx, offset, ..
+            }
+            | NumericOp::LoadTaUnpackBytes4 {
+                ta, idx, offset, ..
+            } => {
+                if !push_access(ta, idx, offset, offset, op_idx) {
+                    return None;
+                }
+            }
+            NumericOp::StoreMove { ta, idx, .. } => {
+                if !push_access(ta, idx, 0, 0, op_idx) {
+                    return None;
+                }
+            }
+            NumericOp::StoreTa4 { ta, idx, .. } | NumericOp::LoadTa4AddPack { ta, idx, .. } => {
+                if !push_access(ta, idx, 0, 3, op_idx) {
+                    return None;
+                }
+            }
+            NumericOp::LoadTa4AddPackStore {
+                ta_src,
+                idx_src,
+                ta_dst,
+                idx_dst,
+                ..
+            } => {
+                if !push_access(ta_src, idx_src, 0, 3, op_idx)
+                    || !push_access(ta_dst, idx_dst, 0, 0, op_idx)
+                {
+                    return None;
+                }
+            }
+            NumericOp::IncLoadTa { .. } | NumericOp::IncLoadAdd { .. } => return None,
+            _ => {}
+        }
+    }
+
+    if checks.is_empty() {
+        None
+    } else {
+        Some(checks.into_boxed_slice())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2002,10 +2763,13 @@ fn compile_single_loop(
     let mut move_pool: Vec<(u8, u8)> = Vec::new();
     let mut dot4_pool: Vec<[u8; 8]> = Vec::new();
     let mut u8x4_pool: Vec<[u8; 4]> = Vec::new();
+    let mut dot4x4_pool: Vec<Dot4x4Plan> = Vec::new();
+    let mut pack4_pool: Vec<Pack4Plan> = Vec::new();
 
     if !has_branches {
-        // General basic-block peephole fusions (`Dot4`, `UnpackBytes4`, `AddShlImm`,
-        // `AccAddShlImm`, `StoreTa4`, `MoveRun`, `ConstI16+Sub -> AddI16`).
+        // General basic-block peephole fusions (`Dot4`, `Dot4x4`, `UnpackBytes4`,
+        // `LoadTaUnpackBytes4`, `AddShlImm`, `AccAddShlImm`, `LoadTa4AddPack`,
+        // `LoadTa4AddPackStore`, `StoreTa4`, `Move4`, `MoveRun`, `Step2`).
         let (opt_ops, opt_pcs) = peephole_optimize(
             ops,
             orig_pcs,
@@ -2015,6 +2779,8 @@ fn compile_single_loop(
             &mut move_pool,
             &mut dot4_pool,
             &mut u8x4_pool,
+            &mut dot4x4_pool,
+            &mut pack4_pool,
         );
         ops = opt_ops;
         orig_pcs = opt_pcs;
@@ -2027,12 +2793,16 @@ fn compile_single_loop(
         }
         let mut written_mask: u64 = 1u64 << counter_slot;
         let mut taken_mask: u64 = 0;
+        let mut counter_read_in_body = false;
 
         for &op in &ops {
             let mut bad_read = false;
             if let NumericOp::MoveRun { start, len } = op {
                 for &(dst, src_enc) in &move_pool[start as usize..start as usize + len as usize] {
                     let src = src_enc & !MOVE_TAKE_BIT;
+                    if src == counter_slot {
+                        counter_read_in_body = true;
+                    }
                     if (taken_mask >> src) & 1 != 0 {
                         bad_read = true;
                         break;
@@ -2052,21 +2822,58 @@ fn compile_single_loop(
                 }
                 continue;
             }
-            for_each_op_read(op, &move_pool, &dot4_pool, &u8x4_pool, |r| {
-                if (taken_mask >> r) & 1 != 0 {
-                    bad_read = true;
+            if let NumericOp::Move4 { idx } = op {
+                let e = dot4_pool[idx as usize];
+                for pair in 0..4 {
+                    let dst = e[pair * 2];
+                    let src = e[pair * 2 + 1];
+                    if src == counter_slot {
+                        counter_read_in_body = true;
+                    }
+                    if (taken_mask >> src) & 1 != 0 {
+                        bad_read = true;
+                        break;
+                    }
+                    if (defined_mask >> src) & 1 == 0 {
+                        input_mask |= 1u64 << src;
+                    }
+                    defined_mask |= 1u64 << dst;
+                    written_mask |= 1u64 << dst;
+                    taken_mask &= !(1u64 << dst);
                 }
-                if (defined_mask >> r) & 1 == 0 {
-                    input_mask |= 1u64 << r;
+                if bad_read {
+                    return None;
                 }
-            });
+                continue;
+            }
+            for_each_op_read(
+                op,
+                &move_pool,
+                &dot4_pool,
+                &u8x4_pool,
+                &dot4x4_pool,
+                &pack4_pool,
+                |r| {
+                    if r == counter_slot {
+                        counter_read_in_body = true;
+                    }
+                    if (taken_mask >> r) & 1 != 0 {
+                        bad_read = true;
+                    }
+                    if (defined_mask >> r) & 1 == 0 {
+                        input_mask |= 1u64 << r;
+                    }
+                },
+            );
             if bad_read {
                 return None;
             }
             apply_op_writes(
                 op,
                 &move_pool,
+                &dot4_pool,
                 &u8x4_pool,
+                &dot4x4_pool,
                 &mut defined_mask,
                 &mut written_mask,
                 &mut taken_mask,
@@ -2087,6 +2894,18 @@ fn compile_single_loop(
             }
         }
 
+        let bounds_checks = analyze_straight_line_bounds(
+            &ops,
+            counter_slot,
+            limit_slot,
+            limit_is_binding,
+            written_mask,
+            &move_pool,
+            &dot4_pool,
+            &u8x4_pool,
+            &dot4x4_pool,
+        );
+
         return Some(NumericLoop {
             body_start,
             backedge_pc,
@@ -2096,6 +2915,7 @@ fn compile_single_loop(
             limit_slot,
             limit_is_binding,
             has_branches: false,
+            counter_read_in_body,
             ta_written_mask,
             input_mask,
             written_mask,
@@ -2111,6 +2931,9 @@ fn compile_single_loop(
             move_pool: move_pool.into_boxed_slice(),
             dot4_pool: dot4_pool.into_boxed_slice(),
             u8x4_pool: u8x4_pool.into_boxed_slice(),
+            dot4x4_pool: dot4x4_pool.into_boxed_slice(),
+            pack4_pool: pack4_pool.into_boxed_slice(),
+            bounds_checks,
             block_starts: Box::new([]),
             block_written: Box::new([]),
             block_taken_set: Box::new([]),
@@ -2215,20 +3038,37 @@ fn compile_single_loop(
 
         for &op in &ops[start..end] {
             let mut bad_read = false;
-            for_each_op_read(op, &move_pool, &dot4_pool, &u8x4_pool, |r| {
-                if (taken >> r) & 1 != 0 {
-                    bad_read = true;
-                }
-                if (def >> r) & 1 == 0 {
-                    input_mask |= 1u64 << r;
-                }
-            });
+            for_each_op_read(
+                op,
+                &move_pool,
+                &dot4_pool,
+                &u8x4_pool,
+                &dot4x4_pool,
+                &pack4_pool,
+                |r| {
+                    if (taken >> r) & 1 != 0 {
+                        bad_read = true;
+                    }
+                    if (def >> r) & 1 == 0 {
+                        input_mask |= 1u64 << r;
+                    }
+                },
+            );
             if bad_read {
                 return None;
             }
             let mut op_wr = 0u64;
             let mut op_tk = 0u64;
-            apply_op_writes(op, &move_pool, &u8x4_pool, &mut def, &mut op_wr, &mut op_tk);
+            apply_op_writes(
+                op,
+                &move_pool,
+                &dot4_pool,
+                &u8x4_pool,
+                &dot4x4_pool,
+                &mut def,
+                &mut op_wr,
+                &mut op_tk,
+            );
             if op_wr != 0 {
                 bw |= op_wr;
                 taken &= !op_wr;
@@ -2320,6 +3160,7 @@ fn compile_single_loop(
         limit_slot,
         limit_is_binding,
         has_branches: true,
+        counter_read_in_body: true,
         ta_written_mask,
         input_mask,
         written_mask: 1u64 << counter_slot,
@@ -2335,6 +3176,9 @@ fn compile_single_loop(
         move_pool: move_pool.into_boxed_slice(),
         dot4_pool: dot4_pool.into_boxed_slice(),
         u8x4_pool: u8x4_pool.into_boxed_slice(),
+        dot4x4_pool: dot4x4_pool.into_boxed_slice(),
+        pack4_pool: pack4_pool.into_boxed_slice(),
+        bounds_checks: None,
         block_starts: block_starts.into_boxed_slice(),
         block_written: block_written.into_boxed_slice(),
         block_taken_set: block_taken_set.into_boxed_slice(),
@@ -2347,6 +3191,8 @@ fn for_each_op_read(
     move_pool: &[(u8, u8)],
     dot4_pool: &[[u8; 8]],
     u8x4_pool: &[[u8; 4]],
+    dot4x4_pool: &[Dot4x4Plan],
+    pack4_pool: &[Pack4Plan],
     mut f: impl FnMut(u8),
 ) {
     match op {
@@ -2366,11 +3212,23 @@ fn for_each_op_read(
         | NumericOp::ShrAndU8 { src, .. }
         | NumericOp::UnpackBytes4 { src, .. }
         | NumericOp::LoadTa { idx: src, .. }
+        | NumericOp::LoadTaUnpackBytes4 { idx: src, .. }
         | NumericOp::IncLoadTa { idx: src, .. } => f(src),
         NumericOp::MoveRun { start, len } => {
             for &(_, src_enc) in &move_pool[start as usize..start as usize + len as usize] {
                 f(src_enc & !MOVE_TAKE_BIT);
             }
+        }
+        NumericOp::Move4 { idx } => {
+            let e = dot4_pool[idx as usize];
+            f(e[1]);
+            f(e[3]);
+            f(e[5]);
+            f(e[7]);
+        }
+        NumericOp::Step2 { r0, r1, .. } => {
+            f(r0);
+            f(r1);
         }
         NumericOp::Neg { reg } | NumericOp::BitNot { reg } => f(reg),
         NumericOp::Add { a, b, .. }
@@ -2409,6 +3267,34 @@ fn for_each_op_read(
                 f(r);
             }
         }
+        NumericOp::Dot4x4 { idx } => {
+            let p = dot4x4_pool[idx as usize];
+            for r in p.w {
+                f(r);
+            }
+            for r in p.a0 {
+                f(r);
+            }
+            for r in p.a1 {
+                f(r);
+            }
+            for r in p.a2 {
+                f(r);
+            }
+            for r in p.a3 {
+                f(r);
+            }
+            if p.has_shift {
+                for r in p.dst {
+                    f(r);
+                }
+            }
+            if p.has_shift2 {
+                for r in p.shift2_src {
+                    f(r);
+                }
+            }
+        }
         NumericOp::AddMulMul { idx, .. } => {
             for r in u8x4_pool[idx as usize] {
                 f(r);
@@ -2426,13 +3312,34 @@ fn for_each_op_read(
                 f(v);
             }
         }
+        NumericOp::LoadTa4AddPack { idx, pool_idx, .. } => {
+            f(idx);
+            for b in pack4_pool[pool_idx as usize].addend {
+                f(b);
+            }
+        }
+        NumericOp::LoadTa4AddPackStore {
+            idx_src,
+            idx_dst,
+            pool_idx,
+            ..
+        } => {
+            f(idx_src);
+            f(idx_dst);
+            for b in pack4_pool[pool_idx as usize].addend {
+                f(b);
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_op_writes(
     op: NumericOp,
     move_pool: &[(u8, u8)],
+    dot4_pool: &[[u8; 8]],
     u8x4_pool: &[[u8; 4]],
+    dot4x4_pool: &[Dot4x4Plan],
     defined_mask: &mut u64,
     written_mask: &mut u64,
     taken_mask: &mut u64,
@@ -2470,6 +3377,7 @@ fn apply_op_writes(
         | NumericOp::AddShlImm { dst, .. }
         | NumericOp::AccAddShlImm { dst, .. }
         | NumericOp::LoadTa { dst, .. }
+        | NumericOp::LoadTa4AddPack { dst, .. }
         | NumericOp::LoadBinding { dst, .. }
         | NumericOp::AddMulMul { dst, .. } => mark_write(dst),
         NumericOp::Neg { reg } | NumericOp::BitNot { reg } | NumericOp::Clamp { reg, .. } => {
@@ -2497,9 +3405,37 @@ fn apply_op_writes(
                 }
             }
         }
-        NumericOp::UnpackBytes4 { idx, .. } => {
+        NumericOp::Move4 { idx } => {
+            let e = dot4_pool[idx as usize];
+            mark_write(e[0]);
+            mark_write(e[2]);
+            mark_write(e[4]);
+            mark_write(e[6]);
+        }
+        NumericOp::Step2 { r0, r1, .. } => {
+            mark_write(r0);
+            mark_write(r1);
+        }
+        NumericOp::UnpackBytes4 { idx, .. }
+        | NumericOp::LoadTaUnpackBytes4 { pool_idx: idx, .. } => {
             for d in u8x4_pool[idx as usize] {
                 mark_write(d);
+            }
+        }
+        NumericOp::Dot4x4 { idx } => {
+            let p = dot4x4_pool[idx as usize];
+            if p.has_shift {
+                for d in p.shift_dst {
+                    mark_write(d);
+                }
+            }
+            for d in p.dst {
+                mark_write(d);
+            }
+            if p.has_shift2 {
+                for d in p.shift2_dst {
+                    mark_write(d);
+                }
             }
         }
         NumericOp::IncLoadTa { dst, idx, .. } | NumericOp::IncLoadAdd { dst, idx, .. } => {
@@ -2508,6 +3444,7 @@ fn apply_op_writes(
         }
         NumericOp::StoreTa { .. }
         | NumericOp::StoreTa4 { .. }
+        | NumericOp::LoadTa4AddPackStore { .. }
         | NumericOp::Jump { .. }
         | NumericOp::JumpIfNotLt { .. }
         | NumericOp::JumpIfNotLe { .. }
@@ -2524,11 +3461,27 @@ fn apply_op_writes(
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn f64_to_i32_fast(f: f64) -> i32 {
-    if (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&f) {
-        (f as i64) as i32
+    if f.abs() <= 9_007_199_254_740_992.0 {
+        // SAFETY: `f.abs() <= 2^53` guarantees `f` is finite and within `[i64::MIN, i64::MAX]`.
+        unsafe { f.to_int_unchecked::<i64>() as i32 }
     } else {
         f64_to_int32(f)
     }
+}
+
+/// Validates that `idx_f` is an exact non-negative integer strictly less than
+/// `len_f64` (where `len_f64 <= 2^53`) without emitting a saturating float-to-int cast.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn checked_index(idx_f: f64, len_f64: f64) -> Option<usize> {
+    if idx_f >= 0.0 && idx_f < len_f64 {
+        // SAFETY: `0.0 <= idx_f < len_f64 <= 2^53` guarantees finite non-negative in `usize` range.
+        let i = unsafe { idx_f.to_int_unchecked::<usize>() };
+        if (i as f64) == idx_f {
+            return Some(i);
+        }
+    }
+    None
 }
 
 #[inline(always)]
@@ -2581,6 +3534,8 @@ impl SeqKind {
 struct SeqView {
     ptr: *mut u8,
     len: u64,
+    len_f64: f64,
+    len4_f64: f64,
     kind: SeqKind,
 }
 
@@ -2588,8 +3543,24 @@ impl SeqView {
     const EMPTY: Self = Self {
         ptr: std::ptr::null_mut(),
         len: 0,
+        len_f64: 0.0,
+        len4_f64: 0.0,
         kind: SeqKind::DenseF64,
     };
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    const fn new(ptr: *mut u8, len: u64, kind: SeqKind) -> Self {
+        let len_f64 = len as f64;
+        let len4_f64 = if len >= 4 { (len - 3) as f64 } else { 0.0 };
+        Self {
+            ptr,
+            len,
+            len_f64,
+            len4_f64,
+            kind,
+        }
+    }
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
@@ -2715,11 +3686,8 @@ impl SeqView {
             }
             SeqKind::Float32 => {
                 unsafe {
-                    let p = base.cast::<f32>().add(index);
-                    p.write_unaligned(v0 as f32);
-                    p.add(1).write_unaligned(v1 as f32);
-                    p.add(2).write_unaligned(v2 as f32);
-                    p.add(3).write_unaligned(v3 as f32);
+                    let p = base.cast::<[f32; 4]>().byte_add(index * 4);
+                    p.write_unaligned([v0 as f32, v1 as f32, v2 as f32, v3 as f32]);
                 }
                 true
             }
@@ -2805,7 +3773,9 @@ fn flush_on_bail(
         apply_op_writes(
             op,
             &plan.move_pool,
+            &plan.dot4_pool,
             &plan.u8x4_pool,
+            &plan.dot4x4_pool,
             &mut defined,
             &mut written,
             &mut taken,
@@ -2833,7 +3803,9 @@ fn flush_on_bail_cfg(
         apply_op_writes(
             op,
             &plan.move_pool,
+            &plan.dot4_pool,
             &plan.u8x4_pool,
+            &plan.dot4x4_pool,
             &mut defined,
             &mut written,
             &mut taken,
@@ -2856,11 +3828,229 @@ unsafe fn rset(regs: *mut f64, slot: u8, val: f64) {
     unsafe { *regs.add(slot as usize) = val };
 }
 
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn exec_unpack_bytes4_u32(rp_f64: *mut f64, v: u32, dsts: [u8; 4]) {
+    let [d0, d1, d2, d3] = dsts;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_cvtepi32_pd, _mm_cvtsi32_si128, _mm_setzero_si128, _mm_srli_si128, _mm_storeh_pd,
+            _mm_storel_pd, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+        };
+        let zero = _mm_setzero_si128();
+        let x = _mm_cvtsi32_si128(v as i32);
+        let x16 = _mm_unpacklo_epi8(x, zero);
+        let x32 = _mm_unpacklo_epi16(x16, zero);
+        let lo = _mm_cvtepi32_pd(x32);
+        let hi = _mm_cvtepi32_pd(_mm_srli_si128::<8>(x32));
+        _mm_storel_pd(rp_f64.add(d0 as usize), lo);
+        _mm_storeh_pd(rp_f64.add(d1 as usize), lo);
+        _mm_storel_pd(rp_f64.add(d2 as usize), hi);
+        _mm_storeh_pd(rp_f64.add(d3 as usize), hi);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        rset(rp_f64, d0, f64::from(v & 0xff));
+        rset(rp_f64, d1, f64::from((v >> 8) & 0xff));
+        rset(rp_f64, d2, f64::from((v >> 16) & 0xff));
+        rset(rp_f64, d3, f64::from(v >> 24));
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn exec_dot4x4(rp_f64: *mut f64, p: &Dot4x4Plan) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_add_pd, _mm_mul_pd, _mm_set_pd, _mm_set1_pd, _mm_storeh_pd, _mm_storel_pd,
+        };
+        let w0 = _mm_set1_pd(rget(rp_f64, p.w[0]));
+        let w1 = _mm_set1_pd(rget(rp_f64, p.w[1]));
+        let w2 = _mm_set1_pd(rget(rp_f64, p.w[2]));
+        let w3 = _mm_set1_pd(rget(rp_f64, p.w[3]));
+
+        let a0_01 = _mm_set_pd(rget(rp_f64, p.a0[1]), rget(rp_f64, p.a0[0]));
+        let a1_01 = _mm_set_pd(rget(rp_f64, p.a1[1]), rget(rp_f64, p.a1[0]));
+        let a2_01 = _mm_set_pd(rget(rp_f64, p.a2[1]), rget(rp_f64, p.a2[0]));
+        let a3_01 = _mm_set_pd(rget(rp_f64, p.a3[1]), rget(rp_f64, p.a3[0]));
+        let s01 = _mm_add_pd(
+            _mm_add_pd(
+                _mm_add_pd(_mm_mul_pd(a0_01, w0), _mm_mul_pd(a1_01, w1)),
+                _mm_mul_pd(a2_01, w2),
+            ),
+            _mm_mul_pd(a3_01, w3),
+        );
+
+        let a0_23 = _mm_set_pd(rget(rp_f64, p.a0[3]), rget(rp_f64, p.a0[2]));
+        let a1_23 = _mm_set_pd(rget(rp_f64, p.a1[3]), rget(rp_f64, p.a1[2]));
+        let a2_23 = _mm_set_pd(rget(rp_f64, p.a2[3]), rget(rp_f64, p.a2[2]));
+        let a3_23 = _mm_set_pd(rget(rp_f64, p.a3[3]), rget(rp_f64, p.a3[2]));
+        let s23 = _mm_add_pd(
+            _mm_add_pd(
+                _mm_add_pd(_mm_mul_pd(a0_23, w0), _mm_mul_pd(a1_23, w1)),
+                _mm_mul_pd(a2_23, w2),
+            ),
+            _mm_mul_pd(a3_23, w3),
+        );
+
+        if p.has_shift {
+            rset(rp_f64, p.shift_dst[0], rget(rp_f64, p.dst[0]));
+            rset(rp_f64, p.shift_dst[1], rget(rp_f64, p.dst[1]));
+            rset(rp_f64, p.shift_dst[2], rget(rp_f64, p.dst[2]));
+            rset(rp_f64, p.shift_dst[3], rget(rp_f64, p.dst[3]));
+        }
+        _mm_storel_pd(rp_f64.add(p.dst[0] as usize), s01);
+        _mm_storeh_pd(rp_f64.add(p.dst[1] as usize), s01);
+        _mm_storel_pd(rp_f64.add(p.dst[2] as usize), s23);
+        _mm_storeh_pd(rp_f64.add(p.dst[3] as usize), s23);
+        if p.has_shift2 {
+            rset(rp_f64, p.shift2_dst[0], rget(rp_f64, p.shift2_src[0]));
+            rset(rp_f64, p.shift2_dst[1], rget(rp_f64, p.shift2_src[1]));
+            rset(rp_f64, p.shift2_dst[2], rget(rp_f64, p.shift2_src[2]));
+            rset(rp_f64, p.shift2_dst[3], rget(rp_f64, p.shift2_src[3]));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let w0 = rget(rp_f64, p.w[0]);
+        let w1 = rget(rp_f64, p.w[1]);
+        let w2 = rget(rp_f64, p.w[2]);
+        let w3 = rget(rp_f64, p.w[3]);
+        let mut out = [0.0_f64; 4];
+        for lane in 0..4 {
+            let s1 = (rget(rp_f64, p.a0[lane]) * w0) + (rget(rp_f64, p.a1[lane]) * w1);
+            let s2 = s1 + (rget(rp_f64, p.a2[lane]) * w2);
+            out[lane] = s2 + (rget(rp_f64, p.a3[lane]) * w3);
+        }
+        if p.has_shift {
+            for lane in 0..4 {
+                rset(rp_f64, p.shift_dst[lane], rget(rp_f64, p.dst[lane]));
+            }
+        }
+        for lane in 0..4 {
+            rset(rp_f64, p.dst[lane], out[lane]);
+        }
+        if p.has_shift2 {
+            for lane in 0..4 {
+                rset(rp_f64, p.shift2_dst[lane], rget(rp_f64, p.shift2_src[lane]));
+            }
+        }
+    }
+}
+
+/// Computes four shifted `ToInt32(l_k + b_k) << shift_k` terms from 4 loaded `f64`s.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn pack4_terms_from_f64(rp_f64: *mut f64, l: [f64; 4], p: &Pack4Plan) -> [i32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_add_pd, _mm_and_pd, _mm_cmple_pd, _mm_cvtsi128_si64, _mm_cvttpd_epi32,
+            _mm_movemask_pd, _mm_set_pd, _mm_set1_pd,
+        };
+        let s01 = _mm_add_pd(
+            _mm_set_pd(l[1], l[0]),
+            _mm_set_pd(rget(rp_f64, p.addend[1]), rget(rp_f64, p.addend[0])),
+        );
+        let s23 = _mm_add_pd(
+            _mm_set_pd(l[3], l[2]),
+            _mm_set_pd(rget(rp_f64, p.addend[3]), rget(rp_f64, p.addend[2])),
+        );
+        let abs_mask = _mm_set1_pd(f64::from_bits(0x7fff_ffff_ffff_ffff));
+        let lim = _mm_set1_pd(2_147_483_647.0);
+        let ok = _mm_and_pd(
+            _mm_cmple_pd(_mm_and_pd(s01, abs_mask), lim),
+            _mm_cmple_pd(_mm_and_pd(s23, abs_mask), lim),
+        );
+        if _mm_movemask_pd(ok) == 0b11 {
+            let i01 = _mm_cvtsi128_si64(_mm_cvttpd_epi32(s01)) as u64;
+            let i23 = _mm_cvtsi128_si64(_mm_cvttpd_epi32(s23)) as u64;
+            return [
+                (i01 as i32).wrapping_shl(u32::from(p.shift[0])),
+                ((i01 >> 32) as i32).wrapping_shl(u32::from(p.shift[1])),
+                (i23 as i32).wrapping_shl(u32::from(p.shift[2])),
+                ((i23 >> 32) as i32).wrapping_shl(u32::from(p.shift[3])),
+            ];
+        }
+    }
+    unsafe {
+        [
+            f64_to_i32_fast(l[0] + rget(rp_f64, p.addend[0])).wrapping_shl(u32::from(p.shift[0])),
+            f64_to_i32_fast(l[1] + rget(rp_f64, p.addend[1])).wrapping_shl(u32::from(p.shift[1])),
+            f64_to_i32_fast(l[2] + rget(rp_f64, p.addend[2])).wrapping_shl(u32::from(p.shift[2])),
+            f64_to_i32_fast(l[3] + rget(rp_f64, p.addend[3])).wrapping_shl(u32::from(p.shift[3])),
+        ]
+    }
+}
+
+/// Fast path for `pack4` when loading 4 contiguous `f32`s from a `Float32Array`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn pack4_terms_from_f32_ptr(rp_f64: *mut f64, ptr: *const f32, p: &Pack4Plan) -> [i32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::{
+            _mm_add_pd, _mm_and_pd, _mm_cmple_pd, _mm_cvtps_pd, _mm_cvtsi128_si64,
+            _mm_cvttpd_epi32, _mm_loadu_ps, _mm_movehl_ps, _mm_movemask_pd, _mm_set_pd,
+            _mm_set1_pd,
+        };
+        let vf = _mm_loadu_ps(ptr);
+        let l01 = _mm_cvtps_pd(vf);
+        let l23 = _mm_cvtps_pd(_mm_movehl_ps(vf, vf));
+        let s01 = _mm_add_pd(
+            l01,
+            _mm_set_pd(rget(rp_f64, p.addend[1]), rget(rp_f64, p.addend[0])),
+        );
+        let s23 = _mm_add_pd(
+            l23,
+            _mm_set_pd(rget(rp_f64, p.addend[3]), rget(rp_f64, p.addend[2])),
+        );
+        let abs_mask = _mm_set1_pd(f64::from_bits(0x7fff_ffff_ffff_ffff));
+        let lim = _mm_set1_pd(2_147_483_647.0);
+        let ok = _mm_and_pd(
+            _mm_cmple_pd(_mm_and_pd(s01, abs_mask), lim),
+            _mm_cmple_pd(_mm_and_pd(s23, abs_mask), lim),
+        );
+        if _mm_movemask_pd(ok) == 0b11 {
+            let i01 = _mm_cvtsi128_si64(_mm_cvttpd_epi32(s01)) as u64;
+            let i23 = _mm_cvtsi128_si64(_mm_cvttpd_epi32(s23)) as u64;
+            return [
+                (i01 as i32).wrapping_shl(u32::from(p.shift[0])),
+                ((i01 >> 32) as i32).wrapping_shl(u32::from(p.shift[1])),
+                (i23 as i32).wrapping_shl(u32::from(p.shift[2])),
+                ((i23 >> 32) as i32).wrapping_shl(u32::from(p.shift[3])),
+            ];
+        }
+        let [f0, f1, f2, f3] = ptr.cast::<[f32; 4]>().read_unaligned();
+        [
+            f64_to_i32_fast(f64::from(f0) + rget(rp_f64, p.addend[0]))
+                .wrapping_shl(u32::from(p.shift[0])),
+            f64_to_i32_fast(f64::from(f1) + rget(rp_f64, p.addend[1]))
+                .wrapping_shl(u32::from(p.shift[1])),
+            f64_to_i32_fast(f64::from(f2) + rget(rp_f64, p.addend[2]))
+                .wrapping_shl(u32::from(p.shift[2])),
+            f64_to_i32_fast(f64::from(f3) + rget(rp_f64, p.addend[3]))
+                .wrapping_shl(u32::from(p.shift[3])),
+        ]
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe {
+        let [f0, f1, f2, f3] = ptr.cast::<[f32; 4]>().read_unaligned();
+        pack4_terms_from_f64(
+            rp_f64,
+            [f64::from(f0), f64::from(f1), f64::from(f2), f64::from(f3)],
+            p,
+        )
+    }
+}
+
 /// Executes one non-branching [`NumericOp`] against general [`SeqView`]s.
 /// Returns `false` if the op must bail out cleanly to the interpreter at `orig_pcs[op_idx]`.
 #[inline(always)]
 #[allow(clippy::inline_always, clippy::too_many_arguments)]
-unsafe fn exec_non_branch_op(
+unsafe fn exec_non_branch_op<const BOUNDS_PROVEN: bool>(
     op: NumericOp,
     rp_f64: *mut f64,
     consts: &[f64],
@@ -2868,6 +4058,8 @@ unsafe fn exec_non_branch_op(
     move_pool: &[(u8, u8)],
     dot4_pool: &[[u8; 8]],
     u8x4_pool: &[[u8; 4]],
+    dot4x4_pool: &[Dot4x4Plan],
+    pack4_pool: &[Pack4Plan],
     binding_vals: &[f64; MAX_BINDINGS],
     ta_views: &[SeqView; MAX_TAS],
 ) -> bool {
@@ -2892,6 +4084,17 @@ unsafe fn exec_non_branch_op(
             }
             NumericOp::Move { dst, src } | NumericOp::MoveTake { dst, src } => {
                 rset(rp_f64, dst, rget(rp_f64, src));
+            }
+            NumericOp::Move4 { idx } => {
+                let [d0, s0, d1, s1, d2, s2, d3, s3] = *dot4_pool.get_unchecked(idx as usize);
+                rset(rp_f64, d0, rget(rp_f64, s0));
+                rset(rp_f64, d1, rget(rp_f64, s1));
+                rset(rp_f64, d2, rget(rp_f64, s2));
+                rset(rp_f64, d3, rget(rp_f64, s3));
+            }
+            NumericOp::Step2 { r0, imm0, r1, imm1 } => {
+                rset(rp_f64, r0, rget(rp_f64, r0) + f64::from(imm0));
+                rset(rp_f64, r1, rget(rp_f64, r1) + f64::from(imm1));
             }
             NumericOp::MoveRun { start, len } => {
                 let s = start as usize;
@@ -2941,6 +4144,9 @@ unsafe fn exec_non_branch_op(
                 let s2 = s1 + (rget(rp_f64, a2) * rget(rp_f64, b2));
                 let s3 = s2 + (rget(rp_f64, a3) * rget(rp_f64, b3));
                 rset(rp_f64, dst, s3);
+            }
+            NumericOp::Dot4x4 { idx } => {
+                exec_dot4x4(rp_f64, dot4x4_pool.get_unchecked(idx as usize));
             }
             NumericOp::AddI16 { dst, src, imm } => {
                 rset(rp_f64, dst, rget(rp_f64, src) + f64::from(imm));
@@ -3029,12 +4235,36 @@ unsafe fn exec_non_branch_op(
                 );
             }
             NumericOp::UnpackBytes4 { src, idx } => {
-                let [d0, d1, d2, d3] = *u8x4_pool.get_unchecked(idx as usize);
-                let v = f64_to_i32_fast(rget(rp_f64, src));
-                rset(rp_f64, d0, f64::from(v & 0xff));
-                rset(rp_f64, d1, f64::from((v >> 8) & 0xff));
-                rset(rp_f64, d2, f64::from((v >> 16) & 0xff));
-                rset(rp_f64, d3, f64::from((v >> 24) & 0xff));
+                let dsts = *u8x4_pool.get_unchecked(idx as usize);
+                let v = f64_to_i32_fast(rget(rp_f64, src)) as u32;
+                exec_unpack_bytes4_u32(rp_f64, v, dsts);
+            }
+            NumericOp::LoadTaUnpackBytes4 {
+                ta,
+                idx,
+                offset,
+                pool_idx,
+            } => {
+                let idx_f = if offset == 0 {
+                    rget(rp_f64, idx)
+                } else {
+                    rget(rp_f64, idx) + f64::from(offset)
+                };
+                let view = ta_views.get_unchecked(ta as usize);
+                let idx_u = if BOUNDS_PROVEN {
+                    idx_f.to_int_unchecked::<usize>()
+                } else {
+                    let Some(i) = checked_index(idx_f, view.len_f64) else {
+                        return false;
+                    };
+                    i
+                };
+                let v: u32 = if matches!(view.kind, SeqKind::Uint32 | SeqKind::Int32) {
+                    view.ptr.cast::<u32>().add(idx_u).read_unaligned()
+                } else {
+                    f64_to_i32_fast(view.load(idx_u)) as u32
+                };
+                exec_unpack_bytes4_u32(rp_f64, v, *u8x4_pool.get_unchecked(pool_idx as usize));
             }
             NumericOp::AddShlImm { dst, a, b, shift } => {
                 let sum = rget(rp_f64, a) + rget(rp_f64, b);
@@ -3047,6 +4277,90 @@ unsafe fn exec_non_branch_op(
                 let shifted = f64_to_i32_fast(sum).wrapping_shl(u32::from(shift));
                 rset(rp_f64, dst, rget(rp_f64, acc) + f64::from(shifted));
             }
+            NumericOp::LoadTa4AddPack {
+                dst,
+                ta,
+                idx,
+                pool_idx,
+            } => {
+                let idx_f = rget(rp_f64, idx);
+                let view = ta_views.get_unchecked(ta as usize);
+                let si = if BOUNDS_PROVEN {
+                    idx_f.to_int_unchecked::<usize>()
+                } else {
+                    let Some(i) = checked_index(idx_f, view.len4_f64) else {
+                        return false;
+                    };
+                    i
+                };
+                let p = pack4_pool.get_unchecked(pool_idx as usize);
+                let t = if view.kind == SeqKind::Float32 {
+                    pack4_terms_from_f32_ptr(rp_f64, view.ptr.cast::<f32>().add(si), p)
+                } else {
+                    let l = [
+                        view.load(si),
+                        view.load(si + 1),
+                        view.load(si + 2),
+                        view.load(si + 3),
+                    ];
+                    pack4_terms_from_f64(rp_f64, l, p)
+                };
+                let sum =
+                    (i64::from(t[0]) + i64::from(t[1]) + i64::from(t[2]) + i64::from(t[3])) as f64;
+                rset(rp_f64, dst, sum);
+            }
+            NumericOp::LoadTa4AddPackStore {
+                ta_src,
+                idx_src,
+                ta_dst,
+                idx_dst,
+                pool_idx,
+            } => {
+                let src_f = rget(rp_f64, idx_src);
+                let dst_f = rget(rp_f64, idx_dst);
+                let src_view = ta_views.get_unchecked(ta_src as usize);
+                let dst_view = ta_views.get_unchecked(ta_dst as usize);
+                let (si, di) = if BOUNDS_PROVEN {
+                    (
+                        src_f.to_int_unchecked::<usize>(),
+                        dst_f.to_int_unchecked::<usize>(),
+                    )
+                } else {
+                    let Some(s) = checked_index(src_f, src_view.len4_f64) else {
+                        return false;
+                    };
+                    let Some(d) = checked_index(dst_f, dst_view.len_f64) else {
+                        return false;
+                    };
+                    (s, d)
+                };
+                let p = pack4_pool.get_unchecked(pool_idx as usize);
+                let t = if src_view.kind == SeqKind::Float32 {
+                    pack4_terms_from_f32_ptr(rp_f64, src_view.ptr.cast::<f32>().add(si), p)
+                } else {
+                    let l = [
+                        src_view.load(si),
+                        src_view.load(si + 1),
+                        src_view.load(si + 2),
+                        src_view.load(si + 3),
+                    ];
+                    pack4_terms_from_f64(rp_f64, l, p)
+                };
+                if matches!(dst_view.kind, SeqKind::Uint32 | SeqKind::Int32) {
+                    let packed = t[0]
+                        .wrapping_add(t[1])
+                        .wrapping_add(t[2])
+                        .wrapping_add(t[3]) as u32;
+                    dst_view.ptr.cast::<u32>().add(di).write_unaligned(packed);
+                } else {
+                    let sum =
+                        (i64::from(t[0]) + i64::from(t[1]) + i64::from(t[2]) + i64::from(t[3]))
+                            as f64;
+                    if !dst_view.store(di, sum) {
+                        return false;
+                    }
+                }
+            }
             NumericOp::LoadTa {
                 dst,
                 ta,
@@ -3058,32 +4372,34 @@ unsafe fn exec_non_branch_op(
                 } else {
                     rget(rp_f64, idx) + f64::from(offset)
                 };
-                let idx_i = idx_f as i64;
                 let view = ta_views.get_unchecked(ta as usize);
-                if (idx_i as u64) >= view.len || (idx_i as f64) != idx_f {
-                    return false;
-                }
-                rset(rp_f64, dst, view.load(idx_i as usize));
+                let idx_u = if BOUNDS_PROVEN {
+                    idx_f.to_int_unchecked::<usize>()
+                } else {
+                    let Some(i) = checked_index(idx_f, view.len_f64) else {
+                        return false;
+                    };
+                    i
+                };
+                rset(rp_f64, dst, view.load(idx_u));
             }
             NumericOp::IncLoadTa { dst, ta, idx } => {
                 let next_f = rget(rp_f64, idx) + 1.0;
-                let idx_i = next_f as i64;
                 let view = ta_views.get_unchecked(ta as usize);
-                if (idx_i as u64) >= view.len || (idx_i as f64) != next_f {
+                let Some(idx_u) = checked_index(next_f, view.len_f64) else {
                     return false;
-                }
+                };
                 rset(rp_f64, idx, next_f);
-                rset(rp_f64, dst, view.load(idx_i as usize));
+                rset(rp_f64, dst, view.load(idx_u));
             }
             NumericOp::IncLoadAdd { dst, acc, ta, idx } => {
                 let next_f = rget(rp_f64, idx) + 1.0;
-                let idx_i = next_f as i64;
                 let view = ta_views.get_unchecked(ta as usize);
-                if (idx_i as u64) >= view.len || (idx_i as f64) != next_f {
+                let Some(idx_u) = checked_index(next_f, view.len_f64) else {
                     return false;
-                }
+                };
                 rset(rp_f64, idx, next_f);
-                rset(rp_f64, dst, rget(rp_f64, acc) + view.load(idx_i as usize));
+                rset(rp_f64, dst, rget(rp_f64, acc) + view.load(idx_u));
             }
             NumericOp::StoreTa {
                 val,
@@ -3096,12 +4412,16 @@ unsafe fn exec_non_branch_op(
                 } else {
                     rget(rp_f64, idx) + f64::from(offset)
                 };
-                let idx_i = idx_f as i64;
                 let view = ta_views.get_unchecked(ta as usize);
-                if (idx_i as u64) >= view.len || (idx_i as f64) != idx_f {
-                    return false;
-                }
-                if !view.store(idx_i as usize, rget(rp_f64, val)) {
+                let idx_u = if BOUNDS_PROVEN {
+                    idx_f.to_int_unchecked::<usize>()
+                } else {
+                    let Some(i) = checked_index(idx_f, view.len_f64) else {
+                        return false;
+                    };
+                    i
+                };
+                if !view.store(idx_u, rget(rp_f64, val)) {
                     return false;
                 }
             }
@@ -3109,31 +4429,43 @@ unsafe fn exec_non_branch_op(
                 dst, val, ta, idx, ..
             } => {
                 let idx_f = rget(rp_f64, idx);
-                let idx_i = idx_f as i64;
                 let view = ta_views.get_unchecked(ta as usize);
-                if (idx_i as u64) >= view.len || (idx_i as f64) != idx_f {
-                    return false;
-                }
+                let idx_u = if BOUNDS_PROVEN {
+                    idx_f.to_int_unchecked::<usize>()
+                } else {
+                    let Some(i) = checked_index(idx_f, view.len_f64) else {
+                        return false;
+                    };
+                    i
+                };
                 let v = rget(rp_f64, val);
-                if !view.store(idx_i as usize, v) {
+                if !view.store(idx_u, v) {
                     return false;
                 }
                 rset(rp_f64, dst, v);
             }
             NumericOp::StoreTa4 { ta, idx, pool_idx } => {
                 let idx_f = rget(rp_f64, idx);
-                let idx_i = idx_f as i64;
                 let view = ta_views.get_unchecked(ta as usize);
-                if (idx_i as u64)
-                    .checked_add(3)
-                    .is_none_or(|end| end >= view.len)
-                    || (idx_i as f64) != idx_f
-                {
-                    return false;
-                }
+                let idx_u = if BOUNDS_PROVEN {
+                    idx_f.to_int_unchecked::<usize>()
+                } else {
+                    let Some(i) = checked_index(idx_f, view.len4_f64) else {
+                        return false;
+                    };
+                    i
+                };
                 let [v0, v1, v2, v3] = *u8x4_pool.get_unchecked(pool_idx as usize);
-                if !view.store4(
-                    idx_i as usize,
+                if view.kind == SeqKind::Float32 {
+                    let p = view.ptr.cast::<[f32; 4]>().byte_add(idx_u * 4);
+                    p.write_unaligned([
+                        rget(rp_f64, v0) as f32,
+                        rget(rp_f64, v1) as f32,
+                        rget(rp_f64, v2) as f32,
+                        rget(rp_f64, v3) as f32,
+                    ]);
+                } else if !view.store4(
+                    idx_u,
                     rget(rp_f64, v0),
                     rget(rp_f64, v1),
                     rget(rp_f64, v2),
@@ -3152,15 +4484,850 @@ unsafe fn exec_non_branch_op(
     }
 }
 
-/// Specialized straight-line kernel when every sequence register is a `DenseF64` JS `Array`.
-/// Eliminates all per-access `SeqKind` dispatch and store-promotion branches.
+/// Register-resident SSE2 execution for proven-bounds 4-lane streaming IIR/FIR
+/// `Dot4x4` loops. Keeps all 4 weights and the 16-scalar 4-channel recurrence
+/// state in XMM registers across all `iters` iterations, preserving exact
+/// IEEE-754 left-to-right non-FMA arithmetic and exact memory access order
+/// (aliasing-safe via raw unaligned reads/writes).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[allow(clippy::too_many_lines)]
+unsafe fn try_run_streaming_dot4x4(
+    plan: &NumericLoop,
+    rp_f64: *mut f64,
+    ta_views: &[SeqView; MAX_TAS],
+    iters: usize,
+) -> bool {
+    use std::arch::x86_64::{
+        _mm_add_pd, _mm_and_pd, _mm_cmple_pd, _mm_cvtepi32_pd, _mm_cvtpd_ps, _mm_cvtps_pd,
+        _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_cvttpd_epi32, _mm_loadu_ps, _mm_movehl_ps,
+        _mm_movelh_ps, _mm_movemask_pd, _mm_mul_pd, _mm_set_pd, _mm_set1_pd, _mm_setzero_si128,
+        _mm_srli_si128, _mm_storeh_pd, _mm_storel_pd, _mm_storeu_ps, _mm_unpacklo_epi8,
+        _mm_unpacklo_epi16,
+    };
+
+    let ops = &*plan.ops;
+
+    let disjoint_dot_state = |dp: &Dot4x4Plan, extra: &[u8]| -> bool {
+        if !dp.has_shift || !dp.has_shift2 {
+            return false;
+        }
+        // Require canonical 4-lane recurrence: a0 = curr_src, a1 = prev_src,
+        // a2 = prev_out, a3 = prev_prev_out; shift_dst = a3, dst = a2,
+        // shift2_dst = a1, shift2_src = a0.
+        if dp.dst != dp.a2
+            || dp.shift_dst != dp.a3
+            || dp.shift2_dst != dp.a1
+            || dp.shift2_src != dp.a0
+        {
+            return false;
+        }
+        // Verify all 16 state slots are pairwise distinct and disjoint from weights & indices.
+        let mut state_mask = 0u64;
+        for group in [dp.a0, dp.a1, dp.a2, dp.a3] {
+            for r in group {
+                let bit = 1u64 << r;
+                if state_mask & bit != 0 {
+                    return false;
+                }
+                state_mask |= bit;
+            }
+        }
+        for &r in dp.w.iter().chain(extra.iter()) {
+            if (state_mask >> r) & 1 != 0 {
+                return false;
+            }
+        }
+        true
+    };
+
+    // Shape 1 (Forward 4-lane streaming filter):
+    //   [LoadTaUnpackBytes4, Dot4x4(shift+shift2), StoreTa4, Step2]
+    if let [
+        NumericOp::LoadTaUnpackBytes4 {
+            ta: src_ta,
+            idx: src_idx,
+            offset: 0,
+            pool_idx: unpack_idx,
+        },
+        NumericOp::Dot4x4 { idx: dot_idx },
+        NumericOp::StoreTa4 {
+            ta: line_ta,
+            idx: line_idx,
+            pool_idx: store_idx,
+        },
+        NumericOp::Step2 { r0, imm0, r1, imm1 },
+    ] = *ops
+    {
+        let dp = unsafe { plan.dot4x4_pool.get_unchecked(dot_idx as usize) };
+        let unpack_dst = unsafe { *plan.u8x4_pool.get_unchecked(unpack_idx as usize) };
+        let store_vals = unsafe { *plan.u8x4_pool.get_unchecked(store_idx as usize) };
+        let src_view = unsafe { ta_views.get_unchecked(src_ta as usize) };
+        let line_view = unsafe { ta_views.get_unchecked(line_ta as usize) };
+        let (src_step, line_step) = if r0 == src_idx && r1 == line_idx {
+            (isize::from(imm0), isize::from(imm1))
+        } else if r0 == line_idx && r1 == src_idx {
+            (isize::from(imm1), isize::from(imm0))
+        } else {
+            return false;
+        };
+        if src_idx != line_idx
+            && matches!(src_view.kind, SeqKind::Uint32 | SeqKind::Int32)
+            && line_view.kind == SeqKind::Float32
+            && unpack_dst == dp.a0
+            && store_vals == dp.dst
+            && disjoint_dot_state(dp, &[src_idx, line_idx])
+        {
+            unsafe {
+                let w0 = _mm_set1_pd(rget(rp_f64, dp.w[0]));
+                let w1 = _mm_set1_pd(rget(rp_f64, dp.w[1]));
+                let w2 = _mm_set1_pd(rget(rp_f64, dp.w[2]));
+                let w3 = _mm_set1_pd(rget(rp_f64, dp.w[3]));
+
+                let mut ps01 = _mm_set_pd(rget(rp_f64, dp.a1[1]), rget(rp_f64, dp.a1[0]));
+                let mut ps23 = _mm_set_pd(rget(rp_f64, dp.a1[3]), rget(rp_f64, dp.a1[2]));
+                let mut po01 = _mm_set_pd(rget(rp_f64, dp.a2[1]), rget(rp_f64, dp.a2[0]));
+                let mut po23 = _mm_set_pd(rget(rp_f64, dp.a2[3]), rget(rp_f64, dp.a2[2]));
+                let mut ppo01 = _mm_set_pd(rget(rp_f64, dp.a3[1]), rget(rp_f64, dp.a3[0]));
+                let mut ppo23 = _mm_set_pd(rget(rp_f64, dp.a3[3]), rget(rp_f64, dp.a3[2]));
+                let mut last_cs01 = _mm_set_pd(rget(rp_f64, dp.a0[1]), rget(rp_f64, dp.a0[0]));
+                let mut last_cs23 = _mm_set_pd(rget(rp_f64, dp.a0[3]), rget(rp_f64, dp.a0[2]));
+
+                let src_i0 = rget(rp_f64, src_idx).to_int_unchecked::<usize>();
+                let line_i0 = rget(rp_f64, line_idx).to_int_unchecked::<usize>();
+                let mut sp = src_view.ptr.cast::<u32>().add(src_i0);
+                let mut lp = line_view.ptr.cast::<f32>().add(line_i0);
+                let zero = _mm_setzero_si128();
+
+                for _ in 0..iters {
+                    let px = sp.read_unaligned();
+                    let x = _mm_cvtsi32_si128(px as i32);
+                    let x16 = _mm_unpacklo_epi8(x, zero);
+                    let x32 = _mm_unpacklo_epi16(x16, zero);
+                    last_cs01 = _mm_cvtepi32_pd(x32);
+                    last_cs23 = _mm_cvtepi32_pd(_mm_srli_si128::<8>(x32));
+
+                    let n01 = _mm_add_pd(
+                        _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(last_cs01, w0), _mm_mul_pd(ps01, w1)),
+                            _mm_mul_pd(po01, w2),
+                        ),
+                        _mm_mul_pd(ppo01, w3),
+                    );
+                    let n23 = _mm_add_pd(
+                        _mm_add_pd(
+                            _mm_add_pd(_mm_mul_pd(last_cs23, w0), _mm_mul_pd(ps23, w1)),
+                            _mm_mul_pd(po23, w2),
+                        ),
+                        _mm_mul_pd(ppo23, w3),
+                    );
+
+                    ppo01 = po01;
+                    ppo23 = po23;
+                    po01 = n01;
+                    po23 = n23;
+                    ps01 = last_cs01;
+                    ps23 = last_cs23;
+
+                    let f01 = _mm_cvtpd_ps(po01);
+                    let f23 = _mm_cvtpd_ps(po23);
+                    _mm_storeu_ps(lp, _mm_movelh_ps(f01, f23));
+
+                    sp = sp.wrapping_offset(src_step);
+                    lp = lp.wrapping_offset(line_step);
+                }
+
+                _mm_storel_pd(rp_f64.add(dp.a0[0] as usize), last_cs01);
+                _mm_storeh_pd(rp_f64.add(dp.a0[1] as usize), last_cs01);
+                _mm_storel_pd(rp_f64.add(dp.a0[2] as usize), last_cs23);
+                _mm_storeh_pd(rp_f64.add(dp.a0[3] as usize), last_cs23);
+
+                _mm_storel_pd(rp_f64.add(dp.a1[0] as usize), ps01);
+                _mm_storeh_pd(rp_f64.add(dp.a1[1] as usize), ps01);
+                _mm_storel_pd(rp_f64.add(dp.a1[2] as usize), ps23);
+                _mm_storeh_pd(rp_f64.add(dp.a1[3] as usize), ps23);
+
+                _mm_storel_pd(rp_f64.add(dp.a2[0] as usize), po01);
+                _mm_storeh_pd(rp_f64.add(dp.a2[1] as usize), po01);
+                _mm_storel_pd(rp_f64.add(dp.a2[2] as usize), po23);
+                _mm_storeh_pd(rp_f64.add(dp.a2[3] as usize), po23);
+
+                _mm_storel_pd(rp_f64.add(dp.a3[0] as usize), ppo01);
+                _mm_storeh_pd(rp_f64.add(dp.a3[1] as usize), ppo01);
+                _mm_storel_pd(rp_f64.add(dp.a3[2] as usize), ppo23);
+                _mm_storeh_pd(rp_f64.add(dp.a3[3] as usize), ppo23);
+
+                rset(
+                    rp_f64,
+                    src_idx,
+                    rget(rp_f64, src_idx) + (src_step as f64) * (iters as f64),
+                );
+                rset(
+                    rp_f64,
+                    line_idx,
+                    rget(rp_f64, line_idx) + (line_step as f64) * (iters as f64),
+                );
+                return true;
+            }
+        }
+    }
+
+    // Shape 2 (Reverse 4-lane streaming filter + accumulate-pack-store):
+    //   [Dot4x4(shift+shift2), LoadTaUnpackBytes4, LoadTa4AddPackStore, Step2, Sub/Add/AddI16]
+    if let [
+        NumericOp::Dot4x4 { idx: dot_idx },
+        NumericOp::LoadTaUnpackBytes4 {
+            ta: src_ta,
+            idx: src_idx,
+            offset: 0,
+            pool_idx: unpack_idx,
+        },
+        NumericOp::LoadTa4AddPackStore {
+            ta_src: line_ta,
+            idx_src: line_idx,
+            ta_dst: out_ta,
+            idx_dst: out_idx,
+            pool_idx: pack_idx,
+        },
+        NumericOp::Step2 { r0, imm0, r1, imm1 },
+        out_step_op,
+    ] = *ops
+    {
+        let dp = unsafe { plan.dot4x4_pool.get_unchecked(dot_idx as usize) };
+        let unpack_dst = unsafe { *plan.u8x4_pool.get_unchecked(unpack_idx as usize) };
+        let pack = unsafe { plan.pack4_pool.get_unchecked(pack_idx as usize) };
+        let src_view = unsafe { ta_views.get_unchecked(src_ta as usize) };
+        let line_view = unsafe { ta_views.get_unchecked(line_ta as usize) };
+        let out_view = unsafe { ta_views.get_unchecked(out_ta as usize) };
+        let (src_step, line_step) = if r0 == src_idx && r1 == line_idx {
+            (isize::from(imm0), isize::from(imm1))
+        } else if r0 == line_idx && r1 == src_idx {
+            (isize::from(imm1), isize::from(imm0))
+        } else {
+            return false;
+        };
+        let out_step: Option<(isize, Option<u8>)> = match out_step_op {
+            NumericOp::Sub { dst, a, b } if dst == out_idx && a == out_idx && b != out_idx => {
+                let sv = unsafe { rget(rp_f64, b) };
+                Some((-(unsafe { sv.to_int_unchecked::<isize>() }), Some(b)))
+            }
+            NumericOp::Add { dst, a, b } if dst == out_idx && a == out_idx && b != out_idx => {
+                let sv = unsafe { rget(rp_f64, b) };
+                Some((unsafe { sv.to_int_unchecked::<isize>() }, Some(b)))
+            }
+            NumericOp::Add { dst, a, b } if dst == out_idx && b == out_idx && a != out_idx => {
+                let sv = unsafe { rget(rp_f64, a) };
+                Some((unsafe { sv.to_int_unchecked::<isize>() }, Some(a)))
+            }
+            NumericOp::AddI16 { dst, src, imm } if dst == out_idx && src == out_idx => {
+                Some((isize::from(imm), None))
+            }
+            _ => None,
+        };
+        if let Some((out_step_i, step_reg)) = out_step {
+            let extra_arr = [src_idx, line_idx, out_idx, step_reg.unwrap_or(src_idx)];
+            let extra_slice = if step_reg.is_some() {
+                &extra_arr[..4]
+            } else {
+                &extra_arr[..3]
+            };
+            if src_idx != line_idx
+                && src_idx != out_idx
+                && line_idx != out_idx
+                && step_reg != Some(src_idx)
+                && step_reg != Some(line_idx)
+                && matches!(src_view.kind, SeqKind::Uint32 | SeqKind::Int32)
+                && line_view.kind == SeqKind::Float32
+                && matches!(out_view.kind, SeqKind::Uint32 | SeqKind::Int32)
+                && unpack_dst == dp.a0
+                && pack.addend == dp.dst
+                && disjoint_dot_state(dp, extra_slice)
+            {
+                unsafe {
+                    let w0 = _mm_set1_pd(rget(rp_f64, dp.w[0]));
+                    let w1 = _mm_set1_pd(rget(rp_f64, dp.w[1]));
+                    let w2 = _mm_set1_pd(rget(rp_f64, dp.w[2]));
+                    let w3 = _mm_set1_pd(rget(rp_f64, dp.w[3]));
+
+                    let mut cs01 = _mm_set_pd(rget(rp_f64, dp.a0[1]), rget(rp_f64, dp.a0[0]));
+                    let mut cs23 = _mm_set_pd(rget(rp_f64, dp.a0[3]), rget(rp_f64, dp.a0[2]));
+                    let mut ps01 = _mm_set_pd(rget(rp_f64, dp.a1[1]), rget(rp_f64, dp.a1[0]));
+                    let mut ps23 = _mm_set_pd(rget(rp_f64, dp.a1[3]), rget(rp_f64, dp.a1[2]));
+                    let mut po01 = _mm_set_pd(rget(rp_f64, dp.a2[1]), rget(rp_f64, dp.a2[0]));
+                    let mut po23 = _mm_set_pd(rget(rp_f64, dp.a2[3]), rget(rp_f64, dp.a2[2]));
+                    let mut ppo01 = _mm_set_pd(rget(rp_f64, dp.a3[1]), rget(rp_f64, dp.a3[0]));
+                    let mut ppo23 = _mm_set_pd(rget(rp_f64, dp.a3[3]), rget(rp_f64, dp.a3[2]));
+
+                    let src_i0 = rget(rp_f64, src_idx).to_int_unchecked::<usize>();
+                    let line_i0 = rget(rp_f64, line_idx).to_int_unchecked::<usize>();
+                    let out_i0 = rget(rp_f64, out_idx).to_int_unchecked::<usize>();
+                    let mut sp = src_view.ptr.cast::<u32>().add(src_i0);
+                    let mut lp = line_view.ptr.cast::<f32>().add(line_i0);
+                    let mut op_ptr = out_view.ptr.cast::<u32>().add(out_i0);
+
+                    let zero = _mm_setzero_si128();
+                    let abs_mask = _mm_set1_pd(f64::from_bits(0x7fff_ffff_ffff_ffff));
+                    let lim = _mm_set1_pd(2_147_483_647.0);
+                    let sh0 = u32::from(pack.shift[0]);
+                    let sh1 = u32::from(pack.shift[1]);
+                    let sh2 = u32::from(pack.shift[2]);
+                    let sh3 = u32::from(pack.shift[3]);
+
+                    for _ in 0..iters {
+                        let n01 = _mm_add_pd(
+                            _mm_add_pd(
+                                _mm_add_pd(_mm_mul_pd(cs01, w0), _mm_mul_pd(ps01, w1)),
+                                _mm_mul_pd(po01, w2),
+                            ),
+                            _mm_mul_pd(ppo01, w3),
+                        );
+                        let n23 = _mm_add_pd(
+                            _mm_add_pd(
+                                _mm_add_pd(_mm_mul_pd(cs23, w0), _mm_mul_pd(ps23, w1)),
+                                _mm_mul_pd(po23, w2),
+                            ),
+                            _mm_mul_pd(ppo23, w3),
+                        );
+
+                        ppo01 = po01;
+                        ppo23 = po23;
+                        po01 = n01;
+                        po23 = n23;
+                        ps01 = cs01;
+                        ps23 = cs23;
+
+                        let px = sp.read_unaligned();
+                        let x = _mm_cvtsi32_si128(px as i32);
+                        let x16 = _mm_unpacklo_epi8(x, zero);
+                        let x32 = _mm_unpacklo_epi16(x16, zero);
+                        cs01 = _mm_cvtepi32_pd(x32);
+                        cs23 = _mm_cvtepi32_pd(_mm_srli_si128::<8>(x32));
+
+                        let vf = _mm_loadu_ps(lp);
+                        let l01 = _mm_cvtps_pd(vf);
+                        let l23 = _mm_cvtps_pd(_mm_movehl_ps(vf, vf));
+                        let s01 = _mm_add_pd(l01, po01);
+                        let s23 = _mm_add_pd(l23, po23);
+                        let ok = _mm_and_pd(
+                            _mm_cmple_pd(_mm_and_pd(s01, abs_mask), lim),
+                            _mm_cmple_pd(_mm_and_pd(s23, abs_mask), lim),
+                        );
+                        let packed: u32 = if _mm_movemask_pd(ok) == 0b11 {
+                            let i01 = _mm_cvtsi128_si64(_mm_cvttpd_epi32(s01)) as u64;
+                            let i23 = _mm_cvtsi128_si64(_mm_cvttpd_epi32(s23)) as u64;
+                            let t0 = (i01 as i32).wrapping_shl(sh0);
+                            let t1 = ((i01 >> 32) as i32).wrapping_shl(sh1);
+                            let t2 = (i23 as i32).wrapping_shl(sh2);
+                            let t3 = ((i23 >> 32) as i32).wrapping_shl(sh3);
+                            t0.wrapping_add(t1).wrapping_add(t2).wrapping_add(t3) as u32
+                        } else {
+                            let mut a01 = [0.0_f64; 2];
+                            let mut a23 = [0.0_f64; 2];
+                            _mm_storel_pd(a01.as_mut_ptr(), s01);
+                            _mm_storeh_pd(a01.as_mut_ptr().add(1), s01);
+                            _mm_storel_pd(a23.as_mut_ptr(), s23);
+                            _mm_storeh_pd(a23.as_mut_ptr().add(1), s23);
+                            let t0 = f64_to_i32_fast(a01[0]).wrapping_shl(sh0);
+                            let t1 = f64_to_i32_fast(a01[1]).wrapping_shl(sh1);
+                            let t2 = f64_to_i32_fast(a23[0]).wrapping_shl(sh2);
+                            let t3 = f64_to_i32_fast(a23[1]).wrapping_shl(sh3);
+                            t0.wrapping_add(t1).wrapping_add(t2).wrapping_add(t3) as u32
+                        };
+                        op_ptr.write_unaligned(packed);
+
+                        sp = sp.wrapping_offset(src_step);
+                        lp = lp.wrapping_offset(line_step);
+                        op_ptr = op_ptr.wrapping_offset(out_step_i);
+                    }
+
+                    _mm_storel_pd(rp_f64.add(dp.a0[0] as usize), cs01);
+                    _mm_storeh_pd(rp_f64.add(dp.a0[1] as usize), cs01);
+                    _mm_storel_pd(rp_f64.add(dp.a0[2] as usize), cs23);
+                    _mm_storeh_pd(rp_f64.add(dp.a0[3] as usize), cs23);
+
+                    _mm_storel_pd(rp_f64.add(dp.a1[0] as usize), ps01);
+                    _mm_storeh_pd(rp_f64.add(dp.a1[1] as usize), ps01);
+                    _mm_storel_pd(rp_f64.add(dp.a1[2] as usize), ps23);
+                    _mm_storeh_pd(rp_f64.add(dp.a1[3] as usize), ps23);
+
+                    _mm_storel_pd(rp_f64.add(dp.a2[0] as usize), po01);
+                    _mm_storeh_pd(rp_f64.add(dp.a2[1] as usize), po01);
+                    _mm_storel_pd(rp_f64.add(dp.a2[2] as usize), po23);
+                    _mm_storeh_pd(rp_f64.add(dp.a2[3] as usize), po23);
+
+                    _mm_storel_pd(rp_f64.add(dp.a3[0] as usize), ppo01);
+                    _mm_storeh_pd(rp_f64.add(dp.a3[1] as usize), ppo01);
+                    _mm_storel_pd(rp_f64.add(dp.a3[2] as usize), ppo23);
+                    _mm_storeh_pd(rp_f64.add(dp.a3[3] as usize), ppo23);
+
+                    rset(
+                        rp_f64,
+                        src_idx,
+                        rget(rp_f64, src_idx) + (src_step as f64) * (iters as f64),
+                    );
+                    rset(
+                        rp_f64,
+                        line_idx,
+                        rget(rp_f64, line_idx) + (line_step as f64) * (iters as f64),
+                    );
+                    rset(
+                        rp_f64,
+                        out_idx,
+                        rget(rp_f64, out_idx) + (out_step_i as f64) * (iters as f64),
+                    );
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Portable register-resident fallback for non-`x86_64` targets (`aarch64`, `wasm32`, etc.).
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+#[allow(clippy::too_many_lines)]
+unsafe fn try_run_streaming_dot4x4(
+    plan: &NumericLoop,
+    rp_f64: *mut f64,
+    ta_views: &[SeqView; MAX_TAS],
+    iters: usize,
+) -> bool {
+    let ops = &*plan.ops;
+    let disjoint_dot_state = |dp: &Dot4x4Plan, extra: &[u8]| -> bool {
+        if !dp.has_shift || !dp.has_shift2 {
+            return false;
+        }
+        if dp.dst != dp.a2
+            || dp.shift_dst != dp.a3
+            || dp.shift2_dst != dp.a1
+            || dp.shift2_src != dp.a0
+        {
+            return false;
+        }
+        let mut state_mask = 0u64;
+        for group in [dp.a0, dp.a1, dp.a2, dp.a3] {
+            for r in group {
+                let bit = 1u64 << r;
+                if state_mask & bit != 0 {
+                    return false;
+                }
+                state_mask |= bit;
+            }
+        }
+        for &r in dp.w.iter().chain(extra.iter()) {
+            if (state_mask >> r) & 1 != 0 {
+                return false;
+            }
+        }
+        true
+    };
+
+    if let [
+        NumericOp::LoadTaUnpackBytes4 {
+            ta: src_ta,
+            idx: src_idx,
+            offset: 0,
+            pool_idx: unpack_idx,
+        },
+        NumericOp::Dot4x4 { idx: dot_idx },
+        NumericOp::StoreTa4 {
+            ta: line_ta,
+            idx: line_idx,
+            pool_idx: store_idx,
+        },
+        NumericOp::Step2 { r0, imm0, r1, imm1 },
+    ] = *ops
+    {
+        let dp = unsafe { plan.dot4x4_pool.get_unchecked(dot_idx as usize) };
+        let unpack_dst = unsafe { *plan.u8x4_pool.get_unchecked(unpack_idx as usize) };
+        let store_vals = unsafe { *plan.u8x4_pool.get_unchecked(store_idx as usize) };
+        let src_view = unsafe { ta_views.get_unchecked(src_ta as usize) };
+        let line_view = unsafe { ta_views.get_unchecked(line_ta as usize) };
+        let (src_step, line_step) = if r0 == src_idx && r1 == line_idx {
+            (isize::from(imm0), isize::from(imm1))
+        } else if r0 == line_idx && r1 == src_idx {
+            (isize::from(imm1), isize::from(imm0))
+        } else {
+            return false;
+        };
+        if src_idx != line_idx
+            && matches!(src_view.kind, SeqKind::Uint32 | SeqKind::Int32)
+            && line_view.kind == SeqKind::Float32
+            && unpack_dst == dp.a0
+            && store_vals == dp.dst
+            && disjoint_dot_state(dp, &[src_idx, line_idx])
+        {
+            unsafe {
+                let w = [
+                    rget(rp_f64, dp.w[0]),
+                    rget(rp_f64, dp.w[1]),
+                    rget(rp_f64, dp.w[2]),
+                    rget(rp_f64, dp.w[3]),
+                ];
+                let mut cs = [
+                    rget(rp_f64, dp.a0[0]),
+                    rget(rp_f64, dp.a0[1]),
+                    rget(rp_f64, dp.a0[2]),
+                    rget(rp_f64, dp.a0[3]),
+                ];
+                let mut ps = [
+                    rget(rp_f64, dp.a1[0]),
+                    rget(rp_f64, dp.a1[1]),
+                    rget(rp_f64, dp.a1[2]),
+                    rget(rp_f64, dp.a1[3]),
+                ];
+                let mut po = [
+                    rget(rp_f64, dp.a2[0]),
+                    rget(rp_f64, dp.a2[1]),
+                    rget(rp_f64, dp.a2[2]),
+                    rget(rp_f64, dp.a2[3]),
+                ];
+                let mut ppo = [
+                    rget(rp_f64, dp.a3[0]),
+                    rget(rp_f64, dp.a3[1]),
+                    rget(rp_f64, dp.a3[2]),
+                    rget(rp_f64, dp.a3[3]),
+                ];
+                let src_i0 = rget(rp_f64, src_idx).to_int_unchecked::<usize>();
+                let line_i0 = rget(rp_f64, line_idx).to_int_unchecked::<usize>();
+                let mut sp = src_view.ptr.cast::<u32>().add(src_i0);
+                let mut lp = line_view.ptr.cast::<f32>().add(line_i0);
+
+                for _ in 0..iters {
+                    let px = sp.read_unaligned();
+                    cs = [
+                        f64::from(px & 0xff),
+                        f64::from((px >> 8) & 0xff),
+                        f64::from((px >> 16) & 0xff),
+                        f64::from(px >> 24),
+                    ];
+                    let mut n = [0.0_f64; 4];
+                    for lane in 0..4 {
+                        n[lane] = (((cs[lane] * w[0]) + (ps[lane] * w[1])) + (po[lane] * w[2]))
+                            + (ppo[lane] * w[3]);
+                    }
+                    ppo = po;
+                    po = n;
+                    ps = cs;
+                    lp.cast::<[f32; 4]>().write_unaligned([
+                        po[0] as f32,
+                        po[1] as f32,
+                        po[2] as f32,
+                        po[3] as f32,
+                    ]);
+                    sp = sp.wrapping_offset(src_step);
+                    lp = lp.wrapping_offset(line_step);
+                }
+
+                for lane in 0..4 {
+                    rset(rp_f64, dp.a0[lane], cs[lane]);
+                    rset(rp_f64, dp.a1[lane], ps[lane]);
+                    rset(rp_f64, dp.a2[lane], po[lane]);
+                    rset(rp_f64, dp.a3[lane], ppo[lane]);
+                }
+                rset(
+                    rp_f64,
+                    src_idx,
+                    rget(rp_f64, src_idx) + (src_step as f64) * (iters as f64),
+                );
+                rset(
+                    rp_f64,
+                    line_idx,
+                    rget(rp_f64, line_idx) + (line_step as f64) * (iters as f64),
+                );
+                return true;
+            }
+        }
+    }
+
+    if let [
+        NumericOp::Dot4x4 { idx: dot_idx },
+        NumericOp::LoadTaUnpackBytes4 {
+            ta: src_ta,
+            idx: src_idx,
+            offset: 0,
+            pool_idx: unpack_idx,
+        },
+        NumericOp::LoadTa4AddPackStore {
+            ta_src: line_ta,
+            idx_src: line_idx,
+            ta_dst: out_ta,
+            idx_dst: out_idx,
+            pool_idx: pack_idx,
+        },
+        NumericOp::Step2 { r0, imm0, r1, imm1 },
+        out_step_op,
+    ] = *ops
+    {
+        let dp = unsafe { plan.dot4x4_pool.get_unchecked(dot_idx as usize) };
+        let unpack_dst = unsafe { *plan.u8x4_pool.get_unchecked(unpack_idx as usize) };
+        let pack = unsafe { plan.pack4_pool.get_unchecked(pack_idx as usize) };
+        let src_view = unsafe { ta_views.get_unchecked(src_ta as usize) };
+        let line_view = unsafe { ta_views.get_unchecked(line_ta as usize) };
+        let out_view = unsafe { ta_views.get_unchecked(out_ta as usize) };
+        let (src_step, line_step) = if r0 == src_idx && r1 == line_idx {
+            (isize::from(imm0), isize::from(imm1))
+        } else if r0 == line_idx && r1 == src_idx {
+            (isize::from(imm1), isize::from(imm0))
+        } else {
+            return false;
+        };
+        let out_step: Option<(isize, Option<u8>)> = match out_step_op {
+            NumericOp::Sub { dst, a, b } if dst == out_idx && a == out_idx && b != out_idx => {
+                let sv = unsafe { rget(rp_f64, b) };
+                Some((-(unsafe { sv.to_int_unchecked::<isize>() }), Some(b)))
+            }
+            NumericOp::Add { dst, a, b } if dst == out_idx && a == out_idx && b != out_idx => {
+                let sv = unsafe { rget(rp_f64, b) };
+                Some((unsafe { sv.to_int_unchecked::<isize>() }, Some(b)))
+            }
+            NumericOp::Add { dst, a, b } if dst == out_idx && b == out_idx && a != out_idx => {
+                let sv = unsafe { rget(rp_f64, a) };
+                Some((unsafe { sv.to_int_unchecked::<isize>() }, Some(a)))
+            }
+            NumericOp::AddI16 { dst, src, imm } if dst == out_idx && src == out_idx => {
+                Some((isize::from(imm), None))
+            }
+            _ => None,
+        };
+        if let Some((out_step_i, step_reg)) = out_step {
+            let extra_arr = [src_idx, line_idx, out_idx, step_reg.unwrap_or(src_idx)];
+            let extra_slice = if step_reg.is_some() {
+                &extra_arr[..4]
+            } else {
+                &extra_arr[..3]
+            };
+            if src_idx != line_idx
+                && src_idx != out_idx
+                && line_idx != out_idx
+                && step_reg != Some(src_idx)
+                && step_reg != Some(line_idx)
+                && matches!(src_view.kind, SeqKind::Uint32 | SeqKind::Int32)
+                && line_view.kind == SeqKind::Float32
+                && matches!(out_view.kind, SeqKind::Uint32 | SeqKind::Int32)
+                && unpack_dst == dp.a0
+                && pack.addend == dp.dst
+                && disjoint_dot_state(dp, extra_slice)
+            {
+                unsafe {
+                    let w = [
+                        rget(rp_f64, dp.w[0]),
+                        rget(rp_f64, dp.w[1]),
+                        rget(rp_f64, dp.w[2]),
+                        rget(rp_f64, dp.w[3]),
+                    ];
+                    let mut cs = [
+                        rget(rp_f64, dp.a0[0]),
+                        rget(rp_f64, dp.a0[1]),
+                        rget(rp_f64, dp.a0[2]),
+                        rget(rp_f64, dp.a0[3]),
+                    ];
+                    let mut ps = [
+                        rget(rp_f64, dp.a1[0]),
+                        rget(rp_f64, dp.a1[1]),
+                        rget(rp_f64, dp.a1[2]),
+                        rget(rp_f64, dp.a1[3]),
+                    ];
+                    let mut po = [
+                        rget(rp_f64, dp.a2[0]),
+                        rget(rp_f64, dp.a2[1]),
+                        rget(rp_f64, dp.a2[2]),
+                        rget(rp_f64, dp.a2[3]),
+                    ];
+                    let mut ppo = [
+                        rget(rp_f64, dp.a3[0]),
+                        rget(rp_f64, dp.a3[1]),
+                        rget(rp_f64, dp.a3[2]),
+                        rget(rp_f64, dp.a3[3]),
+                    ];
+                    let src_i0 = rget(rp_f64, src_idx).to_int_unchecked::<usize>();
+                    let line_i0 = rget(rp_f64, line_idx).to_int_unchecked::<usize>();
+                    let out_i0 = rget(rp_f64, out_idx).to_int_unchecked::<usize>();
+                    let mut sp = src_view.ptr.cast::<u32>().add(src_i0);
+                    let mut lp = line_view.ptr.cast::<f32>().add(line_i0);
+                    let mut op_ptr = out_view.ptr.cast::<u32>().add(out_i0);
+                    let sh = [
+                        u32::from(pack.shift[0]),
+                        u32::from(pack.shift[1]),
+                        u32::from(pack.shift[2]),
+                        u32::from(pack.shift[3]),
+                    ];
+
+                    for _ in 0..iters {
+                        let mut n = [0.0_f64; 4];
+                        for lane in 0..4 {
+                            n[lane] = (((cs[lane] * w[0]) + (ps[lane] * w[1])) + (po[lane] * w[2]))
+                                + (ppo[lane] * w[3]);
+                        }
+                        ppo = po;
+                        po = n;
+                        ps = cs;
+                        let px = sp.read_unaligned();
+                        cs = [
+                            f64::from(px & 0xff),
+                            f64::from((px >> 8) & 0xff),
+                            f64::from((px >> 16) & 0xff),
+                            f64::from(px >> 24),
+                        ];
+                        let [f0, f1, f2, f3] = lp.cast::<[f32; 4]>().read_unaligned();
+                        let t0 = f64_to_i32_fast(f64::from(f0) + po[0]).wrapping_shl(sh[0]);
+                        let t1 = f64_to_i32_fast(f64::from(f1) + po[1]).wrapping_shl(sh[1]);
+                        let t2 = f64_to_i32_fast(f64::from(f2) + po[2]).wrapping_shl(sh[2]);
+                        let t3 = f64_to_i32_fast(f64::from(f3) + po[3]).wrapping_shl(sh[3]);
+                        let packed = t0.wrapping_add(t1).wrapping_add(t2).wrapping_add(t3) as u32;
+                        op_ptr.write_unaligned(packed);
+                        sp = sp.wrapping_offset(src_step);
+                        lp = lp.wrapping_offset(line_step);
+                        op_ptr = op_ptr.wrapping_offset(out_step_i);
+                    }
+
+                    for lane in 0..4 {
+                        rset(rp_f64, dp.a0[lane], cs[lane]);
+                        rset(rp_f64, dp.a1[lane], ps[lane]);
+                        rset(rp_f64, dp.a2[lane], po[lane]);
+                        rset(rp_f64, dp.a3[lane], ppo[lane]);
+                    }
+                    rset(
+                        rp_f64,
+                        src_idx,
+                        rget(rp_f64, src_idx) + (src_step as f64) * (iters as f64),
+                    );
+                    rset(
+                        rp_f64,
+                        line_idx,
+                        rget(rp_f64, line_idx) + (line_step as f64) * (iters as f64),
+                    );
+                    rset(
+                        rp_f64,
+                        out_idx,
+                        rget(rp_f64, out_idx) + (out_step_i as f64) * (iters as f64),
+                    );
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Out-of-line straight-line execution for general `TypedArray` / mixed loops
+/// when every array access was statically proven in-bounds at loop entry.
 #[inline(never)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn run_dense_f64_straight_line(
+#[allow(clippy::too_many_arguments)]
+fn run_proven_straight_line(
     plan: &NumericLoop,
     rp_f64: *mut f64,
     binding_vals: &[f64; MAX_BINDINGS],
-    f64_views: &[(*mut f64, u64); MAX_TAS],
+    ta_views: &[SeqView; MAX_TAS],
+    stack: &mut [JsValue],
+    rp: usize,
+    loop_iter: &mut u64,
+    iters: usize,
+) -> usize {
+    let c_slot = plan.counter_slot;
+    let c_step = match plan.cond {
+        LoopCond::IncLt | LoopCond::IncLe => 1.0,
+        LoopCond::DecGt | LoopCond::DecGe => -1.0,
+    };
+
+    if !plan.counter_read_in_body
+        && !plan.dot4x4_pool.is_empty()
+        && unsafe { try_run_streaming_dot4x4(plan, rp_f64, ta_views, iters) }
+    {
+        unsafe {
+            rset(
+                rp_f64,
+                c_slot,
+                rget(rp_f64, c_slot) + c_step * (iters as f64),
+            );
+        }
+        *loop_iter = loop_iter.wrapping_add(iters as u64);
+        if plan.exit_written_mask != 0 {
+            flush_registers(plan, rp_f64, stack, rp, plan.exit_written_mask, 0);
+        }
+        return plan.exit_pc as usize;
+    }
+
+    let ops = &*plan.ops;
+    let consts = &*plan.const_pool;
+    let i32s = &*plan.i32_pool;
+    let move_pool = &*plan.move_pool;
+    let dot4_pool = &*plan.dot4_pool;
+    let u8x4_pool = &*plan.u8x4_pool;
+    let dot4x4_pool = &*plan.dot4x4_pool;
+    let pack4_pool = &*plan.pack4_pool;
+
+    if plan.counter_read_in_body {
+        for _ in 0..iters {
+            for &op in ops {
+                let _ = unsafe {
+                    exec_non_branch_op::<true>(
+                        op,
+                        rp_f64,
+                        consts,
+                        i32s,
+                        move_pool,
+                        dot4_pool,
+                        u8x4_pool,
+                        dot4x4_pool,
+                        pack4_pool,
+                        binding_vals,
+                        ta_views,
+                    )
+                };
+            }
+            unsafe {
+                rset(rp_f64, c_slot, rget(rp_f64, c_slot) + c_step);
+            }
+        }
+    } else {
+        for _ in 0..iters {
+            for &op in ops {
+                let _ = unsafe {
+                    exec_non_branch_op::<true>(
+                        op,
+                        rp_f64,
+                        consts,
+                        i32s,
+                        move_pool,
+                        dot4_pool,
+                        u8x4_pool,
+                        dot4x4_pool,
+                        pack4_pool,
+                        binding_vals,
+                        ta_views,
+                    )
+                };
+            }
+        }
+        unsafe {
+            rset(
+                rp_f64,
+                c_slot,
+                rget(rp_f64, c_slot) + c_step * (iters as f64),
+            );
+        }
+    }
+
+    *loop_iter = loop_iter.wrapping_add(iters as u64);
+    if plan.exit_written_mask != 0 {
+        flush_registers(plan, rp_f64, stack, rp, plan.exit_written_mask, 0);
+    }
+    plan.exit_pc as usize
+}
+
+/// Out-of-line straight-line execution for general `TypedArray` / mixed loops
+/// with per-access bounds and promotion bailout checks.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_general_straight_line(
+    plan: &NumericLoop,
+    rp_f64: *mut f64,
+    binding_vals: &[f64; MAX_BINDINGS],
+    ta_views: &[SeqView; MAX_TAS],
     stack: &mut [JsValue],
     rp: usize,
     loop_iter: &mut u64,
@@ -3173,6 +5340,264 @@ fn run_dense_f64_straight_line(
     let move_pool = &*plan.move_pool;
     let dot4_pool = &*plan.dot4_pool;
     let u8x4_pool = &*plan.u8x4_pool;
+    let dot4x4_pool = &*plan.dot4x4_pool;
+    let pack4_pool = &*plan.pack4_pool;
+    let c_slot = plan.counter_slot;
+    let l_slot = plan.limit_slot;
+    let limit_is_binding = plan.limit_is_binding;
+    let bound_limit = if limit_is_binding {
+        binding_vals[l_slot as usize]
+    } else {
+        0.0
+    };
+    let cond = plan.cond;
+    let mut iters_completed: usize = 0;
+
+    loop {
+        for (op_idx, &op) in ops.iter().enumerate() {
+            if !unsafe {
+                exec_non_branch_op::<false>(
+                    op,
+                    rp_f64,
+                    consts,
+                    i32s,
+                    move_pool,
+                    dot4_pool,
+                    u8x4_pool,
+                    dot4x4_pool,
+                    pack4_pool,
+                    binding_vals,
+                    ta_views,
+                )
+            } {
+                flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
+                return plan.orig_pcs[op_idx] as usize;
+            }
+        }
+
+        if *loop_iter > max_loop_iter {
+            flush_registers(
+                plan,
+                rp_f64,
+                stack,
+                rp,
+                plan.written_mask,
+                plan.taken_at_end,
+            );
+            return plan.backedge_pc as usize;
+        }
+        *loop_iter = loop_iter.wrapping_add(1);
+        iters_completed += 1;
+
+        let limit_val = if limit_is_binding {
+            bound_limit
+        } else {
+            unsafe { rget(rp_f64, l_slot) }
+        };
+        let keep_going = unsafe {
+            match cond {
+                LoopCond::IncLt => {
+                    let next = rget(rp_f64, c_slot) + 1.0;
+                    rset(rp_f64, c_slot, next);
+                    next < limit_val
+                }
+                LoopCond::IncLe => {
+                    let next = rget(rp_f64, c_slot) + 1.0;
+                    rset(rp_f64, c_slot, next);
+                    next <= limit_val
+                }
+                LoopCond::DecGt => {
+                    let next = rget(rp_f64, c_slot) - 1.0;
+                    rset(rp_f64, c_slot, next);
+                    next > limit_val
+                }
+                LoopCond::DecGe => {
+                    let next = rget(rp_f64, c_slot) - 1.0;
+                    rset(rp_f64, c_slot, next);
+                    next >= limit_val
+                }
+            }
+        };
+
+        if !keep_going {
+            if plan.exit_written_mask != 0 {
+                flush_registers(plan, rp_f64, stack, rp, plan.exit_written_mask, 0);
+            }
+            return plan.exit_pc as usize;
+        }
+
+        if iters_completed >= chunk_limit {
+            flush_registers(
+                plan,
+                rp_f64,
+                stack,
+                rp,
+                plan.written_mask,
+                plan.taken_at_end,
+            );
+            return plan.body_start as usize;
+        }
+    }
+}
+
+/// Validates at loop entry that every affine array access in `checks` stays
+/// strictly within `[0, view.len)` with exact integer indices across all `iters`
+/// remaining iterations, returning `Some(iters)` when proven safe.
+#[inline]
+unsafe fn try_prove_bounds(
+    plan: &NumericLoop,
+    checks: &[BoundsCheckPlan],
+    rp_f64: *mut f64,
+    binding_vals: &[f64; MAX_BINDINGS],
+    ta_views: &[SeqView; MAX_TAS],
+    loop_iter: u64,
+    max_loop_iter: u64,
+    chunk_limit: usize,
+) -> Option<usize> {
+    const SAFE_BOUND_F64: f64 = 1_125_899_906_842_624.0; // 2^50
+    let c_f = unsafe { rget(rp_f64, plan.counter_slot) };
+    let l_f = if plan.limit_is_binding {
+        binding_vals[plan.limit_slot as usize]
+    } else {
+        unsafe { rget(rp_f64, plan.limit_slot) }
+    };
+    if !(c_f.abs() <= SAFE_BOUND_F64 && l_f.abs() <= SAFE_BOUND_F64) {
+        return None;
+    }
+    let c = unsafe { c_f.to_int_unchecked::<i64>() };
+    let l = unsafe { l_f.to_int_unchecked::<i64>() };
+    if (c as f64) != c_f || (l as f64) != l_f {
+        return None;
+    }
+
+    let raw_iters: i64 = match plan.cond {
+        LoopCond::IncLt => {
+            if c < l {
+                l - c
+            } else {
+                1
+            }
+        }
+        LoopCond::IncLe => {
+            if c <= l {
+                l - c + 1
+            } else {
+                1
+            }
+        }
+        LoopCond::DecGt => {
+            if c > l {
+                c - l
+            } else {
+                1
+            }
+        }
+        LoopCond::DecGe => {
+            if c >= l {
+                c - l + 1
+            } else {
+                1
+            }
+        }
+    };
+    let iters = usize::try_from(raw_iters).ok()?;
+    if iters == 0 || iters > chunk_limit {
+        return None;
+    }
+    let iters_u64 = iters as u64;
+    if loop_iter > max_loop_iter || (max_loop_iter - loop_iter) < (iters_u64 - 1) {
+        return None;
+    }
+
+    let iters_i128 = iters as i128;
+    for check in checks {
+        let idx_f = unsafe { rget(rp_f64, check.idx_slot) };
+        if !(idx_f.abs() <= SAFE_BOUND_F64) {
+            return None;
+        }
+        let idx0 = unsafe { idx_f.to_int_unchecked::<i64>() };
+        if (idx0 as f64) != idx_f {
+            return None;
+        }
+        let step: i64 = match check.step {
+            IndexStep::Const(imm) => i64::from(imm),
+            IndexStep::RegPos(r) => {
+                let sf = unsafe { rget(rp_f64, r) };
+                if !(sf.abs() <= SAFE_BOUND_F64) {
+                    return None;
+                }
+                let si = unsafe { sf.to_int_unchecked::<i64>() };
+                if (si as f64) != sf {
+                    return None;
+                }
+                si
+            }
+            IndexStep::RegNeg(r) => {
+                let sf = unsafe { rget(rp_f64, r) };
+                if !(sf.abs() <= SAFE_BOUND_F64) {
+                    return None;
+                }
+                let si = unsafe { sf.to_int_unchecked::<i64>() };
+                if (si as f64) != sf {
+                    return None;
+                }
+                -si
+            }
+        };
+        let step_i128 = i128::from(step);
+        let idx0_i128 = i128::from(idx0);
+        // Ensure intermediate and post-loop f64 index values stay exact integers (< 2^52).
+        if idx0_i128.abs() + iters_i128 * step_i128.abs() >= (1i128 << 52) {
+            return None;
+        }
+        let first_base = if check.written_before {
+            idx0_i128 + step_i128
+        } else {
+            idx0_i128
+        };
+        let last_base = if check.written_before {
+            idx0_i128 + iters_i128 * step_i128
+        } else {
+            idx0_i128 + (iters_i128 - 1) * step_i128
+        };
+        let min_off = i128::from(check.min_off);
+        let max_off = i128::from(check.max_off);
+        let view_len = i128::from(unsafe { ta_views.get_unchecked(check.ta as usize).len });
+        if first_base + min_off < 0
+            || last_base + min_off < 0
+            || first_base + max_off >= view_len
+            || last_base + max_off >= view_len
+        {
+            return None;
+        }
+    }
+
+    Some(iters)
+}
+
+/// Specialized straight-line kernel when every sequence register is a `DenseF64` JS `Array`.
+/// Eliminates all per-access `SeqKind` dispatch and store-promotion branches.
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_dense_f64_straight_line(
+    plan: &NumericLoop,
+    rp_f64: *mut f64,
+    binding_vals: &[f64; MAX_BINDINGS],
+    f64_views: &[(*mut f64, f64, f64); MAX_TAS],
+    stack: &mut [JsValue],
+    rp: usize,
+    loop_iter: &mut u64,
+    max_loop_iter: u64,
+    chunk_limit: usize,
+) -> usize {
+    let ops = &*plan.ops;
+    let consts = &*plan.const_pool;
+    let i32s = &*plan.i32_pool;
+    let move_pool = &*plan.move_pool;
+    let dot4_pool = &*plan.dot4_pool;
+    let u8x4_pool = &*plan.u8x4_pool;
+    let dot4x4_pool = &*plan.dot4x4_pool;
+    let pack4_pool = &*plan.pack4_pool;
     let c_slot = plan.counter_slot;
     let l_slot = plan.limit_slot;
     let limit_is_binding = plan.limit_is_binding;
@@ -3199,35 +5624,32 @@ fn run_dense_f64_straight_line(
                         } else {
                             rget(rp_f64, idx) + f64::from(offset)
                         };
-                        let idx_i = idx_f as i64;
-                        let (ptr, len) = *f64_views.get_unchecked(ta as usize);
-                        if (idx_i as u64) >= len || (idx_i as f64) != idx_f {
+                        let (ptr, len_f64, _) = *f64_views.get_unchecked(ta as usize);
+                        let Some(idx_u) = checked_index(idx_f, len_f64) else {
                             flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
                             return plan.orig_pcs[op_idx] as usize;
-                        }
-                        rset(rp_f64, dst, *ptr.add(idx_i as usize));
+                        };
+                        rset(rp_f64, dst, *ptr.add(idx_u));
                     }
                     NumericOp::IncLoadTa { dst, ta, idx } => {
                         let next_f = rget(rp_f64, idx) + 1.0;
-                        let idx_i = next_f as i64;
-                        let (ptr, len) = *f64_views.get_unchecked(ta as usize);
-                        if (idx_i as u64) >= len || (idx_i as f64) != next_f {
+                        let (ptr, len_f64, _) = *f64_views.get_unchecked(ta as usize);
+                        let Some(idx_u) = checked_index(next_f, len_f64) else {
                             flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
                             return plan.orig_pcs[op_idx] as usize;
-                        }
+                        };
                         rset(rp_f64, idx, next_f);
-                        rset(rp_f64, dst, *ptr.add(idx_i as usize));
+                        rset(rp_f64, dst, *ptr.add(idx_u));
                     }
                     NumericOp::IncLoadAdd { dst, acc, ta, idx } => {
                         let next_f = rget(rp_f64, idx) + 1.0;
-                        let idx_i = next_f as i64;
-                        let (ptr, len) = *f64_views.get_unchecked(ta as usize);
-                        if (idx_i as u64) >= len || (idx_i as f64) != next_f {
+                        let (ptr, len_f64, _) = *f64_views.get_unchecked(ta as usize);
+                        let Some(idx_u) = checked_index(next_f, len_f64) else {
                             flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
                             return plan.orig_pcs[op_idx] as usize;
-                        }
+                        };
                         rset(rp_f64, idx, next_f);
-                        rset(rp_f64, dst, rget(rp_f64, acc) + *ptr.add(idx_i as usize));
+                        rset(rp_f64, dst, rget(rp_f64, acc) + *ptr.add(idx_u));
                     }
                     NumericOp::StoreTa {
                         val,
@@ -3240,44 +5662,132 @@ fn run_dense_f64_straight_line(
                         } else {
                             rget(rp_f64, idx) + f64::from(offset)
                         };
-                        let idx_i = idx_f as i64;
-                        let (ptr, len) = *f64_views.get_unchecked(ta as usize);
-                        if (idx_i as u64) >= len || (idx_i as f64) != idx_f {
+                        let (ptr, len_f64, _) = *f64_views.get_unchecked(ta as usize);
+                        let Some(idx_u) = checked_index(idx_f, len_f64) else {
                             flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
                             return plan.orig_pcs[op_idx] as usize;
-                        }
-                        *ptr.add(idx_i as usize) = rget(rp_f64, val);
+                        };
+                        *ptr.add(idx_u) = rget(rp_f64, val);
                     }
                     NumericOp::StoreMove {
                         dst, val, ta, idx, ..
                     } => {
                         let idx_f = rget(rp_f64, idx);
-                        let idx_i = idx_f as i64;
-                        let (ptr, len) = *f64_views.get_unchecked(ta as usize);
-                        if (idx_i as u64) >= len || (idx_i as f64) != idx_f {
+                        let (ptr, len_f64, _) = *f64_views.get_unchecked(ta as usize);
+                        let Some(idx_u) = checked_index(idx_f, len_f64) else {
                             flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
                             return plan.orig_pcs[op_idx] as usize;
-                        }
+                        };
                         let v = rget(rp_f64, val);
-                        *ptr.add(idx_i as usize) = v;
+                        *ptr.add(idx_u) = v;
                         rset(rp_f64, dst, v);
                     }
                     NumericOp::StoreTa4 { ta, idx, pool_idx } => {
                         let idx_f = rget(rp_f64, idx);
-                        let idx_i = idx_f as i64;
-                        let (ptr, len) = *f64_views.get_unchecked(ta as usize);
-                        if (idx_i as u64).checked_add(3).is_none_or(|end| end >= len)
-                            || (idx_i as f64) != idx_f
-                        {
+                        let (ptr, _, len4_f64) = *f64_views.get_unchecked(ta as usize);
+                        let Some(idx_u) = checked_index(idx_f, len4_f64) else {
                             flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
                             return plan.orig_pcs[op_idx] as usize;
-                        }
+                        };
                         let [v0, v1, v2, v3] = *u8x4_pool.get_unchecked(pool_idx as usize);
-                        let p = ptr.add(idx_i as usize);
+                        let p = ptr.add(idx_u);
                         *p = rget(rp_f64, v0);
                         *p.add(1) = rget(rp_f64, v1);
                         *p.add(2) = rget(rp_f64, v2);
                         *p.add(3) = rget(rp_f64, v3);
+                    }
+                    NumericOp::LoadTaUnpackBytes4 {
+                        ta,
+                        idx,
+                        offset,
+                        pool_idx,
+                    } => {
+                        let idx_f = if offset == 0 {
+                            rget(rp_f64, idx)
+                        } else {
+                            rget(rp_f64, idx) + f64::from(offset)
+                        };
+                        let (ptr, len_f64, _) = *f64_views.get_unchecked(ta as usize);
+                        let Some(idx_u) = checked_index(idx_f, len_f64) else {
+                            flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
+                            return plan.orig_pcs[op_idx] as usize;
+                        };
+                        let v = f64_to_i32_fast(*ptr.add(idx_u)) as u32;
+                        exec_unpack_bytes4_u32(
+                            rp_f64,
+                            v,
+                            *u8x4_pool.get_unchecked(pool_idx as usize),
+                        );
+                    }
+                    NumericOp::LoadTa4AddPack {
+                        dst,
+                        ta,
+                        idx,
+                        pool_idx,
+                    } => {
+                        let idx_f = rget(rp_f64, idx);
+                        let (ptr, _, len4_f64) = *f64_views.get_unchecked(ta as usize);
+                        let Some(si) = checked_index(idx_f, len4_f64) else {
+                            flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
+                            return plan.orig_pcs[op_idx] as usize;
+                        };
+                        let p = pack4_pool.get_unchecked(pool_idx as usize);
+                        let l = [
+                            *ptr.add(si),
+                            *ptr.add(si + 1),
+                            *ptr.add(si + 2),
+                            *ptr.add(si + 3),
+                        ];
+                        let t = pack4_terms_from_f64(rp_f64, l, p);
+                        let sum =
+                            (i64::from(t[0]) + i64::from(t[1]) + i64::from(t[2]) + i64::from(t[3]))
+                                as f64;
+                        rset(rp_f64, dst, sum);
+                    }
+                    NumericOp::LoadTa4AddPackStore {
+                        ta_src,
+                        idx_src,
+                        ta_dst,
+                        idx_dst,
+                        pool_idx,
+                    } => {
+                        let src_f = rget(rp_f64, idx_src);
+                        let dst_f = rget(rp_f64, idx_dst);
+                        let (sptr, _, slen4) = *f64_views.get_unchecked(ta_src as usize);
+                        let (dptr, dlen, _) = *f64_views.get_unchecked(ta_dst as usize);
+                        let (Some(si), Some(di)) =
+                            (checked_index(src_f, slen4), checked_index(dst_f, dlen))
+                        else {
+                            flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
+                            return plan.orig_pcs[op_idx] as usize;
+                        };
+                        let p = pack4_pool.get_unchecked(pool_idx as usize);
+                        let l = [
+                            *sptr.add(si),
+                            *sptr.add(si + 1),
+                            *sptr.add(si + 2),
+                            *sptr.add(si + 3),
+                        ];
+                        let t = pack4_terms_from_f64(rp_f64, l, p);
+                        let sum =
+                            (i64::from(t[0]) + i64::from(t[1]) + i64::from(t[2]) + i64::from(t[3]))
+                                as f64;
+                        *dptr.add(di) = sum;
+                    }
+                    NumericOp::Dot4x4 { idx } => {
+                        exec_dot4x4(rp_f64, dot4x4_pool.get_unchecked(idx as usize));
+                    }
+                    NumericOp::Move4 { idx } => {
+                        let [d0, s0, d1, s1, d2, s2, d3, s3] =
+                            *dot4_pool.get_unchecked(idx as usize);
+                        rset(rp_f64, d0, rget(rp_f64, s0));
+                        rset(rp_f64, d1, rget(rp_f64, s1));
+                        rset(rp_f64, d2, rget(rp_f64, s2));
+                        rset(rp_f64, d3, rget(rp_f64, s3));
+                    }
+                    NumericOp::Step2 { r0, imm0, r1, imm1 } => {
+                        rset(rp_f64, r0, rget(rp_f64, r0) + f64::from(imm0));
+                        rset(rp_f64, r1, rget(rp_f64, r1) + f64::from(imm1));
                     }
                     NumericOp::Add { dst, a, b } => {
                         rset(rp_f64, dst, rget(rp_f64, a) + rget(rp_f64, b));
@@ -3679,6 +6189,7 @@ pub(crate) fn try_exec_numeric_loop(
     let num_tas = plan.ta_vm_regs.len();
     let mut ta_views = [SeqView::EMPTY; MAX_TAS];
     let mut all_dense_f64 = num_tas > 0;
+    let mut has_written_dense_i32 = false;
     if num_tas > 0 {
         #[derive(Clone, Copy)]
         enum PendingSeq {
@@ -3849,6 +6360,7 @@ pub(crate) fn try_exec_numeric_loop(
                         ua.len = vec.len() as u64;
                         ua.kind = SeqKind::DenseI32;
                         all_dense_f64 = false;
+                        has_written_dense_i32 = true;
                     }
                     _ => return None,
                 }
@@ -3894,19 +6406,21 @@ pub(crate) fn try_exec_numeric_loop(
                         }
                         (ub.buf_len - byte_offset) / elem_size
                     };
-                    ta_views[slot] = SeqView {
-                        ptr: unsafe { ub.base_ptr.add(byte_offset as usize) },
+                    if len > (1u64 << 53) {
+                        return None;
+                    }
+                    ta_views[slot] = SeqView::new(
+                        unsafe { ub.base_ptr.add(byte_offset as usize) },
                         len,
-                        kind: seq_kind,
-                    };
+                        seq_kind,
+                    );
                 }
                 PendingSeq::Array { arr_idx } => {
                     let ua = unsafe { unique_arrs[arr_idx as usize].assume_init() };
-                    ta_views[slot] = SeqView {
-                        ptr: ua.ptr,
-                        len: ua.len,
-                        kind: ua.kind,
-                    };
+                    if ua.len > (1u64 << 53) {
+                        return None;
+                    }
+                    ta_views[slot] = SeqView::new(ua.ptr, ua.len, ua.kind);
                 }
             }
         }
@@ -3935,9 +6449,13 @@ pub(crate) fn try_exec_numeric_loop(
     };
 
     if !plan.has_branches && all_dense_f64 {
-        let mut f64_views = [(std::ptr::null_mut::<f64>(), 0u64); MAX_TAS];
+        let mut f64_views = [(std::ptr::null_mut::<f64>(), 0.0_f64, 0.0_f64); MAX_TAS];
         for slot in 0..num_tas {
-            f64_views[slot] = (ta_views[slot].ptr.cast::<f64>(), ta_views[slot].len);
+            f64_views[slot] = (
+                ta_views[slot].ptr.cast::<f64>(),
+                ta_views[slot].len_f64,
+                ta_views[slot].len4_f64,
+            );
         }
         return Some(run_dense_f64_straight_line(
             plan,
@@ -3952,12 +6470,54 @@ pub(crate) fn try_exec_numeric_loop(
         ));
     }
 
+    if !plan.has_branches {
+        if !has_written_dense_i32
+            && let Some(checks) = plan.bounds_checks.as_deref()
+            && let Some(iters) = unsafe {
+                try_prove_bounds(
+                    plan,
+                    checks,
+                    rp_f64,
+                    &binding_vals,
+                    &ta_views,
+                    *loop_iter,
+                    max_loop_iter,
+                    chunk_limit,
+                )
+            }
+        {
+            return Some(run_proven_straight_line(
+                plan,
+                rp_f64,
+                &binding_vals,
+                &ta_views,
+                stack,
+                rp,
+                loop_iter,
+                iters,
+            ));
+        }
+        return Some(run_general_straight_line(
+            plan,
+            rp_f64,
+            &binding_vals,
+            &ta_views,
+            stack,
+            rp,
+            loop_iter,
+            max_loop_iter,
+            chunk_limit,
+        ));
+    }
+
     let ops = &*plan.ops;
     let consts = &*plan.const_pool;
     let i32s = &*plan.i32_pool;
     let move_pool = &*plan.move_pool;
     let dot4_pool = &*plan.dot4_pool;
     let u8x4_pool = &*plan.u8x4_pool;
+    let dot4x4_pool = &*plan.dot4x4_pool;
+    let pack4_pool = &*plan.pack4_pool;
     let c_slot = plan.counter_slot;
     let l_slot = plan.limit_slot;
     let limit_is_binding = plan.limit_is_binding;
@@ -3968,92 +6528,6 @@ pub(crate) fn try_exec_numeric_loop(
     };
     let cond = plan.cond;
     let mut iters_completed: usize = 0;
-
-    if !plan.has_branches {
-        loop {
-            for (op_idx, &op) in ops.iter().enumerate() {
-                if !unsafe {
-                    exec_non_branch_op(
-                        op,
-                        rp_f64,
-                        consts,
-                        i32s,
-                        move_pool,
-                        dot4_pool,
-                        u8x4_pool,
-                        &binding_vals,
-                        &ta_views,
-                    )
-                } {
-                    flush_on_bail(plan, rp_f64, stack, rp, iters_completed, op_idx);
-                    return Some(plan.orig_pcs[op_idx] as usize);
-                }
-            }
-
-            if *loop_iter > max_loop_iter {
-                flush_registers(
-                    plan,
-                    rp_f64,
-                    stack,
-                    rp,
-                    plan.written_mask,
-                    plan.taken_at_end,
-                );
-                return Some(plan.backedge_pc as usize);
-            }
-            *loop_iter = loop_iter.wrapping_add(1);
-            iters_completed += 1;
-
-            let limit_val = if limit_is_binding {
-                bound_limit
-            } else {
-                unsafe { rget(rp_f64, l_slot) }
-            };
-            let keep_going = unsafe {
-                match cond {
-                    LoopCond::IncLt => {
-                        let next = rget(rp_f64, c_slot) + 1.0;
-                        rset(rp_f64, c_slot, next);
-                        next < limit_val
-                    }
-                    LoopCond::IncLe => {
-                        let next = rget(rp_f64, c_slot) + 1.0;
-                        rset(rp_f64, c_slot, next);
-                        next <= limit_val
-                    }
-                    LoopCond::DecGt => {
-                        let next = rget(rp_f64, c_slot) - 1.0;
-                        rset(rp_f64, c_slot, next);
-                        next > limit_val
-                    }
-                    LoopCond::DecGe => {
-                        let next = rget(rp_f64, c_slot) - 1.0;
-                        rset(rp_f64, c_slot, next);
-                        next >= limit_val
-                    }
-                }
-            };
-
-            if !keep_going {
-                if plan.exit_written_mask != 0 {
-                    flush_registers(plan, rp_f64, stack, rp, plan.exit_written_mask, 0);
-                }
-                return Some(plan.exit_pc as usize);
-            }
-
-            if iters_completed >= chunk_limit {
-                flush_registers(
-                    plan,
-                    rp_f64,
-                    stack,
-                    rp,
-                    plan.written_mask,
-                    plan.taken_at_end,
-                );
-                return Some(plan.body_start as usize);
-            }
-        }
-    }
 
     // Forward-branching loop execution with O(1) per-block write/take tracking.
     let block_starts = &*plan.block_starts;
@@ -4177,7 +6651,7 @@ pub(crate) fn try_exec_numeric_loop(
                 }
                 other => {
                     if !unsafe {
-                        exec_non_branch_op(
+                        exec_non_branch_op::<false>(
                             other,
                             rp_f64,
                             consts,
@@ -4185,6 +6659,8 @@ pub(crate) fn try_exec_numeric_loop(
                             move_pool,
                             dot4_pool,
                             u8x4_pool,
+                            dot4x4_pool,
+                            pack4_pool,
                             &binding_vals,
                             &ta_views,
                         )
