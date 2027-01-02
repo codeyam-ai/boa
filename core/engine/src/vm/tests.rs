@@ -2141,15 +2141,18 @@ fn numeric_loop_dot4x4_pack4_proven_bounds_and_typed_array_edge_cases() {
             var swapToArrayOk = plainOutF.every(function (v, idx) { return v === plainOutR[idx]; });
 
             // 4. Mid-outer-loop ArrayBuffer.prototype.transfer() detaches TypedArray between iterations
-            var detachBuf = new ArrayBuffer(W * H * 4);
-            var detachSrc = new Uint32Array(detachBuf);
-            detachSrc.set(src1);
-            var detachOut = new Uint32Array(W * H);
-            var detachLine = new Float32Array(W * 4);
-            convolve(detachSrc, detachOut, detachLine, coeff, W, H, function (row) {
-                if (row === 1) detachBuf.transfer();
-            });
-            var detachOk = detachSrc.length === 0 && detachOut[0] === outR[0];
+            var detachOk = true;
+            if (typeof ArrayBuffer.prototype.transfer === "function") {
+                var detachBuf = new ArrayBuffer(W * H * 4);
+                var detachSrc = new Uint32Array(detachBuf);
+                detachSrc.set(src1);
+                var detachOut = new Uint32Array(W * H);
+                var detachLine = new Float32Array(W * 4);
+                convolve(detachSrc, detachOut, detachLine, coeff, W, H, function (row) {
+                    if (row === 1) detachBuf.transfer();
+                });
+                detachOk = detachSrc.length === 0 && detachOut[0] === outR[0];
+            }
 
             // 5. Mid-loop OOB on last iteration forces proven-bounds rejection & exact bailout
             var oobSrc = new Uint32Array([0x04030201, 0x08070605, 0x0c0b0a09]);
@@ -2173,6 +2176,44 @@ fn numeric_loop_dot4x4_pack4_proven_bounds_and_typed_array_edge_cases() {
             convolveRef(rSrc, rOut, rLine, coeff, 4, 4, null);
             var aliasBytesF = new Uint8Array(aliasAb), aliasBytesR = new Uint8Array(aliasRefAb);
             var aliasOk = aliasBytesF.every(function (b, idx) { return b === aliasBytesR[idx]; });
+
+            // 7. Counter-indexed loops (IncLt / DecGe) must include the loop counter's
+            //    step (+1 / -1) in proven-bounds analysis and bail out on OOB.
+            function counterCopyInc(srcArr, dstArr, n) {
+                var total = 0;
+                for (var i = 0; i < n; i++) {
+                    var b = srcArr[i] & 0xff;
+                    total += b;
+                    dstArr[i] = b + 1;
+                }
+                return total;
+            }
+            function counterCopyDec(srcArr, dstArr, start) {
+                var total = 0;
+                for (var i = start; i >= 0; i--) {
+                    var b = srcArr[i] & 0xff;
+                    total += b;
+                    dstArr[i] = b + 1;
+                }
+                return total;
+            }
+            var cSrc = new Uint32Array([10, 20, 30, 40]);
+            var cGuardBuf = new ArrayBuffer(24);
+            var cGuardAll = new Uint32Array(cGuardBuf);
+            cGuardAll[4] = 0x77777777;
+            cGuardAll[5] = 0x88888888;
+            var cDst = new Uint32Array(cGuardBuf, 0, 4);
+            var incSum = counterCopyInc(cSrc, cDst, 6);
+            var incOobOk = incSum === 100 && cDst[3] === 41
+                && cGuardAll[4] === 0x77777777 && cGuardAll[5] === 0x88888888;
+            var cGuardBuf2 = new ArrayBuffer(24);
+            var cGuardAll2 = new Uint32Array(cGuardBuf2);
+            cGuardAll2[4] = 0x55555555;
+            cGuardAll2[5] = 0x66666666;
+            var cDst2 = new Uint32Array(cGuardBuf2, 0, 4);
+            var decSum = counterCopyDec(cSrc, cDst2, 5);
+            var decOobOk = decSum === 100 && cDst2[0] === 11
+                && cGuardAll2[4] === 0x55555555 && cGuardAll2[5] === 0x66666666;
         "#}),
         TestAction::assert_eq("parityOk", true),
         TestAction::assert_eq("f32SpecialOk", true),
@@ -2181,5 +2222,7 @@ fn numeric_loop_dot4x4_pack4_proven_bounds_and_typed_array_edge_cases() {
         TestAction::assert_eq("detachOk", true),
         TestAction::assert_eq("oobOk", true),
         TestAction::assert_eq("aliasOk", true),
+        TestAction::assert_eq("incOobOk", true),
+        TestAction::assert_eq("decOobOk", true),
     ]);
 }

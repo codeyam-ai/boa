@@ -1865,6 +1865,7 @@ fn peephole_optimize(
 /// once at loop entry (eliminating per-iteration bounds/integer checks).
 fn analyze_straight_line_bounds(
     ops: &[NumericOp],
+    cond: LoopCond,
     counter_slot: u8,
     limit_slot: u8,
     limit_is_binding: bool,
@@ -1928,18 +1929,23 @@ fn analyze_straight_line_bounds(
                 write_step[dst as usize] = Some(IndexStep::Const(imm));
             }
             NumericOp::Step2 { r0, imm0, r1, imm1 } => {
-                write_step[r0 as usize] = Some(IndexStep::Const(i16::from(imm0)));
-                write_step[r1 as usize] = Some(IndexStep::Const(i16::from(imm1)));
+                if r0 == r1 {
+                    write_count[r0 as usize] = write_count[r0 as usize].saturating_add(1);
+                } else {
+                    write_step[r0 as usize] = Some(IndexStep::Const(i16::from(imm0)));
+                    write_step[r1 as usize] = Some(IndexStep::Const(i16::from(imm1)));
+                }
             }
             NumericOp::Add { dst, a, b } => {
-                if dst == a && b != dst && (written_mask >> b) & 1 == 0 {
+                if dst == a && b != dst && b != counter_slot && (written_mask >> b) & 1 == 0 {
                     write_step[dst as usize] = Some(IndexStep::RegPos(b));
-                } else if dst == b && a != dst && (written_mask >> a) & 1 == 0 {
+                } else if dst == b && a != dst && a != counter_slot && (written_mask >> a) & 1 == 0
+                {
                     write_step[dst as usize] = Some(IndexStep::RegPos(a));
                 }
             }
             NumericOp::Sub { dst, a, b }
-                if dst == a && b != dst && (written_mask >> b) & 1 == 0 =>
+                if dst == a && b != dst && b != counter_slot && (written_mask >> b) & 1 == 0 =>
             {
                 write_step[dst as usize] = Some(IndexStep::RegNeg(b));
             }
@@ -1947,10 +1953,17 @@ fn analyze_straight_line_bounds(
         }
     }
 
+    let counter_step: i16 = match cond {
+        LoopCond::IncLt | LoopCond::IncLe => 1,
+        LoopCond::DecGt | LoopCond::DecGe => -1,
+    };
+
     let mut checks: Vec<BoundsCheckPlan> = Vec::new();
     let mut push_access = |ta: u8, idx_slot: u8, min_off: i8, max_off: i8, op_idx: usize| -> bool {
         let s = idx_slot as usize;
-        let (step, written_before) = if write_count[s] == 0 {
+        let (step, written_before) = if idx_slot == counter_slot {
+            (IndexStep::Const(counter_step), false)
+        } else if write_count[s] == 0 {
             (IndexStep::Const(0), false)
         } else if write_count[s] == 1 {
             let Some(st) = write_step[s] else {
@@ -2896,6 +2909,7 @@ fn compile_single_loop(
 
         let bounds_checks = analyze_straight_line_bounds(
             &ops,
+            cond,
             counter_slot,
             limit_slot,
             limit_is_binding,
