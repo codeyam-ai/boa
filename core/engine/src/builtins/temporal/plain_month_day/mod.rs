@@ -579,7 +579,12 @@ fn to_temporal_month_day(
             .get(js_string!("year"), context)?
             .map(|v| {
                 let finite = v.to_finitef64(context)?;
-                Ok::<i32, JsError>(finite.as_integer_with_truncation::<i32>())
+                let y = if calendar.is_iso() {
+                    super::validation::iso_month_day_year_from_finite(finite)
+                } else {
+                    finite.as_integer_with_truncation::<i32>()
+                };
+                Ok::<i32, JsError>(y)
             })
             .transpose()?;
 
@@ -609,8 +614,9 @@ fn to_temporal_month_day(
     // 5. Let calendar be result.[[Calendar]].
     // 6. If calendar is empty, set calendar to "iso8601".
     // 7. Set calendar to ? CanonicalizeCalendar(calendar).
-    let parse_record =
-        ParsedDate::month_day_from_utf8(md_string.to_std_string_escaped().as_bytes())?;
+    let md_str = md_string.to_std_string_escaped();
+    super::validation::validate_iso_annotations(&md_str)?;
+    let parse_record = ParsedDate::month_day_from_utf8(md_str.as_bytes())?;
     // 8. Let resolvedOptions be ? GetOptionsObject(options).
     let options = get_options_object(options)?;
     // 9. Perform ? GetTemporalOverflowOption(resolvedOptions).

@@ -360,3 +360,17 @@ fn is_valid_month_day(month: u8, day: u8) -> bool {
     const MAX_DAYS: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     (1..=12).contains(&month) && day >= 1 && day <= MAX_DAYS[(month - 1) as usize]
 }
+
+/// Converts a finite JS number to an `i32` year for ISO-8601 `PlainMonthDay`
+/// overflow resolution, preserving leap-year status when `|year| > i32::MAX`
+/// instead of saturating to `i32::MAX` (an odd, non-leap year).
+pub(crate) fn iso_month_day_year_from_finite(finite: temporal_rs::primitive::FiniteF64) -> i32 {
+    let truncated = finite.as_inner().trunc();
+    if truncated >= f64::from(i32::MIN) && truncated <= f64::from(i32::MAX) {
+        truncated as i32
+    } else {
+        let rem = truncated.rem_euclid(400.0) as i32;
+        let is_leap = rem == 0 || (rem % 4 == 0 && rem % 100 != 0);
+        if is_leap { 1972 } else { 1973 }
+    }
+}

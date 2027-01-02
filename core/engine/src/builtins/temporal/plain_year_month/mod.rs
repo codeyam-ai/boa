@@ -21,7 +21,7 @@ use boa_gc::{Finalize, Trace};
 
 use icu_calendar::AnyCalendarKind;
 use temporal_rs::{
-    Calendar, Duration, MonthCode, PlainYearMonth as InnerYearMonth, TinyAsciiStr,
+    Calendar, MonthCode, PlainYearMonth as InnerYearMonth, TinyAsciiStr,
     fields::{CalendarFields, YearMonthCalendarFields},
     options::{DisplayCalendar, Overflow},
     partial::PartialYearMonth,
@@ -593,10 +593,13 @@ impl PlainYearMonth {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainYearMonth/add
     /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainYearMonth.html#method.add
     fn add(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        let duration_like = args.get_or_undefined(0);
-        let options = get_options_object(args.get_or_undefined(1))?;
-
-        add_or_subtract_duration(true, this, duration_like, &options, context)
+        add_or_subtract_duration(
+            true,
+            this,
+            args.get_or_undefined(0),
+            args.get_or_undefined(1),
+            context,
+        )
     }
 
     /// 9.3.15 `Temporal.PlainYearMonth.prototype.subtract ( temporalDurationLike [ , options ] )`
@@ -611,10 +614,13 @@ impl PlainYearMonth {
     /// [mdn]: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Temporal/PlainYearMonth/subtract
     /// [temporal_rs-docs]: https://docs.rs/temporal_rs/latest/temporal_rs/struct.PlainYearMonth.html#method.subtract
     fn subtract(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-        let duration_like = args.get_or_undefined(0);
-        let options = get_options_object(args.get_or_undefined(1))?;
-
-        add_or_subtract_duration(false, this, duration_like, &options, context)
+        add_or_subtract_duration(
+            false,
+            this,
+            args.get_or_undefined(0),
+            args.get_or_undefined(1),
+            context,
+        )
     }
 
     /// 9.3.16 `Temporal.PlainYearMonth.prototype.until ( other [ , options ] )`
@@ -891,6 +897,15 @@ fn to_temporal_year_month(
         // e. Let overflow be ? GetTemporalOverflowOption(resolvedOptions).
         let overflow = get_option::<Overflow>(&resolved_options, js_string!("overflow"), context)?;
         // f. Let isoDate be ? CalendarYearMonthFromFields(calendar, fields, overflow).
+        // Validate required fields before range checks so CalendarResolveFields throws TypeError before RangeError.
+        let cf = &partial.calendar_fields;
+        let year_present = cf.year.is_some() || (cf.era.is_some() && cf.era_year.is_some());
+        let month_present = cf.month.is_some() || cf.month_code.is_some();
+        if !year_present || !month_present {
+            return Err(JsNativeError::typ()
+                .with_message("Invalid PlainYearMonth fields provided.")
+                .into());
+        }
         // g. Return ! CreateTemporalYearMonth(isoDate, calendar).
         return Ok(InnerYearMonth::from_partial(partial, overflow)?);
     }
@@ -903,7 +918,9 @@ fn to_temporal_year_month(
     };
 
     // 4. Let result be ? ParseISODateTime(item, « TemporalYearMonthString »).
-    let result = InnerYearMonth::from_str(&ym_string.to_std_string_escaped())?;
+    let ym_str = ym_string.to_std_string_escaped();
+    super::validation::validate_iso_annotations(&ym_str)?;
+    let result = InnerYearMonth::from_str(&ym_str)?;
     // 5. Let calendar be result.[[Calendar]].
     // 6. If calendar is empty, set calendar to "iso8601".
     // 7. Set calendar to ? CanonicalizeCalendar(calendar).
@@ -967,22 +984,9 @@ fn add_or_subtract_duration(
     is_addition: bool,
     this: &JsValue,
     duration_like: &JsValue,
-    options: &JsObject,
+    options: &JsValue,
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let duration: Duration = if duration_like.is_object() {
-        to_temporal_duration(duration_like, context)?
-    } else if let Some(duration_string) = duration_like.as_string() {
-        Duration::from_str(duration_string.to_std_string_escaped().as_str())?
-    } else {
-        return Err(JsNativeError::typ()
-            .with_message("cannot handler string durations yet.")
-            .into());
-    };
-
-    let overflow =
-        get_option(options, js_string!("overflow"), context)?.unwrap_or(Overflow::Constrain);
-
     let object = this.as_object();
     let year_month = object
         .as_ref()
@@ -990,6 +994,12 @@ fn add_or_subtract_duration(
         .ok_or_else(|| {
             JsNativeError::typ().with_message("this value must be a PlainYearMonth object.")
         })?;
+
+    let duration = to_temporal_duration(duration_like, context)?;
+
+    let resolved_options = get_options_object(options)?;
+    let overflow = get_option(&resolved_options, js_string!("overflow"), context)?
+        .unwrap_or(Overflow::Constrain);
 
     let inner = &year_month.inner;
     let year_month_result = if is_addition {
