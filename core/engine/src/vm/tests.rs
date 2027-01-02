@@ -2500,3 +2500,222 @@ fn oo_ir_runtime_limits_and_interrupt_hook() {
         assert_eq!(after.as_i32(), Some(0));
     }
 }
+
+#[test]
+fn prop_float_ir_semantics_and_deopts() {
+    run_test_actions([
+        TestAction::run(indoc! {r#"
+            function Body(x, y, z, vx, vy, vz, mass) {
+                this.x = x; this.y = y; this.z = z;
+                this.vx = vx; this.vy = vy; this.vz = vz;
+                this.mass = mass;
+            }
+            function Sys(bodies) { this.bodies = bodies; }
+            Sys.prototype.advance = function (dt) {
+                var dx, dy, dz, distance, mag;
+                var size = this.bodies.length;
+                for (var i = 0; i < size; i++) {
+                    var bodyi = this.bodies[i];
+                    for (var j = i + 1; j < size; j++) {
+                        var bodyj = this.bodies[j];
+                        dx = bodyi.x - bodyj.x;
+                        dy = bodyi.y - bodyj.y;
+                        dz = bodyi.z - bodyj.z;
+                        distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                        mag = dt / (distance * distance * distance);
+                        bodyi.vx -= dx * bodyj.mass * mag;
+                        bodyi.vy -= dy * bodyj.mass * mag;
+                        bodyi.vz -= dz * bodyj.mass * mag;
+                        bodyj.vx += dx * bodyi.mass * mag;
+                        bodyj.vy += dy * bodyi.mass * mag;
+                        bodyj.vz += dz * bodyi.mass * mag;
+                    }
+                }
+                for (var i = 0; i < size; i++) {
+                    var body = this.bodies[i];
+                    body.x += dt * body.vx;
+                    body.y += dt * body.vy;
+                    body.z += dt * body.vz;
+                }
+            };
+            Sys.prototype.energy = function () {
+                var dx, dy, dz, distance;
+                var e = 0.0;
+                var size = this.bodies.length;
+                for (var i = 0; i < size; i++) {
+                    var bodyi = this.bodies[i];
+                    e += 0.5 * bodyi.mass * (bodyi.vx * bodyi.vx + bodyi.vy * bodyi.vy + bodyi.vz * bodyi.vz);
+                    for (var j = i + 1; j < size; j++) {
+                        var bodyj = this.bodies[j];
+                        dx = bodyi.x - bodyj.x;
+                        dy = bodyi.y - bodyj.y;
+                        dz = bodyi.z - bodyj.z;
+                        distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                        e -= (bodyi.mass * bodyj.mass) / distance;
+                    }
+                }
+                return e;
+            };
+
+            // 1. Warm float path + energy conservation sanity
+            var s = new Sys([
+                new Body(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0),
+                new Body(3.0, 4.0, 0.0, 0.0, 1.0, 0.0, 2.0),
+            ]);
+            var e0 = s.energy();
+            for (var k = 0; k < 5; k++) s.advance(0.01);
+            var e1 = s.energy();
+            var warmOk = Number.isFinite(e0) && Number.isFinite(e1) && Math.abs(e1 - e0) < 0.01;
+
+            // 2. Aliasing: duplicate object reference in array `[b, b]`
+            var dup = new Body(1.0, 2.0, 3.0, 0.5, -0.5, 1.0, 4.0);
+            var dupSys = new Sys([dup, dup]);
+            // Note: pair (0,1) has dx=dy=dz=0 -> distance=0 -> mag=Infinity -> 0*Infinity=NaN
+            // Use a clean Euler-only system for exact aliasing verification:
+            function EulerSys(items) { this.items = items; }
+            EulerSys.prototype.step = function (dt) {
+                var n = this.items.length;
+                for (var i = 0; i < n; i++) {
+                    var b = this.items[i];
+                    b.x += dt * b.vx;
+                    b.y += dt * b.vy;
+                    b.z += dt * b.vz;
+                }
+            };
+            var eb = new Body(1.0, 2.0, 3.0, 0.5, -0.5, 2.0, 1.0);
+            var es = new EulerSys([eb, eb]);
+            es.step(2.0);
+            var aliasOk = eb.x === 3.0 && eb.y === 0.0 && eb.z === 11.0;
+
+            // 3. Special IEEE-754 values: -0.0, NaN, Infinity, integer-valued doubles
+            var sb = new Body(-0.0, 5, 1.5, 0.0, 0.0, 0.0, 1.0);
+            var sSys = new EulerSys([sb]);
+            sSys.step(-0.0);
+            var negZeroOk = Object.is(sb.x, -0.0) && sb.y === 5;
+            sb.vx = NaN;
+            sSys.step(1.0);
+            var nanOk = Number.isNaN(sb.x);
+
+            // 4. Non-number slot values (string, object with valueOf, undefined) deopt cleanly
+            var strBody = new Body("10", 0.0, 0.0, 2.0, 0.0, 0.0, 1.0);
+            new EulerSys([strBody]).step(3.0);
+            var strOk = strBody.x === "106";
+
+            var valCalls = 0;
+            var objBody = new Body(1.0, 0.0, 0.0, { valueOf() { valCalls++; return 4.0; } }, 0.0, 0.0, 1.0);
+            new EulerSys([objBody]).step(2.0);
+            var objValOk = objBody.x === 9.0 && valCalls === 1;
+
+            var undefBody = new Body(undefined, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0);
+            new EulerSys([undefBody]).step(1.0);
+            var undefOk = Number.isNaN(undefBody.x);
+
+            // 5. Non-writable property: strict throws TypeError, sloppy leaves value intact
+            function StrictSys(items) { this.items = items; }
+            StrictSys.prototype.step = function (dt) {
+                "use strict";
+                var n = this.items.length;
+                for (var i = 0; i < n; i++) {
+                    var b = this.items[i];
+                    b.x += dt * b.vx;
+                    b.y += dt * b.vy;
+                    b.z += dt * b.vz;
+                }
+            };
+            var roBody = new Body(5.0, 1.0, 2.0, 3.0, 0.0, 0.0, 1.0);
+            Object.defineProperty(roBody, "x", { value: 5.0, writable: false });
+            var strictThrew = false;
+            try { new StrictSys([roBody]).step(2.0); } catch (e) { strictThrew = e instanceof TypeError; }
+            new EulerSys([roBody]).step(2.0);
+            var nonWritableOk = strictThrew && roBody.x === 5.0;
+
+            // 6. Accessor getter/setter on element and on prototype deopt cleanly
+            var getLog = [];
+            var accBody = {
+                _x: 10.0, y: 0.0, z: 0.0, vx: 2.0, vy: 0.0, vz: 0.0, mass: 1.0,
+                get x() { getLog.push("g"); return this._x; },
+                set x(v) { getLog.push("s:" + v); this._x = v; }
+            };
+            new EulerSys([accBody]).step(3.0);
+            var accOk = accBody._x === 16.0 && getLog.join(",") === "g,s:16";
+
+            // 7. Prototype object mutation invalidates child ICs
+            var protoBody = new Body(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 1.0);
+            var childBody = Object.create(protoBody);
+            function readX(o) { return o.x; }
+            var c0 = readX(childBody) + readX(childBody);
+            new EulerSys([protoBody]).step(2.0);
+            var c1 = readX(childBody);
+            var protoMutOk = c0 === 2.0 && c1 === 9.0;
+
+            // 8. Reassigning Math.sqrt invalidates live Math cache immediately
+            var origSqrt = Math.sqrt;
+            var sqrtCalls = 0;
+            Math.sqrt = function (v) { sqrtCalls++; return origSqrt(v); };
+            var eCustom = s.energy();
+            Math.sqrt = origSqrt;
+            var mathReassignOk = Number.isFinite(eCustom) && sqrtCalls > 0;
+        "#}),
+        TestAction::assert_eq("warmOk", true),
+        TestAction::assert_eq("aliasOk", true),
+        TestAction::assert_eq("negZeroOk", true),
+        TestAction::assert_eq("nanOk", true),
+        TestAction::assert_eq("strOk", true),
+        TestAction::assert_eq("objValOk", true),
+        TestAction::assert_eq("undefOk", true),
+        TestAction::assert_eq("nonWritableOk", true),
+        TestAction::assert_eq("accOk", true),
+        TestAction::assert_eq("protoMutOk", true),
+        TestAction::assert_eq("mathReassignOk", true),
+    ]);
+
+    // 9. Global lexical `let Math = ...` in a later script invalidates Math cache.
+    {
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes(indoc! {r#"
+            function B(x, y, z) { this.x = x; this.y = y; this.z = z; }
+            function S(a) { this.a = a; }
+            S.prototype.normSum = function () {
+                var sum = 0.0;
+                var n = this.a.length;
+                for (var i = 0; i < n; i++) {
+                    var b = this.a[i];
+                    var dx = b.x - 0.0;
+                    var dy = b.y - 0.0;
+                    var dz = b.z - 0.0;
+                    sum += Math.sqrt(dx * dx + dy * dy + dz * dz);
+                }
+                return sum;
+            };
+            var s = new S([new B(3.0, 4.0, 0.0)]);
+        "#}))
+            .unwrap();
+        let v1 = ctx.eval(Source::from_bytes("s.normSum()")).unwrap();
+        assert_eq!(v1.as_number(), Some(5.0));
+        ctx.eval(Source::from_bytes(
+            "let Math = { sqrt(x) { return x + 100; } };",
+        ))
+        .unwrap();
+        let v2 = ctx.eval(Source::from_bytes("s.normSum()")).unwrap();
+        assert_eq!(v2.as_number(), Some(125.0));
+    }
+
+    // 10. loop_iteration_limit and interrupt_hook bail out without mutating heap objects.
+    {
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut().set_loop_iteration_limit(2);
+        let res = ctx.eval(Source::from_bytes(indoc! {r#"
+            function B(x, vx) { this.x = x; this.vx = vx; }
+            function S(a) { this.a = a; }
+            S.prototype.step = function (dt) {
+                var n = this.a.length;
+                for (var i = 0; i < n; i++) {
+                    var b = this.a[i];
+                    b.x += dt * b.vx;
+                }
+            };
+            new S([new B(1, 1), new B(2, 1), new B(3, 1), new B(4, 1)]).step(1);
+        "#}));
+        assert!(res.is_err(), "expected loop_iteration_limit error");
+    }
+}

@@ -333,6 +333,8 @@ pub(crate) enum LeafFastPath {
     /// Body is `var excl = arg0.<p1>; var cc = arg0.<p2>; for (var i = 0; i < cc.<size>(); i++) { var c = cc.<at>(i); if (c != excl && c.<pred>()) arg1.<add>(c); }`
     /// with IC metadata stored out-of-line in [`CodeBlock::filter_push`].
     FilterObjCollectionPush,
+    /// Precompiled unboxed float + object-array method stored out-of-line in [`CodeBlock::prop_float`].
+    PropFloatProgram,
 }
 
 /// Out-of-line metadata for [`LeafFastPath::GuardPairHeadEq`] when its non-instance
@@ -536,6 +538,10 @@ pub struct CodeBlock {
     #[unsafe_ignore_trace]
     pub(crate) oo_ir: RefCell<Option<Option<std::rc::Rc<super::oo_ir::OoProgram>>>>,
 
+    /// Optional precompiled unboxed float + object-array method program.
+    #[unsafe_ignore_trace]
+    pub(crate) prop_float: Option<Box<super::prop_float_ir::PropFloatProgram>>,
+
     /// Optional precompiled generic recursive `for..in` graph walker or ID-minter plan.
     #[unsafe_ignore_trace]
     pub(crate) graph_walk: Option<Box<super::graph_walk::GraphWalkMeta>>,
@@ -636,6 +642,7 @@ impl CodeBlock {
             numeric_loops: None,
             int_loops: None,
             oo_ir: RefCell::new(None),
+            prop_float: None,
             graph_walk: None,
             leaf_ctor: LeafCtorFastPath::default(),
             this_mode: ThisMode::Global,

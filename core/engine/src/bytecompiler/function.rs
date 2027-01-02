@@ -256,6 +256,7 @@ impl FunctionCompiler {
             numeric_loops: None,
             int_loops: None,
             oo_ir: RefCell::new(None),
+            prop_float: None,
             graph_walk: None,
             leaf_ctor: crate::vm::LeafCtorFastPath::default(),
             this_mode,

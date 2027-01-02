@@ -3812,7 +3812,7 @@ impl<'ctx> ByteCompiler<'ctx> {
         let (
             simple_param_count,
             simple_param_regs,
-            leaf_fast_path,
+            mut leaf_fast_path,
             branch_affine,
             filter_push,
             guard_pair_bind,
@@ -6041,6 +6041,27 @@ impl<'ctx> ByteCompiler<'ctx> {
             None
         };
 
+        let prop_float = if self.has_loop && leaf_fast_path == crate::vm::LeafFastPath::None {
+            let compiled = crate::vm::prop_float_ir::try_compile_prop_float_program(
+                &bytecode,
+                register_count,
+                simple_param_count,
+                simple_param_regs,
+                &bindings,
+                &ic,
+                &self.handlers,
+                self.code_block_flags,
+                &self.this_mode,
+            )
+            .map(Box::new);
+            if compiled.is_some() {
+                leaf_fast_path = crate::vm::LeafFastPath::PropFloatProgram;
+            }
+            compiled
+        } else {
+            None
+        };
+
         CodeBlock {
             length: self.length,
             register_count,
@@ -6055,6 +6076,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             numeric_loops,
             int_loops,
             oo_ir: std::cell::RefCell::new(None),
+            prop_float,
             graph_walk: self.graph_walk,
             leaf_ctor,
             this_mode: self.this_mode,

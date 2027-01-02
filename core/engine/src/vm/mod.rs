@@ -55,6 +55,7 @@ pub(crate) mod int_expr;
 pub(crate) mod int_loop;
 pub(crate) mod numeric_loop;
 pub(crate) mod oo_ir;
+pub(crate) mod prop_float_ir;
 mod runtime_limits;
 
 pub(crate) mod opcode;
@@ -4943,6 +4944,15 @@ impl Context {
                         )
                         .map(|()| JsValue::undefined())
                     }
+                    LeafFastPath::PropFloatProgram => prop_float_ir::exec_prop_float_program(
+                        cb_ptr,
+                        obj_ref,
+                        arg0_idx,
+                        arg1_idx,
+                        caller_realm_addr,
+                        *ic_epoch,
+                        ctx,
+                    ),
                     _ => None,
                 }
             }
