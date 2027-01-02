@@ -28,7 +28,7 @@ use crate::{
     Context, JsArgs, JsError, JsExpect, JsNativeError, JsObject, JsResult, JsString, JsValue,
     NativeFunction, SpannedSourceText,
     builtins::{Promise, promise::PromiseCapability},
-    bytecompiler::{BindingAccessOpcode, ByteCompiler, FunctionSpec, ToJsString},
+    bytecompiler::{BindingAccessOpcode, ByteCompiler, FunctionSpec, LazyInterner, ToJsString},
     environments::{DeclarativeEnvironment, EnvironmentStack},
     job::NativeAsyncJob,
     js_string,
@@ -270,7 +270,7 @@ impl std::fmt::Debug for SourceTextModule {
 }
 
 #[derive(Debug)]
-struct ModuleCode {
+pub(super) struct ModuleCode {
     has_tla: bool,
     requested_modules: IndexSet<super::ModuleRequest, BuildHasherDefault<FxHasher>>,
     path: Option<PathBuf>,
@@ -283,6 +283,162 @@ struct ModuleCode {
     local_export_index: Option<FxHashMap<JsString, JsString>>,
     /// Pre-indexed `export_name -> index in indirect_export_entries` for O(1) `resolve_export`.
     indirect_export_index: Option<FxHashMap<JsString, usize>>,
+    /// Dedicated interner for off-main-thread pre-parsed modules, shared with
+    /// lazy inner function compilation via `ByteCompiler::lazy_interner`.
+    pub(super) lazy_interner: Option<LazyInterner>,
+}
+
+impl ModuleCode {
+    /// Extracts static module metadata and O(1) export indices from a parsed
+    /// AST without touching a `Context` or the garbage collector.
+    pub(super) fn new(
+        source: &boa_ast::Module,
+        interner: &Interner,
+        path: Option<PathBuf>,
+        lazy_interner: Option<LazyInterner>,
+    ) -> Self {
+        // 3. Let requestedModules be the ModuleRequests of body.
+        let requested_modules = {
+            use boa_ast::visitor::Visitor;
+
+            let mut visitor = ModuleRequestsVisitor {
+                interner,
+                requests: IndexSet::default(),
+            };
+            let _ = visitor.visit_module(source);
+            visitor.requests
+        };
+        // 4. Let importEntries be ImportEntries of body.
+        let import_entries = source.items().import_entries();
+
+        // 5. Let importedBoundNames be ImportedLocalNames(importEntries).
+        // Can be ignored because this is just a simple `Iter::map`
+
+        // 6. Let indirectExportEntries be a new empty List.
+        let mut indirect_export_entries = Vec::new();
+        // 7. Let localExportEntries be a new empty List.
+        let mut local_export_entries = Vec::new();
+        // 8. Let starExportEntries be a new empty List.
+        let mut star_export_entries = Vec::new();
+
+        // 10. For each ExportEntry Record ee of exportEntries, do
+        let import_by_local: Option<FxHashMap<_, usize>> = if import_entries.len() >= 16 {
+            let mut map =
+                FxHashMap::with_capacity_and_hasher(import_entries.len() * 2, Default::default());
+            for (i, ie) in import_entries.iter().enumerate() {
+                map.entry(ie.local_name().sym()).or_insert(i);
+            }
+            Some(map)
+        } else {
+            None
+        };
+        for ee in source.items().export_entries() {
+            // a. If ee.[[ModuleRequest]] is null, then
+            match ee {
+                // ii. Else,
+                ExportEntry::Ordinary(entry) => {
+                    let imported = if let Some(map) = &import_by_local {
+                        map.get(&entry.local_name()).map(|&i| &import_entries[i])
+                    } else {
+                        import_entries
+                            .iter()
+                            .find(|ie| ie.local_name() == entry.local_name())
+                    };
+                    if let Some(ie) = imported {
+                        match ie.import_name() {
+                            ImportName::Namespace => {
+                                indirect_export_entries.push(IndirectExportEntry::new(
+                                    ie.module_request(),
+                                    ReExportImportName::Star,
+                                    entry.export_name(),
+                                    ie.attributes().to_vec().into_boxed_slice(),
+                                ));
+                            }
+                            ImportName::Name(import) => {
+                                indirect_export_entries.push(IndirectExportEntry::new(
+                                    ie.module_request(),
+                                    ReExportImportName::Name(import),
+                                    entry.export_name(),
+                                    ie.attributes().to_vec().into_boxed_slice(),
+                                ));
+                            }
+                        }
+                    } else {
+                        local_export_entries.push(entry);
+                    }
+                }
+                // b. Else if ee.[[ImportName]] is all-but-default, then
+                ExportEntry::StarReExport {
+                    module_request,
+                    attributes,
+                } => {
+                    let spec = module_request.to_js_string(interner);
+                    star_export_entries.push(super::ModuleRequest::from_ast(
+                        spec,
+                        &attributes,
+                        interner,
+                    ));
+                }
+                // c. Else,
+                ExportEntry::ReExport(entry) => indirect_export_entries.push(entry),
+            }
+        }
+
+        // 11. Let async be body Contains await.
+        let has_tla = contains(source, ContainsSymbol::AwaitExpression);
+
+        let local_export_index = if local_export_entries.len() >= 8 {
+            let mut map = FxHashMap::with_capacity_and_hasher(
+                local_export_entries.len() * 2,
+                Default::default(),
+            );
+            for e in &local_export_entries {
+                map.entry(e.export_name().to_js_string(interner))
+                    .or_insert_with(|| e.local_name().to_js_string(interner));
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let indirect_export_index = if indirect_export_entries.len() >= 8 {
+            let mut map = FxHashMap::with_capacity_and_hasher(
+                indirect_export_entries.len() * 2,
+                Default::default(),
+            );
+            for (i, e) in indirect_export_entries.iter().enumerate() {
+                map.entry(e.export_name().to_js_string(interner))
+                    .or_insert(i);
+            }
+            Some(map)
+        } else {
+            None
+        };
+
+        Self {
+            has_tla,
+            requested_modules,
+            path,
+            import_entries,
+            local_export_entries,
+            indirect_export_entries,
+            star_export_entries,
+            local_export_index,
+            indirect_export_index,
+            lazy_interner,
+        }
+    }
+
+    /// Runs `f` with this module's dedicated interner (if preparsed) or
+    /// `fallback` (the realm context's interner).
+    fn with_interner<R>(&self, fallback: &Interner, f: impl FnOnce(&Interner) -> R) -> R {
+        if let Some(lazy) = &self.lazy_interner {
+            let guard = lazy.borrow();
+            if let Some(own) = guard.as_ref() {
+                return f(own);
+            }
+        }
+        f(fallback)
+    }
 }
 
 struct ModuleRequestsVisitor<'a> {
@@ -346,172 +502,17 @@ impl SourceTextModule {
         source_text: SourceText,
         path: Option<PathBuf>,
     ) -> Self {
-        // 3. Let requestedModules be the ModuleRequests of body.
-        let requested_modules = {
-            use boa_ast::visitor::Visitor;
+        let code = ModuleCode::new(&source, interner, path, None);
+        Self::from_parts(source, source_text, code)
+    }
 
-            let mut visitor = ModuleRequestsVisitor {
-                interner,
-                requests: IndexSet::default(),
-            };
-            let _ = visitor.visit_module(&source);
-            visitor.requests
-        };
-        // 4. Let importEntries be ImportEntries of body.
-        let import_entries = source.items().import_entries();
-
-        // 5. Let importedBoundNames be ImportedLocalNames(importEntries).
-        // Can be ignored because this is just a simple `Iter::map`
-
-        // 6. Let indirectExportEntries be a new empty List.
-        let mut indirect_export_entries = Vec::new();
-        // 7. Let localExportEntries be a new empty List.
-        let mut local_export_entries = Vec::new();
-        // 8. Let starExportEntries be a new empty List.
-        let mut star_export_entries = Vec::new();
-
-        // 10. For each ExportEntry Record ee of exportEntries, do
-        let import_by_local: Option<FxHashMap<_, usize>> = if import_entries.len() >= 16 {
-            let mut map =
-                FxHashMap::with_capacity_and_hasher(import_entries.len() * 2, Default::default());
-            for (i, ie) in import_entries.iter().enumerate() {
-                map.entry(ie.local_name().sym()).or_insert(i);
-            }
-            Some(map)
-        } else {
-            None
-        };
-        for ee in source.items().export_entries() {
-            // a. If ee.[[ModuleRequest]] is null, then
-            match ee {
-                // ii. Else,
-                ExportEntry::Ordinary(entry) => {
-                    let imported = if let Some(map) = &import_by_local {
-                        map.get(&entry.local_name()).map(|&i| &import_entries[i])
-                    } else {
-                        import_entries
-                            .iter()
-                            .find(|ie| ie.local_name() == entry.local_name())
-                    };
-                    if let Some(ie) = imported {
-                        // 1. NOTE: When exporting a binding or namespace object
-                        //    which was originally imported from another module,
-                        //    the ExportEntry Record is rewritten to match the form
-                        //    it would have if the binding or namespace object had
-                        //    been re-exported directly from the original module
-                        //    rather than imported then exported. This allows
-                        //    conflicts which arise from exporting the same binding
-                        //    or namespace twice under the same name through export
-                        //    * from to be ignored rather than being treated as
-                        //    ambiguous in step 9.e.iii of the ResolveExport
-                        //    concrete method of Source Text Module Records.
-                        //
-                        // 2. Let ie be the element of importEntries whose
-                        //    [[LocalName]] is ee.[[LocalName]].
-                        //
-                        match ie.import_name() {
-                            // 3. If ie.[[ImportName]] is namespace-object, then
-                            ImportName::Namespace => {
-                                // a. NOTE: This is a re-export of an imported module namespace object.
-                                // b. Append the ExportEntry Record {
-                                //        [[ModuleRequest]]: ie.[[ModuleRequest]],
-                                //        [[ImportName]]: all,
-                                //        [[LocalName]]: null,
-                                //        [[ExportName]]: ee.[[ExportName]]
-                                //    } to indirectExportEntries.
-                                indirect_export_entries.push(IndirectExportEntry::new(
-                                    ie.module_request(),
-                                    ReExportImportName::Star,
-                                    entry.export_name(),
-                                    ie.attributes().to_vec().into_boxed_slice(),
-                                ));
-                            }
-                            // 4. Else,
-                            ImportName::Name(import) => {
-                                // a. NOTE: This is a re-export of a single name.
-                                // b. Append the ExportEntry Record {
-                                //        [[ModuleRequest]]: ie.[[ModuleRequest]],
-                                //        [[ImportName]]: ie.[[ImportName]],
-                                //        [[LocalName]]: null,
-                                //        [[ExportName]]: ee.[[ExportName]]
-                                //    } to indirectExportEntries.
-                                indirect_export_entries.push(IndirectExportEntry::new(
-                                    ie.module_request(),
-                                    ReExportImportName::Name(import),
-                                    entry.export_name(),
-                                    ie.attributes().to_vec().into_boxed_slice(),
-                                ));
-                            }
-                        }
-                    } else {
-                        // i. If importedBoundNames does not contain ee.[[LocalName]], then
-                        //    1. Append ee to localExportEntries.
-                        local_export_entries.push(entry);
-                    }
-                }
-                // b. Else if ee.[[ImportName]] is all-but-default, then
-                ExportEntry::StarReExport {
-                    module_request,
-                    attributes,
-                } => {
-                    // i. Assert: ee.[[ExportName]] is null.
-                    // ii. Append ee to starExportEntries.
-                    let spec = module_request.to_js_string(interner);
-                    star_export_entries.push(super::ModuleRequest::from_ast(
-                        spec,
-                        &attributes,
-                        interner,
-                    ));
-                }
-                // c. Else,
-                //    i. Append ee to indirectExportEntries.
-                ExportEntry::ReExport(entry) => indirect_export_entries.push(entry),
-            }
-        }
-
-        // 11. Let async be body Contains await.
-        let has_tla = contains(&source, ContainsSymbol::AwaitExpression);
-
-        // 12. Return Source Text Module Record {
-        //     [[Realm]]: realm, [[Environment]]: empty, [[Namespace]]: empty, [[CycleRoot]]: empty,
-        //     [[HasTLA]]: async, [[AsyncEvaluation]]: false, [[TopLevelCapability]]: empty,
-        //     [[AsyncParentModules]]: « », [[PendingAsyncDependencies]]: empty,
-        //     [[Status]]: new, [[EvaluationError]]: empty, [[HostDefined]]: hostDefined,
-        //     [[ECMAScriptCode]]: body, [[Context]]: empty, [[ImportMeta]]: empty,
-        //     [[RequestedModules]]: requestedModules, [[LoadedModules]]: « »,
-        //     [[ImportEntries]]: importEntries, [[LocalExportEntries]]: localExportEntries,
-        //     [[IndirectExportEntries]]: indirectExportEntries,
-        //     [[StarExportEntries]]: starExportEntries,
-        //     [[DFSIndex]]: empty, [[DFSAncestorIndex]]: empty
-        // }.
-        // Most of this can be ignored, since `Status` takes care of the remaining state.
-        let local_export_index = if local_export_entries.len() >= 8 {
-            let mut map = FxHashMap::with_capacity_and_hasher(
-                local_export_entries.len() * 2,
-                Default::default(),
-            );
-            for e in &local_export_entries {
-                map.entry(e.export_name().to_js_string(interner))
-                    .or_insert_with(|| e.local_name().to_js_string(interner));
-            }
-            Some(map)
-        } else {
-            None
-        };
-        let indirect_export_index = if indirect_export_entries.len() >= 8 {
-            let mut map = FxHashMap::with_capacity_and_hasher(
-                indirect_export_entries.len() * 2,
-                Default::default(),
-            );
-            for (i, e) in indirect_export_entries.iter().enumerate() {
-                map.entry(e.export_name().to_js_string(interner))
-                    .or_insert(i);
-            }
-            Some(map)
-        } else {
-            None
-        };
-
+    /// Creates a `SourceTextModule` from pre-built [`ModuleCode`] (used by
+    /// [`Module::from_preparsed`]).
+    pub(super) fn from_parts(
+        source: boa_ast::Module,
+        source_text: SourceText,
+        code: ModuleCode,
+    ) -> Self {
         Self {
             status: GcRefCell::new(ModuleStatus::Unlinked {
                 source,
@@ -520,17 +521,7 @@ impl SourceTextModule {
             loaded_modules: GcRefCell::default(),
             async_parent_modules: GcRefCell::default(),
             import_meta: GcRefCell::default(),
-            code: ModuleCode {
-                has_tla,
-                requested_modules,
-                path,
-                import_entries,
-                local_export_entries,
-                indirect_export_entries,
-                star_export_entries,
-                local_export_index,
-                indirect_export_index,
-            },
+            code,
         }
     }
 
@@ -698,20 +689,21 @@ impl SourceTextModule {
         let mut exported_names = FxHashSet::default();
 
         // 6. For each ExportEntry Record e of module.[[LocalExportEntries]], do
-        for e in &self.code.local_export_entries {
-            // a. Assert: module provides the direct binding for this export.
-            // b. Append e.[[ExportName]] to exportedNames.
-            let name = e.export_name().to_js_string(interner);
-            exported_names.insert(name);
-        }
-
         // 7. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-        for e in &self.code.indirect_export_entries {
-            // a. Assert: module imports a specific binding for this export.
-            // b. Append e.[[ExportName]] to exportedNames.
-            let name = e.export_name().to_js_string(interner);
-            exported_names.insert(name);
-        }
+        self.code.with_interner(interner, |own| {
+            for e in &self.code.local_export_entries {
+                // a. Assert: module provides the direct binding for this export.
+                // b. Append e.[[ExportName]] to exportedNames.
+                let name = e.export_name().to_js_string(own);
+                exported_names.insert(name);
+            }
+            for e in &self.code.indirect_export_entries {
+                // a. Assert: module imports a specific binding for this export.
+                // b. Append e.[[ExportName]] to exportedNames.
+                let name = e.export_name().to_js_string(own);
+                exported_names.insert(name);
+            }
+        });
 
         // 8. For each ExportEntry Record e of module.[[StarExportEntries]], do
         for e in &self.code.star_export_entries {
@@ -768,53 +760,55 @@ impl SourceTextModule {
                 });
             }
         } else {
-            for e in &self.code.local_export_entries {
-                // a. If SameValue(exportName, e.[[ExportName]]) is true, then
-                if export_name == &e.export_name().to_js_string(interner) {
-                    // i. Assert: module provides the direct binding for this export.
-                    // ii. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: e.[[LocalName]] }.
-                    return Ok(ResolvedBinding {
-                        module: module_self.clone(),
-                        binding_name: BindingName::Name(e.local_name().to_js_string(interner)),
-                    });
-                }
+            let local_hit = self.code.with_interner(interner, |own| {
+                self.code
+                    .local_export_entries
+                    .iter()
+                    .find(|e| export_name == &e.export_name().to_js_string(own))
+                    .map(|e| e.local_name().to_js_string(own))
+            });
+            if let Some(local_name) = local_hit {
+                return Ok(ResolvedBinding {
+                    module: module_self.clone(),
+                    binding_name: BindingName::Name(local_name),
+                });
             }
         }
 
         // 6. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-        let indirect_match = if let Some(indirect_map) = &self.code.indirect_export_index {
-            indirect_map
-                .get(export_name)
-                .map(|&i| &self.code.indirect_export_entries[i])
-        } else {
-            self.code
-                .indirect_export_entries
-                .iter()
-                .find(|e| export_name == &e.export_name().to_js_string(interner))
-        };
-        if let Some(e) = indirect_match {
-            // i. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
+        let indirect_hit = self.code.with_interner(interner, |own| {
+            let entry = if let Some(indirect_map) = &self.code.indirect_export_index {
+                indirect_map
+                    .get(export_name)
+                    .map(|&i| &self.code.indirect_export_entries[i])
+            } else {
+                self.code
+                    .indirect_export_entries
+                    .iter()
+                    .find(|e| export_name == &e.export_name().to_js_string(own))
+            }?;
             let module_request = super::ModuleRequest::from_ast(
-                e.module_request().to_js_string(interner),
-                e.attributes(),
-                interner,
+                entry.module_request().to_js_string(own),
+                entry.attributes(),
+                own,
             );
+            let target = match entry.import_name() {
+                ReExportImportName::Star => None,
+                ReExportImportName::Name(name) => Some(name.to_js_string(own)),
+            };
+            Some((module_request, target))
+        });
+        if let Some((module_request, target)) = indirect_hit {
+            // i. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
             let imported_module = self.loaded_modules.borrow()[&module_request].clone();
-            return match e.import_name() {
+            return match target {
                 // ii. If e.[[ImportName]] is all, then
-                //    1. Assert: module does not provide the direct binding for this export.
-                //    2. Return ResolvedBinding Record { [[Module]]: importedModule, [[BindingName]]: namespace }.
-                ReExportImportName::Star => Ok(ResolvedBinding {
+                None => Ok(ResolvedBinding {
                     module: imported_module,
                     binding_name: BindingName::Namespace,
                 }),
                 // iii. Else,
-                //    1. Assert: module imports a specific binding for this export.
-                //    2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
-                ReExportImportName::Name(name) => {
-                    let name = name.to_js_string(interner);
-                    imported_module.resolve_export(&name, resolve_set, interner)
-                }
+                Some(name) => imported_module.resolve_export(&name, resolve_set, interner),
             };
         }
 
@@ -1669,26 +1663,23 @@ impl SourceTextModule {
             // 1. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
             for e in &self.code.indirect_export_entries {
                 resolve_set.clear();
+                let export_name = self
+                    .code
+                    .with_interner(context.interner(), |own| e.export_name().to_js_string(own));
                 // a. Let resolution be module.ResolveExport(e.[[ExportName]]).
                 module_self
-                    .resolve_export(
-                        &e.export_name().to_js_string(context.interner()),
-                        &mut resolve_set,
-                        context.interner(),
-                    )
+                    .resolve_export(&export_name, &mut resolve_set, context.interner())
                     // b. If resolution is either null or ambiguous, throw a SyntaxError exception.
-                    .map_err(|err| match err {
-                        ResolveExportError::NotFound => {
-                            JsNativeError::syntax().with_message(format!(
-                                "could not find export `{}`",
-                                context.interner().resolve_expect(e.export_name())
-                            ))
-                        }
-                        ResolveExportError::Ambiguous => {
-                            JsNativeError::syntax().with_message(format!(
-                                "could not resolve ambiguous export `{}`",
-                                context.interner().resolve_expect(e.export_name())
-                            ))
+                    .map_err(|err| {
+                        let name_str = self.code.with_interner(context.interner(), |own| {
+                            own.resolve_expect(e.export_name()).to_string()
+                        });
+                        match err {
+                            ResolveExportError::NotFound => JsNativeError::syntax()
+                                .with_message(format!("could not find export `{name_str}`")),
+                            ResolveExportError::Ambiguous => JsNativeError::syntax().with_message(
+                                format!("could not resolve ambiguous export `{name_str}`"),
+                            ),
                         }
                     })?;
                 // c. Assert: resolution is a ResolvedBinding Record.
@@ -1709,102 +1700,94 @@ impl SourceTextModule {
         // 6. Set module.[[Environment]] to env.
         let env = source.scope().clone();
 
-        let spanned_source_text = SpannedSourceText::new_source_only(source_text.clone());
-        let mut compiler = ByteCompiler::new(
-            js_string!("<main>"),
-            true,
-            false,
-            source.scope().clone(),
-            source.scope().clone(),
-            self.code.has_tla,
-            false,
-            context.interner_mut(),
-            false,
-            spanned_source_text,
-            self.code.path.clone().into(),
-        );
-
-        compiler.async_handler = self.code.has_tla.then(|| compiler.push_handler());
-
         let mut imports = Vec::new();
+        // 7. For each ImportEntry Record in of module.[[ImportEntries]], do
+        for entry in &self.code.import_entries {
+            let (module_request, import_name, local_name) =
+                self.code.with_interner(context.interner(), |own| {
+                    let req = super::ModuleRequest::from_ast(
+                        entry.module_request().to_js_string(own),
+                        entry.attributes(),
+                        own,
+                    );
+                    let import_name = match entry.import_name() {
+                        ImportName::Name(name) => Some(name.to_js_string(own)),
+                        ImportName::Namespace => None,
+                    };
+                    let local_name = entry.local_name().to_js_string(own);
+                    (req, import_name, local_name)
+                });
+            // a. Let importedModule be GetImportedModule(module, in.[[ModuleRequest]]).
+            let imported_module = self.loaded_modules.borrow()[&module_request].clone();
+            let locator = env
+                .get_binding(&local_name)
+                .js_expect("binding must exist")?;
 
-        let (codeblock, functions) = {
-            // 7. For each ImportEntry Record in of module.[[ImportEntries]], do
-            for entry in &self.code.import_entries {
-                // a. Let importedModule be GetImportedModule(module, in.[[ModuleRequest]]).
-                let module_request = super::ModuleRequest::from_ast(
-                    entry.module_request().to_js_string(compiler.interner()),
-                    entry.attributes(),
-                    compiler.interner(),
-                );
-                let imported_module = self.loaded_modules.borrow()[&module_request].clone();
+            if let Some(name) = import_name {
+                resolve_set.clear();
+                // c. Else,
+                //    i. Let resolution be importedModule.ResolveExport(in.[[ImportName]]).
+                let resolution = imported_module
+                    .resolve_export(&name, &mut resolve_set, context.interner())
+                    // ii. If resolution is either null or ambiguous, throw a SyntaxError exception.
+                    .map_err(|err| match err {
+                        ResolveExportError::NotFound => JsNativeError::syntax().with_message(
+                            format!("could not find export `{}`", name.to_std_string_escaped()),
+                        ),
+                        ResolveExportError::Ambiguous => {
+                            JsNativeError::syntax().with_message(format!(
+                                "could not resolve ambiguous export `{}`",
+                                name.to_std_string_escaped()
+                            ))
+                        }
+                    })?;
 
-                if let ImportName::Name(name) = entry.import_name() {
-                    let name = name.to_js_string(compiler.interner());
-                    resolve_set.clear();
-                    // c. Else,
-                    //    i. Let resolution be importedModule.ResolveExport(in.[[ImportName]]).
-                    let resolution = imported_module
-                        .resolve_export(&name, &mut resolve_set, compiler.interner())
-                        // ii. If resolution is either null or ambiguous, throw a SyntaxError exception.
-                        .map_err(|err| match err {
-                            ResolveExportError::NotFound => JsNativeError::syntax().with_message(
-                                format!("could not find export `{}`", name.to_std_string_escaped()),
-                            ),
-                            ResolveExportError::Ambiguous => {
-                                JsNativeError::syntax().with_message(format!(
-                                    "could not resolve ambiguous export `{}`",
-                                    name.to_std_string_escaped()
-                                ))
-                            }
-                        })?;
-
-                    // 2. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
-                    // 3. Perform ! env.InitializeBinding(in.[[LocalName]], namespace).
-                    let local_name = entry.local_name().to_js_string(compiler.interner());
-                    let locator = env
-                        .get_binding(&local_name)
-                        .js_expect("binding must exist")?;
-
-                    if let BindingName::Name(_) = resolution.binding_name() {
-                        // 1. Perform env.CreateImportBinding(in.[[LocalName]], resolution.[[Module]],
-                        //    resolution.[[BindingName]]).
-                        //    deferred to initialization below
-                        imports.push(ImportBinding::Single {
-                            locator,
-                            export_locator: resolution,
-                        });
-                    } else {
-                        // 1. Let namespace be GetModuleNamespace(resolution.[[Module]]).
-                        // deferred to initialization below
-                        imports.push(ImportBinding::Namespace {
-                            locator,
-                            module: resolution.into_module(),
-                        });
-                    }
+                if let BindingName::Name(_) = resolution.binding_name() {
+                    imports.push(ImportBinding::Single {
+                        locator,
+                        export_locator: resolution,
+                    });
                 } else {
-                    // b. If in.[[ImportName]] is namespace-object, then
-                    //    ii. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
-                    //    iii. Perform ! env.InitializeBinding(in.[[LocalName]], namespace).
-                    let name = entry.local_name().to_js_string(compiler.interner());
-                    let locator = env.get_binding(&name).js_expect("binding must exist")?;
-
-                    //    i. Let namespace be GetModuleNamespace(importedModule).
-                    //       deferred to initialization below
                     imports.push(ImportBinding::Namespace {
                         locator,
-                        module: imported_module.clone(),
+                        module: resolution.into_module(),
                     });
                 }
+            } else {
+                // b. If in.[[ImportName]] is namespace-object, then
+                imports.push(ImportBinding::Namespace {
+                    locator,
+                    module: imported_module,
+                });
             }
+        }
+
+        type CompiledModuleBody = (Gc<CodeBlock>, Vec<(u32, BindingLocator)>);
+        let compile_body = |interner: &mut Interner,
+                            lazy_interner: Option<LazyInterner>|
+         -> JsResult<CompiledModuleBody> {
+            let spanned_source_text = SpannedSourceText::new_source_only(source_text.clone());
+            let mut compiler = ByteCompiler::new(
+                js_string!("<main>"),
+                true,
+                false,
+                source.scope().clone(),
+                source.scope().clone(),
+                self.code.has_tla,
+                false,
+                interner,
+                false,
+                spanned_source_text,
+                self.code.path.clone().into(),
+            );
+            compiler.lazy_interner = lazy_interner;
+            compiler.async_handler = self.code.has_tla.then(|| compiler.push_handler());
 
             // 18. Let code be module.[[ECMAScriptCode]].
             // 19. Let varDeclarations be the VarScopedDeclarations of code.
             // 20-21. Create and initialize each unique var-declared binding name without cloning AST nodes.
             for sym in var_declared_names(source) {
                 let name = sym.to_js_string(compiler.interner());
-                // 1. Perform ! env.CreateMutableBinding(dn, false).
-                // 2. Perform ! env.InitializeBinding(dn, undefined).
                 let binding = env
                     .get_binding_reference(&name)
                     .js_expect("binding must exist")?;
@@ -1822,16 +1805,6 @@ impl SourceTextModule {
             let mut functions = Vec::new();
             // 24. For each element d of lexDeclarations, do
             for declaration in lex_declarations {
-                // ii. Else,
-                // a. For each element dn of the BoundNames of d, do
-                // 1. Perform ! env.CreateMutableBinding(dn, false).
-                //
-                // iii. If d is either a FunctionDeclaration, a GeneratorDeclaration, an
-                //      AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration, then
-                // 1. Let fo be InstantiateFunctionObject of d with arguments env and privateEnv.
-                // 2. Perform ! env.InitializeBinding(dn, fo).
-                //
-                // deferred to below.
                 let (spec, locator): (FunctionSpec<'_>, _) = match declaration {
                     LexicallyScopedDeclaration::FunctionDeclaration(f) => {
                         let name = bound_names(f)[0].to_js_string(compiler.interner());
@@ -1876,7 +1849,19 @@ impl SourceTextModule {
 
             compiler.compile_module_item_list(source.items());
 
-            (Gc::new(compiler.finish()), functions)
+            Ok((Gc::new(compiler.finish()), functions))
+        };
+
+        let (codeblock, functions) = if let Some(lazy) = &self.code.lazy_interner {
+            let mut own_interner = lazy
+                .borrow_mut()
+                .take()
+                .js_expect("preparsed module interner missing")?;
+            let result = compile_body(&mut own_interner, Some(lazy.clone()));
+            *lazy.borrow_mut() = Some(own_interner);
+            result?
+        } else {
+            compile_body(context.interner_mut(), None)?
         };
 
         // 8. Let moduleContext be a new ECMAScript code execution context.

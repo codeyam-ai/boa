@@ -30,17 +30,21 @@ use std::rc::Rc;
 use rustc_hash::FxHashSet;
 
 use boa_ast::declaration::ImportAttribute as AstImportAttribute;
+use boa_ast::expression::{Call, Expression};
+use boa_ast::scope::{PortableScopeLayout, Scope, ScopeLayout};
+use boa_ast::visitor::{VisitWith, Visitor};
 use boa_engine::js_string;
 use boa_engine::property::PropertyKey;
 use boa_engine::value::TryFromJs;
 use boa_gc::{Finalize, Gc, GcRefCell, Trace};
-use boa_interner::Interner;
+use boa_interner::{Interner, Sym};
 use boa_parser::source::ReadChar;
 use boa_parser::{Parser, Source};
+use std::ops::ControlFlow;
 
 pub use loader::*;
 pub use namespace::ModuleNamespace;
-use source::SourceTextModule;
+use source::{ModuleCode, SourceTextModule};
 pub use synthetic::{SyntheticModule, SyntheticModuleInitializer};
 
 use crate::bytecompiler::ToJsString;
@@ -263,6 +267,50 @@ pub(crate) enum ResolveExportError {
     Ambiguous,
 }
 
+/// An ECMAScript module that has been lexed, parsed, scope-analyzed, and
+/// indexed off the main thread (holding zero GC allocations), ready to be
+/// instantiated on the main thread via [`Module::from_preparsed`].
+#[derive(Debug)]
+pub struct PreparsedModule {
+    source: boa_ast::Module,
+    source_text: SourceText,
+    interner: Interner,
+    code: ModuleCode,
+    before: ScopeLayout,
+    path: Option<PathBuf>,
+}
+
+// SAFETY: Every `Rc<ScopeInner>`, `SourceText`, and heap `JsString` inside
+// `PreparsedModule` is freshly allocated inside `Module::preparse` on a single
+// worker thread with zero references retained outside `PreparsedModule`
+// (`code.lazy_interner` is `None` until instantiated on the main thread).
+// Because `PreparsedModule` is neither `Clone` nor `Sync`, transferring it by
+// value across a thread boundary moves the entire isolated ownership graph with
+// no concurrent access.
+#[allow(unsafe_code)]
+unsafe impl Send for PreparsedModule {}
+
+/// Returns `true` if `module` calls `eval` directly anywhere, including inside
+/// nested functions and classes.
+fn contains_direct_eval_module(module: &boa_ast::Module) -> bool {
+    struct DirectEvalFinder;
+
+    impl<'ast> Visitor<'ast> for DirectEvalFinder {
+        type BreakTy = ();
+
+        fn visit_call(&mut self, node: &'ast Call) -> ControlFlow<Self::BreakTy> {
+            if let Expression::Identifier(ident) = node.function().flatten()
+                && ident.sym() == Sym::EVAL
+            {
+                return ControlFlow::Break(());
+            }
+            node.visit_with(self)
+        }
+    }
+
+    module.visit_with(&mut DirectEvalFinder).is_break()
+}
+
 impl Module {
     /// Abstract operation [`ParseModule ( sourceText, realm, hostDefined )`][spec].
     ///
@@ -294,6 +342,79 @@ impl Module {
                 path,
             }),
         })
+    }
+
+    /// Parses, scope-analyzes, and indexes `source` as an ECMAScript module on
+    /// any thread without touching a [`Context`] or the garbage collector.
+    ///
+    /// Returns `Ok(None)` when `source` contains a direct `eval` call (which
+    /// must be analyzed against the live realm scope at execution time).
+    pub fn preparse(
+        source: &str,
+        path: Option<PathBuf>,
+        before: &PortableScopeLayout,
+    ) -> Result<Option<PreparsedModule>, String> {
+        static NEXT_PREPARSE_MODULE_ID: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0xC000_0000);
+        let before_layout = ScopeLayout::from_portable(before);
+        let scope = Scope::new_global_from_layout(&before_layout);
+        let mut interner = Interner::default();
+        let src = Source::from_utf8_slice(source.as_bytes());
+        let mut parser = Parser::new(src);
+        parser.set_identifier(
+            NEXT_PREPARSE_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let (module, source_units) = parser
+            .parse_module_with_source(&scope, &mut interner)
+            .map_err(|e| e.to_string())?;
+        if parser.direct_eval_count() > 0 && contains_direct_eval_module(&module) {
+            return Ok(None);
+        }
+        let source_text = SourceText::new(source_units);
+        let code = ModuleCode::new(&module, &interner, path.clone(), None);
+        Ok(Some(PreparsedModule {
+            source: module,
+            source_text,
+            interner,
+            code,
+            before: before_layout,
+            path,
+        }))
+    }
+
+    /// Instantiates a [`PreparsedModule`] into a runnable [`Module`] for
+    /// `realm` (or the current realm) without re-parsing its source text.
+    ///
+    /// Returns `Ok(None)` if the realm's global lexical scope diverged since
+    /// pre-parsing (in which case the caller falls back to [`Module::parse`]).
+    pub fn from_preparsed(
+        preparsed: PreparsedModule,
+        realm: Option<Realm>,
+        context: &mut Context,
+    ) -> JsResult<Option<Self>> {
+        let PreparsedModule {
+            source,
+            source_text,
+            interner,
+            mut code,
+            before,
+            path,
+        } = preparsed;
+        let realm = realm.unwrap_or_else(|| context.realm().clone());
+        if !realm.scope().has_layout(&before) {
+            return Ok(None);
+        }
+        code.lazy_interner = Some(Rc::new(RefCell::new(Some(interner))));
+        let src = SourceTextModule::from_parts(source, source_text, code);
+        Ok(Some(Self {
+            inner: Gc::new(ModuleRepr {
+                realm,
+                namespace: GcRefCell::default(),
+                kind: ModuleKind::SourceText(Box::new(src)),
+                host_defined: HostDefined::default(),
+                path,
+            }),
+        }))
     }
 
     /// Abstract operation [`CreateSyntheticModule ( exportNames, evaluationSteps, realm )`][spec].
@@ -1031,4 +1152,124 @@ fn large_module_indexed_exports_and_prescanned_lazy_functions() {
     let total = ns.get(js_string!("total"), &mut context).unwrap();
     // 0 + 15 + 23 + 15 + 120 = 173
     assert_eq!(total, JsValue::from(173));
+}
+
+#[test]
+fn preparsed_module_off_thread_mixed_graph_lazy_fn_and_bailouts() {
+    let loader = Rc::new(MapModuleLoader::default());
+    let mut context = Context::builder()
+        .module_loader(loader.clone())
+        .build()
+        .unwrap();
+    let layout = context.realm().scope().layout().to_portable();
+
+    // Pre-parse a multi-export leaf module, a re-exporting barrel module, and an
+    // entry module on background threads; mix with a normal `Module::parse` helper.
+    let mut leaf_src = String::new();
+    for i in 0..12 {
+        use std::fmt::Write as _;
+        let _ = writeln!(leaf_src, "export const v{i} = {i};");
+    }
+    leaf_src.push_str(
+        r#"
+        export default 100;
+        export function lazyAdd(a, b) {
+            const inner = (x) => x + b;
+            return inner(a);
+        }
+        "#,
+    );
+    let barrel_src = String::from(
+        r#"
+        export * from 'leaf';
+        export { default as leafDefault, lazyAdd as addViaBarrel } from 'leaf';
+        export { normalVal } from 'normal';
+        "#,
+    );
+    let entry_src = String::from(
+        r#"
+        import * as ns from 'barrel';
+        import { v3, v11, leafDefault, addViaBarrel, normalVal } from 'barrel';
+        export const answer = v3 + v11 + leafDefault + addViaBarrel(10, 20) + normalVal + ns.v2;
+        "#,
+    );
+
+    let layout_leaf = layout.clone();
+    let layout_barrel = layout.clone();
+    let layout_entry = layout.clone();
+    let h_leaf = std::thread::spawn(move || {
+        Module::preparse(&leaf_src, Some(PathBuf::from("leaf.js")), &layout_leaf)
+            .unwrap()
+            .unwrap()
+    });
+    let h_barrel = std::thread::spawn(move || {
+        Module::preparse(
+            &barrel_src,
+            Some(PathBuf::from("barrel.js")),
+            &layout_barrel,
+        )
+        .unwrap()
+        .unwrap()
+    });
+    let h_entry = std::thread::spawn(move || {
+        Module::preparse(&entry_src, Some(PathBuf::from("entry.js")), &layout_entry)
+            .unwrap()
+            .unwrap()
+    });
+
+    let normal = Module::parse(
+        Source::from_bytes("export const normalVal = 7;"),
+        None,
+        &mut context,
+    )
+    .unwrap();
+    loader.insert("normal", normal);
+
+    let leaf = Module::from_preparsed(h_leaf.join().unwrap(), None, &mut context)
+        .unwrap()
+        .unwrap();
+    assert_eq!(leaf.path(), Some(Path::new("leaf.js")));
+    let barrel = Module::from_preparsed(h_barrel.join().unwrap(), None, &mut context)
+        .unwrap()
+        .unwrap();
+    let entry = Module::from_preparsed(h_entry.join().unwrap(), None, &mut context)
+        .unwrap()
+        .unwrap();
+    loader.insert("leaf", leaf);
+    loader.insert("barrel", barrel);
+
+    let promise = entry.load_link_evaluate(&mut context);
+    context.run_jobs().unwrap();
+    assert_eq!(
+        promise.state(),
+        PromiseState::Fulfilled(JsValue::undefined())
+    );
+    let ns = entry.namespace(&mut context);
+    // 3 + 11 + 100 + 30 + 7 + 2 = 153
+    assert_eq!(
+        ns.get(js_string!("answer"), &mut context).unwrap(),
+        JsValue::from(153)
+    );
+
+    // Direct eval returns Ok(None) so callers fall back to Module::parse.
+    assert!(
+        Module::preparse("export const x = eval('1 + 1');", None, &layout)
+            .unwrap()
+            .is_none()
+    );
+    // Syntax errors return Err.
+    assert!(Module::preparse("export const =", None, &layout).is_err());
+
+    // Global lexical scope divergence after preparse causes from_preparsed -> Ok(None).
+    let stale = Module::preparse("export const y = 1;", None, &layout)
+        .unwrap()
+        .unwrap();
+    context
+        .eval(Source::from_bytes("let newGlobalLexical = 42;"))
+        .unwrap();
+    assert!(
+        Module::from_preparsed(stale, None, &mut context)
+            .unwrap()
+            .is_none()
+    );
 }
